@@ -91,3 +91,60 @@ fn given_links_route_the_same_as_derived_ones() {
         }
     }
 }
+
+#[test]
+fn units_follow_routes_across_random_maps_and_arrive() {
+    let limits = typical_limits();
+    let (mut units, mut ticks_run) = (0, 0);
+    let mut failures = Vec::new();
+    for seed in 1..=12_u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let map = Map::random(&mut rng, 20, 14, 20 + 2 * seed as usize);
+        let mesh = map.navmesh();
+        let regions = map.regions();
+        let free: Vec<usize> = (0..map.blocked.len())
+            .filter(|&cell| !map.blocked[cell])
+            .collect();
+        for unit in 0..30_u32 {
+            // Two cells of the same region, apart from each other.
+            let (from, to) = loop {
+                let (from, to) = (free[rng.below(free.len())], free[rng.below(free.len())]);
+                if from != to && regions[from] == regions[to] {
+                    break (from, to);
+                }
+            };
+            let (start, goal) = (map.centre(from), map.centre(to));
+            let path = mesh.find_path(start, goal, 0).unwrap();
+            let length = path.length();
+            // A tick of the top speed is 250 mm: the time it takes, and 200
+            // ticks for turning, braking and rounding corners.
+            let most = (length / 250 + 200) as u32;
+            let heading = Angle(rng.below(1 << 32) as u32);
+            let points = path.points.clone();
+            let follow = Follow::new(path).with_stagger(unit);
+            let mut run = Drive::new(&mesh, standing(&mesh, start), heading, follow, limits);
+            run.run(most);
+            units += 1;
+            ticks_run += run.tick;
+            let end = run.mover.at.point;
+            if run.follow.status() != Status::Arrived
+                || run.mover.speed != 0
+                || dist(end, goal) > 120
+            {
+                failures.push(format!(
+                    "seed {seed}, unit {unit}: {start:?} to {goal:?}, {length} mm, {:?} after {} ticks at {end:?}, route {points:?}",
+                    run.follow.status(),
+                    run.tick,
+                ));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {units}:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    // The routes are long enough to mean something.
+    assert!(ticks_run > units * 30, "{ticks_run} ticks in all");
+}

@@ -164,3 +164,135 @@ fn generated_meshes_match_the_recorded_fingerprint() {
         "generated meshes changed; if that is intended, set RECORDED_GROUND to {hash:#018x}"
     );
 }
+
+/// Every answer of the movement code for a few random maps, with obstacles of
+/// both kinds, as the numbers it is made of: places, places in micrometres,
+/// and everything else. Places are told apart so that a map moved by whole
+/// millimetres can be compared with the one it was moved from.
+#[derive(Default, PartialEq, Debug)]
+struct Answers {
+    points: Vec<Point>,
+    exact: Vec<(i64, i64)>,
+    plain: Vec<i64>,
+}
+
+impl Answers {
+    fn location(&mut self, at: Location) {
+        self.plain.push(at.poly.0.into());
+        self.points.push(at.point);
+    }
+}
+
+/// Casts, moves, wall searches and units following routes, on maps whose
+/// corner is at `origin`. What is asked and what is answered does not depend
+/// on `origin`, except by being moved by it.
+fn motion_answers(origin: Point) -> Answers {
+    let mut answers = Answers::default();
+    for seed in 1..=4_u64 {
+        let mut world = scattered(seed, origin, true);
+        for _ in 0..150 {
+            let from = world.spot();
+            let reach = |rng: &mut Rng| rng.below(6001) as i32 - 3000;
+            let to = p(
+                from.point.x + reach(&mut world.rng),
+                from.point.y + reach(&mut world.rng),
+            );
+            match world.mesh.cast(from, to) {
+                Ok(there) => {
+                    answers.plain.push(0);
+                    answers.location(there);
+                }
+                Err(hit) => {
+                    answers.plain.push(1);
+                    answers.location(hit.at);
+                    answers.points.extend([hit.wall.0, hit.wall.1]);
+                }
+            }
+            answers.location(world.mesh.move_along(from, to));
+            let walls = world.mesh.walls_near(from, 3000);
+            answers.plain.push(walls.len() as i64);
+            for (a, b) in walls {
+                answers.points.extend([a, b]);
+            }
+        }
+        let limits = typical_limits();
+        for unit in 0..20_u32 {
+            let (start, goal) = (world.spot(), world.spot());
+            let Ok(path) = world.mesh.find_path_toward(start.point, goal.point, 2000) else {
+                answers.plain.push(-1);
+                continue;
+            };
+            let heading = Angle(world.rng.below(1 << 32) as u32);
+            let follow = Follow::new(path).with_stagger(unit);
+            let at = standing(&world.mesh, start.point);
+            let mut run = Drive::new(&world.mesh, at, heading, follow, limits);
+            run.run(300);
+            for sample in &run.trace {
+                answers.location(sample.at);
+                answers.exact.push(sample.exact);
+                answers.plain.extend([
+                    sample.speed.into(),
+                    sample.heading.0.into(),
+                    sample.status as i64,
+                    sample.next as i64,
+                ]);
+            }
+            answers.plain.push(run.trace.len() as i64);
+        }
+    }
+    answers
+}
+
+/// The fingerprint of the movement answers above, with the maps at the
+/// origin. Like `RECORDED`, it must come out the same on every platform, and
+/// changes only when the movement code is meant to change what it answers.
+const RECORDED_MOTION: u64 = 0xe63e_dd71_e88f_b18c;
+
+#[test]
+fn movement_matches_the_recorded_fingerprint() {
+    let answers = motion_answers(p(0, 0));
+    // FNV-1a over every number of every answer.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |value: i64| {
+        for byte in value.to_le_bytes() {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    answers.plain.iter().for_each(|&n| mix(n));
+    answers.points.iter().for_each(|q| {
+        mix(q.x.into());
+        mix(q.y.into());
+    });
+    answers.exact.iter().for_each(|&(x, y)| {
+        mix(x);
+        mix(y);
+    });
+    // The maps must make the answers worth fingerprinting.
+    assert!(answers.plain.len() > 20_000, "{}", answers.plain.len());
+    assert_eq!(
+        hash, RECORDED_MOTION,
+        "movement changed; if that is intended, set RECORDED_MOTION to {hash:#018x}"
+    );
+}
+
+#[test]
+fn moving_the_map_by_whole_millimetres_moves_every_answer_by_as_much() {
+    let offset = p(-123_457, 98_761);
+    let (here, there) = (motion_answers(p(0, 0)), motion_answers(offset));
+    assert_eq!(here.plain, there.plain);
+    let moved = |q: &Point| p(q.x + offset.x, q.y + offset.y);
+    assert_eq!(
+        here.points.iter().map(moved).collect::<Vec<_>>(),
+        there.points
+    );
+    let moved_exact = |&(x, y): &(i64, i64)| {
+        (
+            x + i64::from(offset.x) * 1000,
+            y + i64::from(offset.y) * 1000,
+        )
+    };
+    assert_eq!(
+        here.exact.iter().map(moved_exact).collect::<Vec<_>>(),
+        there.exact
+    );
+}
