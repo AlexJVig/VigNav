@@ -6,7 +6,8 @@
 //! on it has one piece, itself. Lookups and path queries run over pieces.
 //!
 //! Adding or removing an obstacle re-cuts only the polygons it touches and
-//! re-links only those and their neighbours.
+//! re-links only those and their neighbours. The islands are then numbered
+//! again over every piece, which on a large map is most of the cost.
 
 use std::collections::BTreeMap;
 

@@ -7,6 +7,10 @@
 //! The mesh is a grid of 4 m squares with a fifth of them missing, about the
 //! size of a large shipped map. The numbers are for comparing one change
 //! with another on the same machine, not for quoting.
+//!
+//! Each time is the best of several tries, so that it shows the work a call
+//! does and not the moments the operating system gave the core to other
+//! programs. On a busy machine one try can take a hundred times as long.
 
 use std::time::Instant;
 
@@ -25,6 +29,19 @@ impl Rng {
         self.0 ^= self.0 >> 27;
         ((self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) % n as u64) as usize
     }
+}
+
+/// Does `work` a few times and returns what it made and its least time, in
+/// milliseconds.
+fn best_of<T>(tries: usize, mut work: impl FnMut() -> T) -> (T, f64) {
+    let mut best = (None, f64::MAX);
+    for _ in 0..tries {
+        let began = Instant::now();
+        let made = work();
+        let millis = began.elapsed().as_secs_f64() * 1e3;
+        best = (Some(made), best.1.min(millis));
+    }
+    (best.0.expect("at least one try"), best.1)
 }
 
 fn main() {
@@ -52,13 +69,8 @@ fn main() {
         }
     }
 
-    let began = Instant::now();
-    let mut mesh = NavMesh::from_polygons(&vertices, &polygons).unwrap();
-    println!(
-        "{} polygons built in {:.2} ms",
-        mesh.polygon_count(),
-        began.elapsed().as_secs_f64() * 1e3
-    );
+    let (mut mesh, millis) = best_of(3, || NavMesh::from_polygons(&vertices, &polygons).unwrap());
+    println!("{} polygons built in {millis:.2} ms", mesh.polygon_count());
 
     let anywhere = |rng: &mut Rng| {
         Point::new(
@@ -116,30 +128,42 @@ fn main() {
             ]
         })
         .collect();
-    let began = Instant::now();
-    let mut edit = mesh.edit_obstacles();
-    for shape in &shapes {
-        edit.add(shape, ObstacleKind::Blocked).unwrap();
-    }
-    drop(edit);
-    println!(
-        "600 obstacles laid at once in {:.2} ms",
-        began.elapsed().as_secs_f64() * 1e3
-    );
-
-    // One more, on and off again, as when a unit stops and starts.
-    let mut micros = Vec::new();
-    for shape in shapes.iter().take(200) {
-        let moved = shape.map(|q| Point::new(q.x + 1700, q.y + 900));
+    let bare = mesh.clone();
+    let mut millis = f64::MAX;
+    for _ in 0..3 {
+        mesh = bare.clone();
         let began = Instant::now();
-        let id = mesh.add_obstacle(&moved, ObstacleKind::Avoid).unwrap();
-        mesh.remove_obstacle(id);
-        micros.push(began.elapsed().as_secs_f64() * 1e6 / 2.0);
+        let mut edit = mesh.edit_obstacles();
+        for shape in &shapes {
+            edit.add(shape, ObstacleKind::Blocked).unwrap();
+        }
+        drop(edit);
+        millis = millis.min(began.elapsed().as_secs_f64() * 1e3);
+    }
+    println!("600 obstacles laid at once in {millis:.2} ms");
+
+    // One more, on and off again, as when a unit stops and starts. Each
+    // shape is laid and lifted once a round and keeps its best time. Tries
+    // of one shape in a row would share one core for one stretch of time,
+    // so a slow core or a pause would spoil them all.
+    let moved: Vec<[Point; 4]> = shapes
+        .iter()
+        .take(200)
+        .map(|shape| shape.map(|q| Point::new(q.x + 1700, q.y + 900)))
+        .collect();
+    let mut micros = vec![f64::MAX; moved.len()];
+    for _ in 0..5 {
+        for (best, shape) in micros.iter_mut().zip(&moved) {
+            let began = Instant::now();
+            let id = mesh.add_obstacle(shape, ObstacleKind::Avoid).unwrap();
+            mesh.remove_obstacle(id);
+            *best = best.min(began.elapsed().as_secs_f64() * 1e6 / 2.0);
+        }
     }
     micros.sort_by(f64::total_cmp);
     println!(
-        "one obstacle on or off: median {:.1} us, worst {:.1} us",
-        micros[100], micros[199]
+        "one obstacle on or off: median {:.1} us, 95th percentile {:.1} us, worst {:.1} us",
+        micros[100], micros[190], micros[199]
     );
 
     time("far routes  among obstacles", &mesh, &far);
@@ -158,12 +182,12 @@ fn main() {
         }
     }
     for (radius, resolution) in [(0, 3000), (2000, 500), (2000, 250)] {
-        let began = Instant::now();
-        let ground = terrain.generate(&Layer::new(radius, resolution)).unwrap();
+        let (ground, millis) = best_of(3, || {
+            terrain.generate(&Layer::new(radius, resolution)).unwrap()
+        });
         println!(
-            "300 x 300 cells, {radius} mm radius on a {resolution} mm lattice: {} polygons in {:.1} ms",
+            "300 x 300 cells, {radius} mm radius on a {resolution} mm lattice: {} polygons in {millis:.1} ms",
             ground.polygon_count(),
-            began.elapsed().as_secs_f64() * 1e3
         );
     }
     let ground = terrain.generate(&Layer::new(2000, 500)).unwrap();
