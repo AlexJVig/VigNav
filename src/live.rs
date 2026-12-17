@@ -6,8 +6,9 @@
 //! on it has one piece, itself. Lookups and path queries run over pieces.
 //!
 //! Adding or removing an obstacle re-cuts only the polygons it touches and
-//! re-links only those and their neighbours. The islands are then numbered
-//! again over every piece, which on a large map is most of the cost.
+//! re-links only those and their neighbours. The islands are brought up to
+//! date from those polygons too, unless one may have split, joined another,
+//! appeared or gone: then every piece is numbered again.
 
 use std::collections::BTreeMap;
 
@@ -139,6 +140,12 @@ pub(crate) struct Live {
     on_polygon: Vec<Vec<u32>>,
     /// Polygons whose obstacles changed since they were last cut.
     dirty: Vec<u32>,
+    /// The lowest piece of each island. Islands are numbered in the order of
+    /// their lowest pieces, so the numbers depend only on the ground.
+    lowest: Vec<Node>,
+    /// How many times every island has been numbered afresh.
+    #[cfg(test)]
+    fresh_counts: usize,
 }
 
 impl Live {
@@ -155,6 +162,255 @@ impl Live {
     pub(crate) fn total(&self) -> usize {
         self.first.last().map_or(0, |&total| total as usize)
     }
+
+    /// Numbers the connected groups of ordinary ground afresh. Avoided
+    /// ground is in none: a route may leave it but not cross it.
+    fn number_islands(&mut self) {
+        self.first.clear();
+        let mut total = 0;
+        for pieces in &self.pieces {
+            self.first.push(total);
+            total += pieces.len() as u32;
+        }
+        self.first.push(total);
+        let (islands, lowest) = self.count_islands();
+        for (polygon, pieces) in self.pieces.iter_mut().enumerate() {
+            let first = self.first[polygon] as usize;
+            for (piece, &island) in pieces.iter_mut().zip(&islands[first..]) {
+                piece.island = island;
+            }
+        }
+        self.lowest = lowest;
+        #[cfg(test)]
+        {
+            self.fresh_counts += 1;
+        }
+    }
+
+    /// The island of every piece, by slot, and the lowest piece of each
+    /// island, worked out from nothing but the pieces and their links.
+    fn count_islands(&self) -> (Vec<u32>, Vec<Node>) {
+        let mut islands = vec![NO_ISLAND; self.total()];
+        let mut lowest = Vec::new();
+        let mut pending = Vec::new();
+        for (polygon, pieces) in self.pieces.iter().enumerate() {
+            for (i, seed) in pieces.iter().enumerate() {
+                let node = (polygon as u32, i as u32);
+                if seed.avoid || islands[self.slot(node)] != NO_ISLAND {
+                    continue;
+                }
+                let island = lowest.len() as u32;
+                islands[self.slot(node)] = island;
+                lowest.push(node);
+                pending.push(node);
+                while let Some(node) = pending.pop() {
+                    for link in &self.piece(node).links {
+                        let slot = self.slot(link.to);
+                        if !self.piece(link.to).avoid && islands[slot] == NO_ISLAND {
+                            islands[slot] = island;
+                            pending.push(link.to);
+                        }
+                    }
+                }
+            }
+        }
+        (islands, lowest)
+    }
+
+    /// Whether the islands are as numbering them afresh would leave them.
+    fn islands_are_fresh(&self) -> bool {
+        if self.first.len() != self.pieces.len() + 1 {
+            return false;
+        }
+        let mut total = 0;
+        for (polygon, pieces) in self.pieces.iter().enumerate() {
+            if self.first[polygon] != total {
+                return false;
+            }
+            total += pieces.len() as u32;
+        }
+        let (islands, lowest) = self.count_islands();
+        self.total() == total as usize
+            && lowest == self.lowest
+            && self
+                .pieces
+                .iter()
+                .flatten()
+                .map(|piece| piece.island)
+                .eq(islands)
+    }
+
+    /// Before the polygons in `dirty` are cut again: the pieces round them
+    /// that open onto ordinary ground in them, and the islands with ground
+    /// in them. `touched` is `dirty` and every polygon next to it.
+    fn islands_round(&self, dirty: &[u32], touched: &[u32]) -> (Vec<Node>, Vec<u32>) {
+        let inside = |polygon: u32| dirty.binary_search(&polygon).is_ok();
+        let (mut ports, mut held) = (Vec::new(), Vec::new());
+        for &polygon in touched {
+            for (i, piece) in self.pieces[polygon as usize].iter().enumerate() {
+                if piece.avoid {
+                    continue;
+                }
+                if inside(polygon) {
+                    held.push(piece.island);
+                } else if piece
+                    .links
+                    .iter()
+                    .any(|link| inside(link.to.0) && !self.piece(link.to).avoid)
+                {
+                    ports.push((polygon, i as u32));
+                }
+            }
+        }
+        held.sort_unstable();
+        held.dedup();
+        (ports, held)
+    }
+
+    /// Brings the islands up to date once the polygons in `dirty` have been
+    /// cut again and those in `touched` linked again, looking at little more
+    /// than those polygons. `ports` and `held` are what
+    /// [`islands_round`](Live::islands_round) found before the cut.
+    ///
+    /// Returns false, with no piece's island changed, where an island may
+    /// have split, joined another, appeared, gone or moved in the order of
+    /// islands. They must then all be numbered afresh.
+    fn renumber_near(
+        &mut self,
+        dirty: &[u32],
+        touched: &[u32],
+        ports: &[Node],
+        held: &[u32],
+    ) -> bool {
+        let inside = |polygon: u32| dirty.binary_search(&polygon).is_ok();
+
+        // The ordinary pieces of the touched polygons, in order, joined into
+        // groups wherever they open onto each other.
+        let mut nodes: Vec<Node> = Vec::new();
+        for &polygon in touched {
+            let pieces = self.pieces[polygon as usize].iter();
+            let open = (0..).zip(pieces).filter(|(_, piece)| !piece.avoid);
+            nodes.extend(open.map(|(i, _)| (polygon, i)));
+        }
+        let mut parent: Vec<usize> = (0..nodes.len()).collect();
+        for (k, &node) in nodes.iter().enumerate() {
+            for link in &self.piece(node).links {
+                if let Ok(j) = nodes.binary_search(&link.to) {
+                    let (a, b) = (root(&mut parent, k), root(&mut parent, j));
+                    parent[a.max(b)] = a.min(b);
+                }
+            }
+        }
+
+        // Each group is part of the island of the pieces in it that were not
+        // cut again. A group with two such islands has joined them, and a
+        // group with none is a new island.
+        let mut group = vec![NO_ISLAND; nodes.len()];
+        for (k, &node) in nodes.iter().enumerate() {
+            if !inside(node.0) {
+                let (top, island) = (root(&mut parent, k), self.piece(node).island);
+                if group[top] == NO_ISLAND {
+                    group[top] = island;
+                } else if group[top] != island {
+                    return false;
+                }
+            }
+        }
+        let mut gained = Vec::new();
+        for (k, &node) in nodes.iter().enumerate() {
+            if inside(node.0) {
+                let island = group[root(&mut parent, k)];
+                if island == NO_ISLAND {
+                    return false;
+                }
+                gained.push((island, node));
+            }
+        }
+
+        // Every part of an island left outside the cut polygons opened onto
+        // its old pieces in them. If the island is still whole, those parts
+        // now hang together through one group. If it had no part outside,
+        // it has gone.
+        let mut ends: Vec<(u32, usize)> = ports
+            .iter()
+            .map(|&port| {
+                let k = nodes
+                    .binary_search(&port)
+                    .expect("a port is ordinary ground");
+                (self.piece(port).island, root(&mut parent, k))
+            })
+            .collect();
+        ends.sort_unstable();
+        ends.dedup();
+        if ends.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return false;
+        }
+        let kept = |island: &u32| ends.binary_search_by_key(island, |end| end.0).is_ok();
+        if !held.iter().all(kept) {
+            return false;
+        }
+
+        // Only an island that gained or lost pieces can have a new lowest
+        // piece, and the islands must stay in the order of those.
+        gained.sort_unstable();
+        let mut changed: Vec<u32> = gained.iter().map(|&(island, _)| island).collect();
+        changed.extend_from_slice(held);
+        changed.sort_unstable();
+        changed.dedup();
+        for &island in &changed {
+            let at = gained.partition_point(|&(other, _)| other < island);
+            let new = gained.get(at).filter(|&&(other, _)| other == island);
+            let new = new.map(|&(_, node)| node);
+            let old = self.lowest[island as usize];
+            let outside = if inside(old.0) {
+                // Its lowest piece was cut again. Its lowest piece outside
+                // comes later, and counts only if it comes before `new`.
+                (old.0 + 1..self.pieces.len() as u32)
+                    .take_while(|&polygon| new.is_none_or(|new| polygon < new.0))
+                    .filter(|&polygon| !inside(polygon))
+                    .find_map(|polygon| {
+                        let pieces = &self.pieces[polygon as usize];
+                        let at = pieces.iter().position(|piece| piece.island == island);
+                        at.map(|i| (polygon, i as u32))
+                    })
+            } else {
+                Some(old)
+            };
+            self.lowest[island as usize] = match (new, outside) {
+                (Some(new), Some(outside)) => new.min(outside),
+                (new, outside) => new.or(outside).expect("an island keeps some ground"),
+            };
+        }
+        let lowest = &self.lowest;
+        let in_order = |island: usize| {
+            (island == 0 || lowest[island - 1] < lowest[island])
+                && (island + 1 == lowest.len() || lowest[island] < lowest[island + 1])
+        };
+        if !changed.iter().all(|&island| in_order(island as usize)) {
+            return false;
+        }
+
+        for (island, node) in gained {
+            self.pieces[node.0 as usize][node.1 as usize].island = island;
+        }
+        let from = dirty[0] as usize;
+        let mut total = self.first[from];
+        for (polygon, pieces) in self.pieces.iter().enumerate().skip(from) {
+            self.first[polygon] = total;
+            total += pieces.len() as u32;
+        }
+        self.first[self.pieces.len()] = total;
+        true
+    }
+}
+
+/// The first member of the group `k` is in, halving the way there.
+fn root(parent: &mut [usize], mut k: usize) -> usize {
+    while parent[k] != k {
+        parent[k] = parent[parent[k]];
+        k = parent[k];
+    }
+    k
 }
 
 /// A set of changes to the obstacles of a mesh, applied together when it is
@@ -309,7 +565,7 @@ impl NavMesh {
         for polygon in 0..count {
             self.relink(polygon);
         }
-        self.number_islands();
+        self.live.number_islands();
     }
 
     /// A polygon as one piece, with nothing cut from it.
@@ -378,7 +634,8 @@ impl NavMesh {
     }
 
     /// Brings the pieces up to date with the obstacles: re-cuts the marked
-    /// polygons, then re-links them and the polygons round them.
+    /// polygons, then re-links them and the polygons round them, then
+    /// brings the islands up to date.
     fn settle(&mut self) {
         let mut dirty = std::mem::take(&mut self.live.dirty);
         if dirty.is_empty() {
@@ -386,9 +643,6 @@ impl NavMesh {
         }
         dirty.sort_unstable();
         dirty.dedup();
-        for &polygon in &dirty {
-            self.recut(polygon as usize);
-        }
         let mut touched = dirty.clone();
         for &polygon in &dirty {
             let around = self
@@ -398,10 +652,25 @@ impl NavMesh {
         }
         touched.sort_unstable();
         touched.dedup();
+        // For a change over much of the mesh, checking the islands where it
+        // happened costs more than numbering them all afresh.
+        let round = (touched.len() * 4 <= self.polygon_count())
+            .then(|| self.live.islands_round(&dirty, &touched));
+        for &polygon in &dirty {
+            self.recut(polygon as usize);
+        }
         for &polygon in &touched {
             self.relink(polygon as usize);
         }
-        self.number_islands();
+        let near = round
+            .is_some_and(|(ports, held)| self.live.renumber_near(&dirty, &touched, &ports, &held));
+        if !near {
+            self.live.number_islands();
+        }
+        debug_assert!(
+            self.live.islands_are_fresh(),
+            "the islands differ from a fresh count"
+        );
     }
 
     /// Cuts every obstacle on a polygon out of it, in the order they were
@@ -511,44 +780,6 @@ impl NavMesh {
         for (i, links) in found.into_iter().enumerate() {
             let merged = merge(links, &self.live.pieces[polygon][i].corners);
             self.live.pieces[polygon][i].links = merged;
-        }
-    }
-
-    /// Numbers the connected groups of ordinary ground. Avoided ground is in
-    /// none: a route may leave it but not cross it.
-    fn number_islands(&mut self) {
-        let live = &mut self.live;
-        live.first.clear();
-        let mut total = 0;
-        for pieces in &mut live.pieces {
-            live.first.push(total);
-            total += pieces.len() as u32;
-            pieces.iter_mut().for_each(|piece| piece.island = NO_ISLAND);
-        }
-        live.first.push(total);
-
-        let mut islands = 0;
-        let mut pending: Vec<Node> = Vec::new();
-        for polygon in 0..live.pieces.len() {
-            for i in 0..live.pieces[polygon].len() {
-                let seed = &mut live.pieces[polygon][i];
-                if seed.avoid || seed.island != NO_ISLAND {
-                    continue;
-                }
-                seed.island = islands;
-                pending.push((polygon as u32, i as u32));
-                while let Some(node) = pending.pop() {
-                    for k in 0..live.piece(node).links.len() {
-                        let next = live.piece(node).links[k].to;
-                        let piece = &mut live.pieces[next.0 as usize][next.1 as usize];
-                        if !piece.avoid && piece.island == NO_ISLAND {
-                            piece.island = islands;
-                            pending.push(next);
-                        }
-                    }
-                }
-                islands += 1;
-            }
         }
     }
 }
@@ -753,4 +984,142 @@ fn tidy((mut corners, mut tags): Shape) -> Option<Shape> {
         .map(|i| i128::from(cross(corners[0], corners[i], corners[i + 1])))
         .sum();
     (corners.len() >= 3 && doubled_area > 0).then_some((corners, tags))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            ((self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) % n as u64) as usize
+        }
+    }
+
+    /// A grid of 4 m squares, `cols` by `rows`, with about one in five left
+    /// out, so that there are narrow ways for obstacles to close.
+    fn holed_grid(rng: &mut Rng, cols: usize, rows: usize) -> NavMesh {
+        let vertices: Vec<Point> = (0..(cols + 1) * (rows + 1))
+            .map(|i| {
+                Point::new(
+                    (i % (cols + 1)) as i32 * 4000,
+                    (i / (cols + 1)) as i32 * 4000,
+                )
+            })
+            .collect();
+        let corner = |x: usize, y: usize| (y * (cols + 1) + x) as u32;
+        let mut polygons = Vec::new();
+        for y in 0..rows {
+            for x in 0..cols {
+                if rng.below(5) != 0 {
+                    let square = [corner(x, y), corner(x + 1, y), corner(x + 1, y + 1)];
+                    polygons.push([square[0], square[1], square[2], corner(x, y + 1)]);
+                }
+            }
+        }
+        NavMesh::from_polygons(&vertices, &polygons).unwrap()
+    }
+
+    fn rectangle(rng: &mut Rng, cols: usize, rows: usize) -> [Point; 4] {
+        let x = rng.below(cols * 4000) as i32;
+        let y = rng.below(rows * 4000) as i32;
+        let (w, h) = (300 + rng.below(4500) as i32, 300 + rng.below(4500) as i32);
+        [
+            Point::new(x, y),
+            Point::new(x + w, y),
+            Point::new(x + w, y + h),
+            Point::new(x, y + h),
+        ]
+    }
+
+    #[test]
+    fn islands_brought_up_to_date_match_a_fresh_count() {
+        let (mut near, mut fresh) = (0, 0);
+        for seed in 1..=6_u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let (cols, rows) = (14, 10);
+            let mut mesh = holed_grid(&mut rng, cols, rows);
+            let mut down = Vec::new();
+            for step in 0..300 {
+                let counted = mesh.live.fresh_counts;
+                let mut edit = mesh.edit_obstacles();
+                // Mostly one change at a time, sometimes a few together.
+                let changes = if step % 7 == 0 { 1 + rng.below(4) } else { 1 };
+                for _ in 0..changes {
+                    if !down.is_empty() && rng.below(5) < 2 {
+                        let id = down.swap_remove(rng.below(down.len()));
+                        assert!(edit.remove(id));
+                    } else {
+                        let kind = if rng.below(3) == 0 {
+                            ObstacleKind::Blocked
+                        } else {
+                            ObstacleKind::Avoid
+                        };
+                        let shape = rectangle(&mut rng, cols, rows);
+                        down.push(edit.add(&shape, kind).unwrap());
+                    }
+                }
+                drop(edit);
+                assert!(mesh.live.islands_are_fresh(), "seed {seed}, step {step}");
+                if mesh.live.fresh_counts == counted {
+                    near += 1;
+                } else {
+                    fresh += 1;
+                }
+            }
+        }
+        // Both ways of bringing the islands up to date were tried, the near
+        // one most often.
+        assert!(
+            near > 3 * fresh && fresh > 50,
+            "{near} near, {fresh} afresh"
+        );
+    }
+
+    #[test]
+    fn islands_are_numbered_again_when_their_order_changes() {
+        // Squares 0 and 2 side by side are one island, square 1 apart is
+        // another, and squares 3 to 8 in a row far off are a third. Island
+        // 0 starts in square 0 and island 1 in square 1.
+        let lefts = [0, 20, 4, 40, 44, 48, 52, 56, 60].map(|metres| metres * 1000);
+        let vertices: Vec<Point> = lefts
+            .iter()
+            .flat_map(|&x| [0, 4000].map(|y| [Point::new(x, y), Point::new(x + 4000, y)]))
+            .flatten()
+            .collect();
+        let polygons: Vec<[u32; 4]> = (0..lefts.len() as u32)
+            .map(|i| [4 * i, 4 * i + 1, 4 * i + 3, 4 * i + 2])
+            .collect();
+        let mut mesh = NavMesh::from_polygons(&vertices, &polygons).unwrap();
+        let islands = |mesh: &NavMesh| -> Vec<u32> {
+            mesh.live
+                .pieces
+                .iter()
+                .map(|pieces| pieces[0].island)
+                .collect()
+        };
+        assert_eq!(islands(&mesh), [0, 1, 0, 2, 2, 2, 2, 2, 2]);
+
+        // Standing on all of square 0, without touching square 2, moves the
+        // first island's lowest piece past the second's, so their numbers
+        // change places.
+        let cover = [
+            Point::new(-1000, -1000),
+            Point::new(4000, -1000),
+            Point::new(4000, 5000),
+            Point::new(-1000, 5000),
+        ];
+        let id = mesh.add_obstacle(&cover, ObstacleKind::Avoid).unwrap();
+        assert!(mesh.live.islands_are_fresh());
+        assert_eq!(islands(&mesh), [NO_ISLAND, 0, 1, 2, 2, 2, 2, 2, 2]);
+
+        mesh.remove_obstacle(id);
+        assert!(mesh.live.islands_are_fresh());
+        assert_eq!(islands(&mesh), [0, 1, 0, 2, 2, 2, 2, 2, 2]);
+    }
 }
