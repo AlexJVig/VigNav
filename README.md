@@ -125,8 +125,10 @@ obstacles leave.
   cross it, grown by that class's clearance, and leave it off the meshes of
   classes that crush it.
 - **Cheap to change.** Only the polygons under an obstacle are cut again, and
-  only those and their neighbours are joined up again. Change many at once
-  through `edit_obstacles`, which does that work once.
+  only those and their neighbours are joined up again. The islands are then
+  numbered again over the whole mesh, which is most of the time a change
+  takes on a large map. Change many at once through `edit_obstacles`, which
+  does that work once.
 - **The same everywhere.** Obstacle ids are handed out in order and never
   reused, and the ground depends only on which obstacles are down, not on the
   order they came and went in.
