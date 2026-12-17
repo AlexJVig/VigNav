@@ -61,6 +61,45 @@
 //!    in id order, and for each unit in the order things happened:
 //!    [`Event::Corner`] for every corner passed (those skipped count), then
 //!    the change of [`Status`], if there is one.
+//! 8. **Groups.** A group whose members have all arrived says
+//!    [`Event::GroupArrived`] and is dissolved, after the events of the units.
+//!    Groups are taken in ascending id order, so their events are too.
+//!
+//! # Groups
+//!
+//! [`Crowd::move_group`] sends units to one place together: each follows the
+//! one route, and then walks to a spot of its own near the goal. The members
+//! go at the speed of the slowest of them, and they do not keep a shape on
+//! the way. See [`group`](crate::group) for choosing the spots.
+//!
+//! Members steer round each other as they steer round any unit. The plan for
+//! this crate had them pushed apart by separation alone, and that was tried
+//! first, and then again once [`Follow`] stopped asking for a new route for a
+//! unit that is pushed off its leg (see
+//! [`FollowSettings::lost_reach`]). With members left out of each other's
+//! neighbours, 48 groups of 10 units on open ground, on 12 random maps,
+//! arrive 415 of 480 against 359 with full avoidance, and eight units file
+//! through a gap one unit wide by tick 100 against 149; but two members of a
+//! group stayed overlapped by 559 mm of 1000 for half a second, and two units
+//! of different groups by 355 mm, where steering round each other it is 0 and
+//! 2 mm, and the members of two groups of six crossing head on overlapped by
+//! 205 mm against 0. Sent one by one to the same spots, the same units arrive
+//! 348 of 480.
+//!
+//! The price is that a member in place gives way, as a unit at rest does, to
+//! the members that come after it, and nothing brings it back. When a group
+//! arrives its members are near their spots and not always on them: in the
+//! same groups of 10, 42 of the 50 members of the 5 groups that arrive whole
+//! were more than 100 mm off their spots (against 27 of 120 with separation
+//! alone), and 2.8 m is the furthest in the gap. Making members that are in
+//! place stand firm against those still walking jammed the gap (seven of eight
+//! arrive), and sending a member that was pushed off its spot back to it kept
+//! the groups from ever being done.
+//!
+//! A member that has arrived holds its spot against a mate that has not in
+//! separation: the one still walking takes the whole push, so that the
+//! members that come after do not shove those already in place so far. Once
+//! the group has arrived, the units are ordinary units again.
 //!
 //! # What stays the game's
 //!
@@ -88,8 +127,10 @@ use crate::angle::Angle;
 use crate::avoid::{self, AvoidSettings, Neighbour, Wish};
 use crate::follow::{Follow, FollowSettings, Status};
 use crate::geom::{Coord, Point, dist_sq};
+use crate::group::{GroupId, member_route};
 use crate::mesh::{Location, NavMesh};
 use crate::motion::{Kinematics, Mover, Velocity};
+use crate::path::Path;
 
 /// The furthest, in micrometres, that two units are looked at as neighbours.
 const MOST_REACH: i64 = 1 << 26;
@@ -189,8 +230,15 @@ pub enum Event {
     /// A unit has made no progress along its route for too long: a wall, a
     /// crowd or too little speed. Plan again.
     Stalled(AgentId),
-    /// A unit has left its route. Plan again.
+    /// A unit has left its route: it cannot see the corner it steers for and
+    /// is further than [`FollowSettings::lost_reach`] from the route. Plan
+    /// again. A unit that is pushed off its route by a crowd, and is nearer
+    /// than that, goes on, and is [`Stalled`](Event::Stalled) if it gets
+    /// nowhere.
     NeedsRoute(AgentId),
+    /// Every member still in a group has arrived. The group is dissolved. It
+    /// comes after the events of the units, groups in ascending id order.
+    GroupArrived(GroupId),
 }
 
 /// What a unit is doing, as a game reads it.
@@ -210,6 +258,9 @@ pub struct AgentView {
     /// The point of its route it is steering for, while it is
     /// [`Moving`](Status::Moving).
     pub next_corner: Option<Point>,
+    /// The group it moves with, if it is in one. See
+    /// [`move_group`](Crowd::move_group).
+    pub group: Option<GroupId>,
 }
 
 /// One unit of a crowd.
@@ -228,15 +279,48 @@ struct Agent {
     /// For how many ticks it has been held up: on its way, but going slowly.
     /// Never more than `settings.avoid.patience`.
     waited: u32,
+    /// The group it is in, if any.
+    group: Option<GroupId>,
+    /// The spot it was given with its group, which means something only
+    /// while `group` is `Some`.
+    spot: Option<Location>,
+    /// The most speed, in micrometres a tick, that its group lets it have:
+    /// the slowest member's top speed. `u32::MAX` if it is in no group.
+    cap: u32,
 }
 
 impl Agent {
+    /// Whether it is a member of a group that has arrived: it holds its
+    /// spot.
+    fn holds(&self) -> bool {
+        self.group.is_some() && self.follow.as_ref().map(Follow::status) == Some(Status::Arrived)
+    }
+
+    /// What it can do now: its own limits, with a top speed no more than its
+    /// group's.
+    fn limits(&self) -> Kinematics {
+        Kinematics {
+            top_speed: self.spec.limits.top_speed.min(self.cap),
+            ..self.spec.limits
+        }
+    }
+
     /// Whether it is on a route that is still [`Moving`](Status::Moving).
     fn on_its_way(&self) -> bool {
         self.follow
             .as_ref()
             .is_some_and(|follow| follow.status() == Status::Moving)
     }
+}
+
+/// A set of units that move together: see [`Crowd::move_group`].
+#[derive(Clone, Debug)]
+struct Group {
+    id: GroupId,
+    /// The members, in ascending id order.
+    members: Vec<AgentId>,
+    /// How many members have not arrived, as of the last tick's count.
+    waiting: u32,
 }
 
 /// What the other units see of one, at the start of a tick.
@@ -367,7 +451,10 @@ pub struct Crowd {
     settings: CrowdSettings,
     /// In ascending id order.
     agents: Vec<Agent>,
+    /// In ascending id order.
+    groups: Vec<Group>,
     next_id: u32,
+    next_group: u32,
     ticks: u64,
     scratch: Scratch,
 }
@@ -378,7 +465,9 @@ impl Crowd {
         Self {
             settings,
             agents: Vec::new(),
+            groups: Vec::new(),
             next_id: 0,
+            next_group: 0,
             ticks: 0,
             scratch: Scratch::default(),
         }
@@ -401,6 +490,9 @@ impl Crowd {
             walls_at: at.point,
             walls_valid: false,
             waited: 0,
+            group: None,
+            spot: None,
+            cap: u32::MAX,
         });
         id
     }
@@ -413,6 +505,7 @@ impl Crowd {
     pub fn remove(&mut self, id: AgentId) -> bool {
         match self.slot(id) {
             Some(slot) => {
+                self.leave(slot);
                 self.agents.remove(slot);
                 true
             }
@@ -421,30 +514,36 @@ impl Crowd {
     }
 
     /// Gives a unit a route, in place of any it had. Its sight checks are
-    /// staggered by its id, as [`Follow::with_stagger`] does. Returns whether
-    /// the unit is in the crowd.
+    /// staggered by its id, as [`Follow::with_stagger`] does. A unit in a
+    /// group leaves it: see [`move_group`](Crowd::move_group). Returns
+    /// whether the unit is in the crowd.
     pub fn set_route(&mut self, id: AgentId, route: Follow) -> bool {
         let Some(slot) = self.slot(id) else {
             return false;
         };
+        self.leave(slot);
         self.agents[slot].follow = Some(route.with_stagger(id.0));
         true
     }
 
     /// Drops a unit's route. It brakes to a halt, and from then on is at
     /// rest: it gives way to others that come near it, in proportion to its
-    /// weight. Returns whether the unit is in the crowd.
+    /// weight. A unit in a group leaves it. Returns whether the unit is in the
+    /// crowd.
     pub fn stop(&mut self, id: AgentId) -> bool {
         let Some(slot) = self.slot(id) else {
             return false;
         };
+        self.leave(slot);
         self.agents[slot].follow = None;
         true
     }
 
     /// Puts a unit somewhere else: the game moved it by its own rules. See
     /// [`Mover::place`]. The route is kept, and reports
-    /// [`NeedsRoute`](Event::NeedsRoute) if the unit is no longer on it.
+    /// [`NeedsRoute`](Event::NeedsRoute) if the unit is further than
+    /// [`FollowSettings::lost_reach`] from it and cannot see where it was
+    /// going.
     /// Returns whether the unit is in the crowd.
     pub fn place(&mut self, id: AgentId, at: Location) -> bool {
         let Some(slot) = self.slot(id) else {
@@ -461,6 +560,204 @@ impl Crowd {
     pub fn obstacles_changed(&mut self) {
         for agent in &mut self.agents {
             agent.walls_valid = false;
+        }
+    }
+
+    /// Moves units as one group: one route for all of them, at the speed of
+    /// the slowest, each ending on a spot of its own. Returns the id of the
+    /// group, or `None`, changing nothing, if `members` is empty, names a unit
+    /// twice or a unit that is not in the crowd, or if `spots` is not as long
+    /// as `members`. Group ids go 0, 1, 2 and so on and are never reused.
+    ///
+    /// `route` is one route for the whole group, from near the members to the
+    /// goal, as [`find_path`](NavMesh::find_path) gives from one of them.
+    /// `spots[k]` is the spot of `members[k]`: the caller finds them with
+    /// [`spots_round`](NavMesh::spots_round) and says who takes which with
+    /// [`assign`](crate::assign). `meshes[spec.layer]` is the ground each
+    /// member walks on, as for [`tick`](Crowd::tick), and is used to see
+    /// whether a member can see the route. The mesh is needed here, and not
+    /// only at each tick, because a member is given its own route now.
+    ///
+    /// Each member gets a [`Follow`] through its own place, then the points of
+    /// `route` after the first, with the last of them, the goal, followed by
+    /// its own spot. A route skips corners that are in sight, goal included,
+    /// so a member heads for its spot as soon as it can see it, and the members
+    /// fan out to their spots instead of all passing through the goal. A member
+    /// that cannot see the route's second point from where it stands (for a
+    /// route of one point, the point itself) first walks to the route's start,
+    /// by [`find_path_between`](NavMesh::find_path_between); if there is no
+    /// way to the start, it heads for the second point as it is, and its route
+    /// reports what is wrong. Any route a member had is replaced.
+    ///
+    /// The members move at the same speed: none goes faster than the slowest
+    /// member's `top_speed`, in its steering ([`Follow::want`] and
+    /// [`avoid::choose`]) and in its step ([`Mover::step`]). Its acceleration,
+    /// braking and turn stay its own, so a member that was going faster slows
+    /// down at its own rate. When a member leaves the group, the rest take the
+    /// speed of the slowest of those left.
+    ///
+    /// Members steer round each other as they steer round any unit. A member
+    /// that has arrived holds its spot against a mate that has not in
+    /// separation (the one still walking takes the whole push), but in
+    /// avoidance it gives way like any unit at rest, so that when the group
+    /// has arrived its members can be a few metres from their spots. See the
+    /// [module](self) for the numbers.
+    ///
+    /// A member leaves its group, and so this one, when it is given its own
+    /// route ([`set_route`](Crowd::set_route)), is [`stop`](Crowd::stop)ped, is
+    /// [`remove`](Crowd::remove)d, or is put in another group. A member that
+    /// has arrived stays in the group, and is still in it until every member
+    /// has arrived; then the crowd says [`Event::GroupArrived`] and the group
+    /// is dissolved. A group that is left with no members is dissolved without
+    /// the event. A member that reports [`Event::Stalled`] or
+    /// [`Event::NeedsRoute`] stays in the group, which is then not done: the
+    /// game can give the group a new route with another call of this method,
+    /// for the same members, with a new route and new spots, or give that
+    /// member a route to its [`spot`](Crowd::spot) with
+    /// [`set_member_route`](Crowd::set_member_route), which keeps it in the
+    /// group.
+    ///
+    /// # Panics
+    ///
+    /// If a member's layer is not in `meshes`.
+    pub fn move_group(
+        &mut self,
+        meshes: &[&NavMesh],
+        members: &[AgentId],
+        route: Path,
+        spots: &[Location],
+    ) -> Option<GroupId> {
+        if members.is_empty() || spots.len() != members.len() {
+            return None;
+        }
+        // Where each member is, and where it is to go.
+        let mut chosen: Vec<(usize, Location)> = Vec::with_capacity(members.len());
+        for (&id, &spot) in members.iter().zip(spots) {
+            chosen.push((self.slot(id)?, spot));
+        }
+        // The places of the members, in ascending order, which is also the
+        // order of their ids.
+        let mut slots: Vec<usize> = chosen.iter().map(|&(slot, _)| slot).collect();
+        slots.sort_unstable();
+        if slots.windows(2).any(|pair| pair[0] == pair[1]) {
+            return None;
+        }
+        for &slot in &slots {
+            let agent = &self.agents[slot];
+            assert!(
+                usize::from(agent.spec.layer) < meshes.len(),
+                "unit {} walks on layer {}, but move_group was given {} meshes",
+                agent.id.0,
+                agent.spec.layer,
+                meshes.len()
+            );
+        }
+
+        for &slot in &slots {
+            self.leave(slot);
+        }
+        let id = GroupId(self.next_group);
+        self.next_group = self
+            .next_group
+            .checked_add(1)
+            .expect("a crowd cannot make more than 2^32 groups over its life");
+        for &(slot, spot) in &chosen {
+            let agent = &mut self.agents[slot];
+            let mesh = meshes[usize::from(agent.spec.layer)];
+            let route = member_route(mesh, agent.mover.at, &route, spot.point);
+            agent.follow = Some(route.with_stagger(agent.id.0));
+            agent.group = Some(id);
+            agent.spot = Some(spot);
+        }
+        let members: Vec<AgentId> = slots.iter().map(|&slot| self.agents[slot].id).collect();
+        limit(&mut self.agents, &members);
+        self.groups.push(Group {
+            id,
+            members,
+            waiting: 0,
+        });
+        Some(id)
+    }
+
+    /// The group a unit is in, if it is in the crowd and in a group.
+    pub fn group_of(&self, id: AgentId) -> Option<GroupId> {
+        self.slot(id).and_then(|slot| self.agents[slot].group)
+    }
+
+    /// The spot a unit was given when it was sent with its group, if it is in
+    /// one. A game that wants a new route for one member, because it stalled
+    /// or lost its way, plans one from where the member is to this spot and
+    /// gives it with [`set_member_route`](Crowd::set_member_route).
+    pub fn spot(&self, id: AgentId) -> Option<Location> {
+        let agent = &self.agents[self.slot(id)?];
+        agent.group.and(agent.spot)
+    }
+
+    /// Gives a member of a group a new route, which should end at its
+    /// [`spot`](Crowd::spot), in place of the one it has. Unlike
+    /// [`set_route`](Crowd::set_route) the unit stays in its group, so it
+    /// keeps the group's speed, and the group is not done until it has
+    /// arrived. Returns whether the unit is in the crowd and in a group; if
+    /// not, nothing is changed.
+    pub fn set_member_route(&mut self, id: AgentId, route: Path) -> bool {
+        let Some(slot) = self.slot(id) else {
+            return false;
+        };
+        let agent = &mut self.agents[slot];
+        if agent.group.is_none() {
+            return false;
+        }
+        agent.follow = Some(Follow::new(route).with_stagger(id.0));
+        true
+    }
+
+    /// The members of a group, in ascending id order, if there is such a
+    /// group: it has not arrived, or been disbanded, or lost all its members.
+    pub fn members(&self, group: GroupId) -> Option<&[AgentId]> {
+        let at = self.groups.binary_search_by_key(&group, |g| g.id).ok()?;
+        Some(&self.groups[at].members)
+    }
+
+    /// Dissolves a group. Its members keep their routes, and their speeds are
+    /// their own again. There is no [`Event::GroupArrived`] for it. Returns
+    /// whether there was such a group.
+    pub fn disband(&mut self, group: GroupId) -> bool {
+        let Ok(at) = self.groups.binary_search_by_key(&group, |g| g.id) else {
+            return false;
+        };
+        let group = self.groups.remove(at);
+        for id in group.members {
+            if let Some(slot) = self.slot(id) {
+                let agent = &mut self.agents[slot];
+                agent.group = None;
+                agent.cap = u32::MAX;
+            }
+        }
+        true
+    }
+
+    /// Takes the unit in `slot` out of its group, if it is in one. The group
+    /// ends if it has no member left, and the members that are left take the
+    /// top speed of the slowest of them.
+    fn leave(&mut self, slot: usize) {
+        let Self { agents, groups, .. } = self;
+        let agent = &mut agents[slot];
+        let Some(group) = agent.group.take() else {
+            return;
+        };
+        agent.cap = u32::MAX;
+        let id = agent.id;
+        let at = groups
+            .binary_search_by_key(&group, |g| g.id)
+            .expect("a unit's group is in the crowd");
+        let members = &mut groups[at].members;
+        if let Ok(k) = members.binary_search(&id) {
+            members.remove(k);
+        }
+        if members.is_empty() {
+            groups.remove(at);
+        } else {
+            limit(agents, &groups[at].members);
         }
     }
 
@@ -515,6 +812,7 @@ impl Crowd {
         let Self {
             settings,
             agents,
+            groups,
             ticks,
             scratch,
             ..
@@ -526,11 +824,12 @@ impl Crowd {
         // Step.
         for (agent, &want) in agents.iter_mut().zip(&scratch.chosen) {
             let mesh = meshes[usize::from(agent.spec.layer)];
-            agent.mover.step(mesh, &agent.spec.limits, want);
+            agent.mover.step(mesh, &agent.limits(), want);
         }
 
         separate(settings, agents, scratch, meshes);
         update_routes(settings, agents, meshes, *ticks, events);
+        finish_groups(agents, groups, events);
         *ticks += 1;
     }
 }
@@ -544,6 +843,7 @@ impl Agent {
             speed: self.mover.speed,
             status: self.follow.as_ref().map(Follow::status),
             next_corner: self.follow.as_ref().and_then(Follow::next_corner),
+            group: self.group,
         }
     }
 }
@@ -660,12 +960,13 @@ fn choose_one(
         grid,
     } = *round;
     let mesh = meshes[usize::from(agent.spec.layer)];
+    let limits = agent.limits();
 
     // How long it has been held up: the ticks it was on its way and went
     // slower than an eighth of its top speed, less those it did not.
     let on_its_way = agent.on_its_way();
     if on_its_way {
-        let top = u64::from(agent.spec.limits.top_speed);
+        let top = u64::from(limits.top_speed);
         let v = agent.mover.velocity;
         let (vx, vy) = (i64::from(v.x), i64::from(v.y));
         let speed = ((vx * vx + vy * vy) as u64).isqrt();
@@ -759,7 +1060,7 @@ fn choose_one(
 
     let wish = match &agent.follow {
         Some(follow) if on_its_way => Wish {
-            velocity: follow.want(&agent.mover, &agent.spec.limits),
+            velocity: follow.want(&agent.mover, &limits),
             left: u32::try_from(follow.left(&agent.mover)).unwrap_or(u32::MAX),
             waited: agent.waited,
         },
@@ -770,7 +1071,7 @@ fn choose_one(
     };
     avoid::choose(
         &agent.mover,
-        &agent.spec.limits,
+        &limits,
         agent.spec.weight,
         wish,
         neighbours,
@@ -829,8 +1130,15 @@ fn separate(
             let overlap = (together - distance) as u128;
             let total = overlap * stiffness / 1000;
             // This unit takes its share, in eighths, of the push that the
-            // two share by weight; the other unit takes the rest.
-            let k = avoid::share(agents[i].spec.weight, agents[j].spec.weight) as u128;
+            // two share by weight; the other unit takes the rest. A member
+            // of a group that has arrived holds its spot against a mate that
+            // has not: the one still walking takes the whole push.
+            let mates = agents[i].group.is_some() && agents[i].group == agents[j].group;
+            let k = match (mates, agents[i].holds(), agents[j].holds()) {
+                (true, true, false) => 0,
+                (true, false, true) => 8,
+                _ => avoid::share(agents[i].spec.weight, agents[j].spec.weight) as u128,
+            };
             let (mine, theirs) = (total * k / 8, total * (8 - k) / 8);
             let (push_i, push_j) = if distance == 0 {
                 // On top of each other: the lower id goes toward -x.
@@ -889,5 +1197,61 @@ fn update_routes(
             Some(Status::NeedsRoute) => events.push(Event::NeedsRoute(agent.id)),
             Some(Status::Moving) | None => {}
         }
+    }
+}
+
+/// Step 8: a group whose members have all arrived says so, and ends. Groups
+/// are taken in ascending id order, so their events are too.
+fn finish_groups(agents: &mut [Agent], groups: &mut Vec<Group>, events: &mut Vec<Event>) {
+    if groups.is_empty() {
+        return;
+    }
+    for group in groups.iter_mut() {
+        group.waiting = 0;
+    }
+    for agent in agents.iter() {
+        if let Some(id) = agent.group {
+            let arrived = agent.follow.as_ref().map(Follow::status) == Some(Status::Arrived);
+            if !arrived && let Ok(at) = groups.binary_search_by_key(&id, |g| g.id) {
+                groups[at].waiting += 1;
+            }
+        }
+    }
+    if groups.iter().all(|group| group.waiting > 0) {
+        return;
+    }
+    for group in groups.iter().filter(|group| group.waiting == 0) {
+        events.push(Event::GroupArrived(group.id));
+    }
+    for agent in agents.iter_mut() {
+        let Some(id) = agent.group else {
+            continue;
+        };
+        if let Ok(at) = groups.binary_search_by_key(&id, |g| g.id)
+            && groups[at].waiting == 0
+        {
+            agent.group = None;
+            agent.cap = u32::MAX;
+        }
+    }
+    groups.retain(|group| group.waiting > 0);
+}
+
+/// Gives every one of `members`, which are in the crowd, the top speed of
+/// the slowest of them.
+fn limit(agents: &mut [Agent], members: &[AgentId]) {
+    let place = |agents: &[Agent], id: AgentId| {
+        agents
+            .binary_search_by_key(&id, |a| a.id)
+            .expect("a member of a group is in the crowd")
+    };
+    let cap = members
+        .iter()
+        .map(|&id| agents[place(agents, id)].spec.limits.top_speed)
+        .min()
+        .unwrap_or(u32::MAX);
+    for &id in members {
+        let at = place(agents, id);
+        agents[at].cap = cap;
     }
 }

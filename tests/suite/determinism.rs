@@ -303,11 +303,11 @@ fn moving_the_map_by_whole_millimetres_moves_every_answer_by_as_much() {
 /// kinds, run for 400 ticks, as the numbers it answers: every tick, every
 /// unit's place, velocity, heading, speed and status, and every event.
 /// Places are told apart as in `motion_answers`.
-fn steering_answers(origin: Point) -> (Answers, [usize; 4]) {
+fn steering_answers(origin: Point) -> (Answers, [usize; 5]) {
     let mut answers = Answers::default();
-    // How many of each kind of event there were: corners, arrivals, stalls
-    // and calls for a new route.
-    let mut counts = [0; 4];
+    // How many of each kind of event there were: corners, arrivals, stalls,
+    // calls for a new route, and groups that arrived.
+    let mut counts = [0; 5];
     for seed in 1..=4_u64 {
         let mut world = scattered(seed, origin, true);
         let mut crowd = Crowd::new(CrowdSettings::default());
@@ -342,6 +342,7 @@ fn steering_answers(origin: Point) -> (Answers, [usize; 4]) {
                     Event::Arrived(_) => 1,
                     Event::Stalled(_) => 2,
                     Event::NeedsRoute(_) => 3,
+                    Event::GroupArrived(_) => 4,
                 }] += 1;
             }
         }
@@ -368,6 +369,7 @@ fn record_crowd(answers: &mut Answers, crowd: &Crowd, events: &[Event]) {
             Event::Arrived(id) => [1, id.index() as i64, 0],
             Event::Stalled(id) => [2, id.index() as i64, 0],
             Event::NeedsRoute(id) => [3, id.index() as i64, 0],
+            Event::GroupArrived(group) => [4, group.index() as i64, 0],
         });
     }
     answers.plain.push(events.len() as i64);
@@ -376,7 +378,7 @@ fn record_crowd(answers: &mut Answers, crowd: &Crowd, events: &[Event]) {
 /// The fingerprint of the steering answers above, with the maps at the
 /// origin. Like the others, it must come out the same on every platform and
 /// changes only when the crowd is meant to behave differently.
-const RECORDED_STEERING: u64 = 0x10ad_314a_7249_ad0b;
+const RECORDED_STEERING: u64 = 0x667b_2822_08ea_a7bd;
 
 #[test]
 fn steering_matches_the_recorded_fingerprint() {
@@ -455,4 +457,156 @@ fn a_crowd_cloned_part_way_carries_on_as_the_original_does() {
     }
     assert_eq!(a, b);
     assert_eq!(crowd.tick_count(), copy.tick_count());
+}
+
+// -------------------------------------------------------------- groups
+
+/// Spots round goals, who takes which, and three groups of 12 on each of
+/// four random maps with obstacles of both kinds, run for 600 ticks, as the
+/// numbers they answer: every spot asked for, every assignment, and then, as
+/// for any crowd, every tick's places, velocities, statuses and events.
+/// Places are told apart as in `motion_answers`.
+fn group_answers(origin: Point) -> (Answers, [usize; 5]) {
+    let mut answers = Answers::default();
+    let mut counts = [0; 5];
+    for seed in 1..=4_u64 {
+        let mut world = scattered(seed, origin, true);
+        // Spots round goals, anywhere, and the units that take them.
+        for _ in 0..30 {
+            let from = world.spot();
+            let goal = world.spot().point;
+            let count = 1 + world.rng.below(30);
+            let spacing = 400 + world.rng.below(1200) as i32;
+            let spots = world.mesh.spots_round(from, goal, count, spacing);
+            answers.plain.push(spots.len() as i64);
+            spots.iter().for_each(|&spot| answers.location(spot));
+            let units: Vec<Point> = (0..spots.len()).map(|_| world.spot().point).collect();
+            let points: Vec<Point> = spots.iter().map(|spot| spot.point).collect();
+            answers
+                .plain
+                .extend(assign(&units, &points).iter().map(|&k| k as i64));
+        }
+        // Three groups, with the speeds of their members different.
+        let mut crowd = Crowd::new(CrowdSettings::default());
+        for _ in 0..3 {
+            // 12 units within a few metres of a place, and a goal 4 to 10 m
+            // from it if there is one.
+            let base = world.spot().point;
+            let mut ids = Vec::new();
+            for k in 0..12 {
+                let near = p(
+                    base.x + world.rng.below(6001) as i32 - 3000,
+                    base.y + world.rng.below(6001) as i32 - 3000,
+                );
+                let start = world.mesh.nearest(near, 4000).unwrap();
+                let mut limits = typical_limits();
+                limits.top_speed = 150_000 + 25_000 * (k % 5);
+                limits.radius = 250;
+                ids.push(crowd.add(
+                    AgentSpec {
+                        layer: 0,
+                        limits,
+                        weight: [1, 1, 2][k as usize % 3],
+                    },
+                    start,
+                    Angle(world.rng.below(1 << 32) as u32),
+                ));
+            }
+            let mut goal = world.spot();
+            for _ in 0..30 {
+                let apart = dist(goal.point, base);
+                if (4000..=10_000).contains(&apart) {
+                    break;
+                }
+                goal = world.spot();
+            }
+            let first = crowd.agent(ids[0]).unwrap().at;
+            let Ok(path) = world.mesh.find_path_toward(first.point, goal.point, 2000) else {
+                answers.plain.push(-1);
+                continue;
+            };
+            let spots = world.mesh.spots_round(first, goal.point, 12, 700);
+            if spots.len() < 12 {
+                answers.plain.push(-2);
+                continue;
+            }
+            let here: Vec<Point> = ids
+                .iter()
+                .map(|&id| crowd.agent(id).unwrap().at.point)
+                .collect();
+            let there: Vec<Point> = spots.iter().map(|spot| spot.point).collect();
+            let taken = assign(&here, &there);
+            answers.plain.extend(taken.iter().map(|&k| k as i64));
+            let mine: Vec<Location> = taken.iter().map(|&k| spots[k]).collect();
+            let group = crowd.move_group(&[&world.mesh], &ids, path, &mine);
+            answers
+                .plain
+                .push(group.map_or(-3, |group| group.index() as i64));
+        }
+        let mut events = Vec::new();
+        for _ in 0..600 {
+            crowd.tick(&[&world.mesh], &mut events);
+            record_crowd(&mut answers, &crowd, &events);
+            for &event in &events {
+                counts[match event {
+                    Event::Corner { .. } => 0,
+                    Event::Arrived(_) => 1,
+                    Event::Stalled(_) => 2,
+                    Event::NeedsRoute(_) => 3,
+                    Event::GroupArrived(_) => 4,
+                }] += 1;
+            }
+        }
+    }
+    (answers, counts)
+}
+
+/// The fingerprint of the group answers above, with the maps at the origin.
+/// Like the others, it must come out the same on every platform and changes
+/// only when spots, assignments or groups are meant to behave differently.
+const RECORDED_GROUPS: u64 = 0x364f_07b2_72ea_e27b;
+
+#[test]
+fn groups_match_the_recorded_fingerprint() {
+    let (answers, counts) = group_answers(p(0, 0));
+    // FNV-1a over every number of every answer.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |value: i64| {
+        for byte in value.to_le_bytes() {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    answers.plain.iter().for_each(|&n| mix(n));
+    answers.points.iter().for_each(|q| {
+        mix(q.x.into());
+        mix(q.y.into());
+    });
+    // The groups must make the answers worth fingerprinting: many units on
+    // the move, and some groups that arrive whole.
+    assert!(answers.plain.len() > 200_000, "{}", answers.plain.len());
+    assert!(
+        counts[0] > 100 && counts[1] > 50 && counts[4] >= 3,
+        "{counts:?}"
+    );
+    assert_eq!(
+        hash, RECORDED_GROUPS,
+        "groups changed; if that is intended, set RECORDED_GROUPS to {hash:#018x}"
+    );
+}
+
+#[test]
+fn moving_the_map_moves_every_spot_and_every_group_by_as_much() {
+    let offset = p(-123_457, 98_761);
+    let (here, there) = (group_answers(p(0, 0)).0, group_answers(offset).0);
+    assert_eq!(here.plain, there.plain);
+    let moved = |q: &Point| p(q.x + offset.x, q.y + offset.y);
+    assert_eq!(
+        here.points.iter().map(moved).collect::<Vec<_>>(),
+        there.points
+    );
+}
+
+#[test]
+fn the_same_groups_built_twice_run_the_same() {
+    assert_eq!(group_answers(p(0, 0)), group_answers(p(0, 0)));
 }

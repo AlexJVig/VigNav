@@ -12,6 +12,7 @@ mod build;
 mod determinism;
 mod following;
 mod generation;
+mod groups;
 mod lookup;
 mod motion;
 mod obstacles;

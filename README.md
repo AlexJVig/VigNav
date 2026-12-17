@@ -6,8 +6,8 @@ steering that give the same result on every machine in a lockstep match.
 **Status.** Loading a navmesh or generating one from terrain, looking points
 up on it, finding paths across it, laying obstacles over it at run time,
 moving units along a route over the ground, and keeping a crowd of units off
-each other and off the walls work and are tested. Moving units in groups is on
-the roadmap below.
+each other and off the walls, and sending units to one place together as a
+group, work and are tested.
 
 VigNav is an independent project built from published algorithms. Its feature
 set is modelled on what commercial navigation middleware such as NavPower
@@ -42,6 +42,12 @@ file formats with it.
   it (`avoid::choose`, sampled velocity obstacles), steps, and is pushed off
   any unit it still overlaps. A heavy unit holds its line and a light one
   gives way; two units that meet head on both keep to the right.
+- **Group.** `NavMesh::spots_round` gives a spot for each unit of a group round
+  a goal, `assign` shares the spots out so that no walk is longer than it need
+  be and none cross, and `Crowd::move_group` sends the units: one route for the
+  group, the speed of its slowest member, and each member to its own spot. The
+  crowd says `GroupArrived` once each has reached its spot. Members that have
+  arrived can still be pushed off their spots by others: see Groups below.
 
 ```rust
 use vignav::geom::grow_convex;
@@ -229,7 +235,7 @@ for _ in 0..200 {
         match event {
             Event::Arrived(id) => { /* done: give it the next order */ }
             Event::Stalled(id) | Event::NeedsRoute(id) => { /* plan again */ }
-            Event::Corner { .. } => {}
+            Event::Corner { .. } | Event::GroupArrived(_) => {}
         }
     }
 }
@@ -276,6 +282,8 @@ routes in does not change what happens:
    per unit, so the order of the pairs does not matter.
 7. **Update.** Each route looks at where its unit got to, and the crowd emits
    `Corner`, `Arrived`, `Stalled` and `NeedsRoute` events, in id order.
+8. **Groups.** A group whose members have all arrived emits `GroupArrived`, after
+   the events of the units, in ascending group order, and is dissolved.
 
 - **Weights.** A unit of weight `w_A` takes `8 · w_B / (w_A + w_B)` eighths of
   the avoiding in a meeting with a unit of weight `w_B`. Equal weights share
@@ -296,6 +304,82 @@ routes in does not change what happens:
   through each other, what a unit does at its goal, aircraft, and any rule
   about who has the right of way beyond weight. The crowd keeps units off each
   other; it does not decide who matters more.
+
+### Groups
+
+Units that are sent to one place together go as a group. The mesh finds the
+spots, `assign` shares them out, and the crowd sends the units:
+
+```rust
+use vignav::{assign, Event};
+
+// With `crowd` and `mesh` as above, and `units` the ids of the units to send.
+let first = crowd.agent(units[0]).unwrap().at;
+let route = mesh.find_path_toward(first.point, goal, 500)?;
+// A spot for each unit, 1.2 m apart, in sight of the goal.
+let spots = mesh.spots_round(first, goal, units.len(), 1_200);
+let here: Vec<Point> = units.iter().map(|&id| crowd.agent(id).unwrap().at.point).collect();
+let there: Vec<Point> = spots.iter().map(|spot| spot.point).collect();
+let mine: Vec<_> = assign(&here, &there).iter().map(|&k| spots[k]).collect();
+let group = crowd.move_group(&[&mesh], &units, route, &mine).unwrap();
+// ... and every tick, `Event::GroupArrived(group)` says they are all in place.
+```
+
+- **Spots.** `spots_round(from, goal, count, spacing)` takes the point of
+  ordinary ground nearest to `goal` that a unit at `from` can reach, within
+  100 m, as the centre, and then the places of a square lattice of side
+  `spacing` through it, nearest first (ties by the vertical step, then the
+  horizontal one, so the order is exact). A place is kept if it is on ordinary
+  ground and the centre can see it, so no spot is round a wall from the goal.
+  The search stops at `count` spots or 32 lattice steps from the centre. The
+  spots of a goal in a wall, on avoided ground, or on another island are on
+  the nearest ground the group can use; with none within 100 m there are none.
+- **Who takes which.** `assign` is the Hungarian method (Kuhn, Munkres, with
+  potentials) on the walks in whole micrometres, so the total walk is the
+  least there is, to a micrometre for each unit. Equal totals go to the lower
+  index, so the answer is always the same. The walks are then tested for
+  crossing, exactly, and any two that cross are swapped, which is always
+  shorter, so no two walks cross. The cost is about *n*² · *m* steps
+  for *n* units and *m* spots, and is given under Cost below.
+- **One route, one speed.** Every member follows the route's points after the
+  first, then goes to its own spot; a member that cannot see the route's
+  second point from where it stands first walks to the route's start. The
+  members' top speeds are all lowered to the slowest member's, in their
+  steering and in their steps; acceleration, braking and turn stay their own.
+- **Leaving.** A member leaves its group, and the speed of the rest goes up if
+  it was the slowest, when it is given its own route with `set_route`, is
+  stopped, is removed, or is put in another group. `disband` ends a group and
+  leaves its members on their routes. A group with no member left ends without
+  `GroupArrived`. `Stalled` and `NeedsRoute` members stay in the group, which
+  is then not done: the game gives the member a route to its spot.
+- **Members steer round each other.** Members are neighbours to each other in
+  avoidance like any other units. The other way, members pushed apart by
+  separation alone and left out of each other's avoidance, was tried first
+  and again later, and arrives more units but overlaps them: on open ground
+  (48 groups of 10 on 12 random maps) 415 of 480 arrive against 359, and the
+  gap scene (eight units through a gap one unit wide, one of them slower) is
+  done by tick 100 against 149; but two members stayed overlapped by 559 mm
+  of 1000 for half a second, and two units of different groups by 355 mm,
+  where with avoidance it is 0 and 2 mm. The units sent one by one to the
+  same spots arrive 348 of 480.
+- **Holding a spot, and not holding it.** A member that has arrived does not
+  give way to a member of its group that has not in separation: the one still
+  walking takes the whole push. That is all it holds: in avoidance it gives
+  way as any unit at rest does, to the members that come after it and to
+  units passing, and nothing brings it back. When a group arrives its members
+  are near their spots, and not always on them: in the groups of 10, 42 of the
+  50 members of the 5 groups that arrive whole are more than 100 mm off
+  (27 of 120 with separation alone), and in the gap scene one is 2.8 m off.
+  Making members that are in place stand firm against those still walking
+  jammed the gap (seven of eight arrive), and sending a member that was
+  pushed off its spot back to it kept groups from ever being done. This is
+  the open problem of groups; a unit at rest going back to its place after it
+  gave way is listed under Later.
+- **New routes for members.** `Crowd::spot` gives the spot a member was sent
+  to, and `Crowd::set_member_route` gives it a route, from where it is to its
+  spot, while it stays in its group with the group's speed. A game plans one
+  for each member that reports `Stalled` or `NeedsRoute`, and does not send
+  the whole group again.
 
 ## Limits
 
@@ -325,18 +409,39 @@ routes in does not change what happens:
   unit after 100 ticks (5 s) without 500 mm of progress, not the 40 of a unit on
   its own, and a stalled unit stops for good until it is given a route. In a
   dense crowd, units that get stuck in doors, or in a pocket of units that have
-  arrived, report `Stalled` too, and a unit pushed off its route reports
-  `NeedsRoute`: a crowd needs its routes planned again, which a game does.
-  Among many obstacles this happens often: in the timing example's two armies of
-  250 crossing 600 obstacles, the crowd asked for about 1100 new routes in a
-  minute. Following a corridor of polygons instead of a line of sight to the
-  next corner would cut that; it is listed under Later. On
+  arrived, report `Stalled` too. A unit reports `NeedsRoute` only when it is
+  lost: it cannot see the corner it steers for and is more than 6 m
+  (`FollowSettings::lost_reach`) from its route; a unit pushed aside by a crowd
+  goes on, and slides along walls, and reports `Stalled` if that gets it
+  nowhere. A crowd needs its routes planned again, which a game does. Among
+  many obstacles this happens often: in the timing example's two armies of
+  250 crossing 600 obstacles, the crowd asked for about 365 new routes in a
+  minute (1100 when a unit pushed off its leg asked for one at once). Following
+  a corridor of polygons instead of a line of sight to the next corner would
+  cut that; it is listed under Later. On
   open ground, with no route given again, 94.6 per cent of 480 units arrive
   (twelve crowds of 40, goals a metre apart), and 98.5 per cent when each is
   given up to five new routes. Units that have
   arrived and are given way to are pushed aside by units passing, and do not go
   back: after a long run some are 2 to 3 m from where they stopped. A unit's
   weight is all that tells who gives way.
+- **Groups.** A group keeps no shape on the way: members go at the slowest
+  member's speed, along one route, and each is on its own spot only at the
+  end, and not for long: see Groups above. Spots are on a square lattice in
+  sight of the goal, so a goal in a small room has room for few, and a group
+  of more than about 3,200 gets no more. The assignment costs about *n*³
+  steps: about 9 ms for 200 units and 0.17 ms for 50 (see the timing
+  example), so a very large group should be split, and a group of a thousand
+  units is a call to make in parts, or over several ticks. In the test of 48
+  groups of 10 on open ground with no route given again, 74.8 per cent of the
+  480 units arrive and 5 of the groups arrive whole, against 72.5 per cent of
+  the same units sent one by one to the same spots (stage 2's units, each to a
+  goal of its own, do 94.6); with a route to its own spot for a member that
+  stalls, up to five times, 91.9 against 91.5 per cent. In mazes one unit
+  wide, with members given routes up to five times, 48 per cent of the 380
+  units arrive, against 56 per cent of the same units sent one by one and 74
+  per cent of units each sent to a goal; with units half as wide, 73 per cent
+  of the 440, against 76 and 98.
 - **Ground only.** A unit moves over one mesh, on the surface it is on. It
   does not climb or fall between surfaces that overlap.
 - **Generation.** The input is a grid of square cells; blocked ground follows
@@ -380,14 +485,14 @@ Rust 1.98 or newer, edition 2024; the toolchain is pinned in
 1. **Navmesh and queries.** Done, within the limits above.
 2. **Generation.** Done for grids of cells, within the limits above.
 3. **Obstacles.** Done, within the limits above.
-4. **Steering.** Moving along a route on the ground and local avoidance are
-   done, within the limits above. Group movement is next.
+4. **Steering.** Done, within the limits above.
 5. **Later.** Heights; a minimum turning radius; the walls at each corner of a
    route; a cost per area; provably shortest routes; links along
    part of an edge; tiles, streaming and serialisation; jump and
    point-to-point links; generation from arbitrary 3D geometry; flying and
    swimming volumes; debug tooling; ORCA as a second avoider; following a
-   corridor of polygons, repaired as a unit is pushed; a unit at rest going back to its place after it gave way; saving a
+   corridor of polygons, repaired as a unit is pushed; a unit at rest going back to its place after it gave way; formations
+   that hold a shape on the way; flow fields for very large groups; saving a
    crowd to bytes.
 
 ## Tests
@@ -414,8 +519,9 @@ The suite lives in `tests/suite/`, one module per flow:
 | `motion` | Angles, limits, `cast`, `move_along`, `walls_near` and `Mover`, with known answers and on random maps |
 | `following` | One unit on a route: a run worked out by hand, corners, a unit put off its route, a stuck unit, a heavy one, and units on overlapping surfaces |
 | `avoidance` | Crowds: units passing head on, a gap one unit wide, eight swapping places, heavy against light, a unit at rest that gives way and one that holds its place, a goal that touches a unit at rest, separation, a wall laid in front of a unit, and routes given in a different order |
-| `random` | Random maps, checked against independent searches, units that follow routes across them, and crowds that cross open ground and mazes, with and without sending a stalled unit again |
-| `determinism` | Recorded fingerprints of routes, of generated meshes, of movement and of steering, which must match on every platform |
+| `random` | Random maps, checked against independent searches, units that follow routes across them, and crowds and groups that cross open ground and mazes, with and without sending a stalled unit again |
+| `groups` | Spots round a goal on open ground, in corners, round walls, on islands, in blocked and avoided ground; `assign` against hand-worked answers and brute force, with no two walks crossing; eight units through a gap with one slower than the rest; two groups crossing; members leaving by `set_route`, `stop`, `remove` and a new group; `spot` and `set_member_route`; `disband`; calls that cannot be made; and the order of calls |
+| `determinism` | Recorded fingerprints of routes, of generated meshes, of movement, of steering and of groups, which must match on every platform |
 
 To cover something new, add a test to the module it belongs to. A scenario is
 usually a small map drawn as text:
@@ -436,10 +542,12 @@ value. Update it only when the change is meant.
 For speed, `cargo run --release --example timing` prints rough timings of
 route queries, obstacle changes, generation, `cast`, `move_along`,
 `walls_near` and a thousand units following routes, on a map the size of a
-large one. It ends with crowds on the same map: two armies of 250 crossing,
-2000 units with random goals, and 500 standing still. As a game does, it
-gives a unit that reports `Stalled` or `NeedsRoute` a new route, up to five
-times, and times that apart from the tick. It counts allocations too: in
+large one, and of the spots round a goal and who takes which, for 50 and 200
+units. It ends with crowds on the same map: two armies of 250 crossing, 2000
+units with random goals, ten groups of 50, and 500 standing still. As a game
+does, it gives a unit that reports `Stalled` or `NeedsRoute` a new route (a
+member of a group, a route to its spot), up to five times, and times that
+apart from the tick. It counts allocations too: in
 these runs a tick of a crowd allocates nothing after the tenth tick, when its
 buffers have grown.
 

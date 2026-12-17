@@ -21,8 +21,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use vignav::{
-    AgentSpec, Angle, Crowd, CrowdSettings, Event, Follow, FollowSettings, Kinematics, Layer,
-    Location, Mover, NavMesh, ObstacleKind, Path, Point, Status, Terrain,
+    AgentId, AgentSpec, Angle, Crowd, CrowdSettings, Event, Follow, FollowSettings, Kinematics,
+    Layer, Location, Mover, NavMesh, ObstacleKind, Path, Point, Status, Terrain, assign,
 };
 
 /// How many times the program has asked for memory.
@@ -324,6 +324,45 @@ fn main() {
             .collect(),
     );
 
+    // Spots round a goal and who takes which, for a group of 50 and one of
+    // 200 units: a block of units where the first stands, and a goal
+    // somewhere else on the map. Each call is timed alone, best of three.
+    for count in [50_usize, 200] {
+        let (mut round, mut share, mut both) = (Vec::new(), Vec::new(), Vec::new());
+        for k in 0..200 {
+            let (from, goal) = (spots[k], spots[2000 + k].point);
+            let block: Vec<Point> = mesh
+                .spots_round(from, from.point, count, 1200)
+                .iter()
+                .map(|spot| spot.point)
+                .collect();
+            let there: Vec<Point> = mesh
+                .spots_round(from, goal, count, 1200)
+                .iter()
+                .map(|spot| spot.point)
+                .collect();
+            if block.len() < count || there.len() < count {
+                continue;
+            }
+            let found = best_of_three(&|| {
+                std::hint::black_box(mesh.spots_round(from, goal, count, 1200));
+            });
+            let shared = best_of_three(&|| {
+                std::hint::black_box(assign(&block, &there));
+            });
+            round.push(found);
+            share.push(shared);
+            both.push(found + shared);
+        }
+        let asked = round.len();
+        report(
+            &format!("{count} units, spots round a goal ({asked} goals)"),
+            round,
+        );
+        report(&format!("{count} units, who takes which spot"), share);
+        report(&format!("{count} units, both"), both);
+    }
+
     // A thousand units on routes between random places they can reach, for
     // 600 ticks (30 s at 20 ticks a second). A tick is the three calls a game
     // makes for each unit still on its way; routes are found beforehand.
@@ -413,6 +452,29 @@ fn main() {
         &mesh,
         &spread,
         300,
+        &mut rng,
+    );
+
+    // (d) Ten groups of 50, each starting as a block where its first unit
+    // stands and sent to a random place with one route, to spots 1.2 m apart.
+    // Like the others, 1200 ticks (60 s), with a group that has a member
+    // stuck or without a route sent again, up to five times.
+    let mut blocks: Vec<(Vec<Location>, Location)> = Vec::new();
+    while blocks.len() < 10 {
+        let (from, goal) = (
+            spot_between(&mut rng, 0, width),
+            spot_between(&mut rng, 0, width),
+        );
+        let start = mesh.spots_round(from, from.point, 50, 1200);
+        if start.len() == 50 && mesh.find_path_between(from, goal).is_some() {
+            blocks.push((start, goal));
+        }
+    }
+    group_run(
+        "(d) ten groups of 50, 1200 ticks",
+        &mesh,
+        &blocks,
+        1200,
         &mut rng,
     );
 
@@ -515,6 +577,125 @@ fn crowd_run(
     if new_routes > 0 {
         println!(
             "    and {new_routes} new routes, {:.3} ms a tick on average, worst {:.2} ms",
+            routing / ticks as f64,
+            worst_routing
+        );
+    }
+}
+
+/// Runs groups, each a block of units that starts where it is and goes to a
+/// goal, for `ticks` ticks, and prints how long a tick took, what it
+/// allocated and how many groups arrived.
+fn group_run(
+    label: &str,
+    mesh: &NavMesh,
+    groups: &[(Vec<Location>, Location)],
+    ticks: u64,
+    rng: &mut Rng,
+) {
+    let limits = Kinematics::per_second(500, 5000, 5000, 10_000, 6000, 20);
+    let spec = AgentSpec {
+        layer: 0,
+        limits,
+        weight: 1,
+    };
+    let mut crowd = Crowd::new(CrowdSettings::default());
+    let mut members: Vec<Vec<AgentId>> = Vec::new();
+    for (starts, _) in groups {
+        let ids: Vec<AgentId> = starts
+            .iter()
+            .map(|&at| crowd.add(spec, at, Angle(rng.below(1 << 32) as u32)))
+            .collect();
+        members.push(ids);
+    }
+    // Sends the units `ids` to `goal`: one route from the first, spots for
+    // all, and each unit the spot that `assign` gives it. Returns whether the
+    // group was sent. (A member that stalls is not sent again with its group:
+    // it is given a route to its own spot, below.)
+    let send = |crowd: &mut Crowd, ids: &[AgentId], goal: Location| -> bool {
+        let views: Vec<Location> = ids
+            .iter()
+            .map(|&id| crowd.agent(id).expect("the unit is in the crowd").at)
+            .collect();
+        let Some(path) = mesh.find_path_between(views[0], goal) else {
+            return false;
+        };
+        let spots = mesh.spots_round(views[0], goal.point, ids.len(), 1200);
+        if spots.len() < ids.len() {
+            return false;
+        }
+        let here: Vec<Point> = views.iter().map(|at| at.point).collect();
+        let there: Vec<Point> = spots.iter().map(|spot| spot.point).collect();
+        let mine: Vec<Location> = assign(&here, &there).iter().map(|&k| spots[k]).collect();
+        crowd.move_group(&[mesh], ids, path, &mine).is_some()
+    };
+    let mut sent = 0;
+    for (g, (_, goal)) in groups.iter().enumerate() {
+        if send(&mut crowd, &members[g], *goal) {
+            sent += 1;
+        }
+    }
+    // How many routes each unit has been given again.
+    let mut tries = vec![0_u8; members.iter().map(Vec::len).sum()];
+    let (mut new_routes, mut routing, mut worst_routing) = (0, 0.0_f64, 0.0_f64);
+    let mut events = Vec::with_capacity(8192);
+    let mut times = Vec::with_capacity(ticks as usize);
+    let (mut arrived, mut groups_arrived) = (0, 0);
+    let (mut allocated, mut worst_allocated) = (0, 0);
+    for tick in 0..ticks {
+        let before = ALLOCATIONS.load(Ordering::Relaxed);
+        let began = Instant::now();
+        crowd.tick(&[mesh], &mut events);
+        times.push(began.elapsed().as_secs_f64() * 1e3);
+        let made = ALLOCATIONS.load(Ordering::Relaxed) - before;
+        if tick >= 10 {
+            allocated += made;
+            worst_allocated = worst_allocated.max(made);
+        }
+        let mut again: Vec<AgentId> = Vec::new();
+        for event in &events {
+            match *event {
+                Event::Arrived(_) => arrived += 1,
+                Event::GroupArrived(_) => groups_arrived += 1,
+                Event::Stalled(id) | Event::NeedsRoute(id) => again.push(id),
+                Event::Corner { .. } => {}
+            }
+        }
+
+        // A member that stalls or loses its way is given a route from where
+        // it is to its own spot, up to 5 times, and stays in its group.
+        let began = Instant::now();
+        for id in again {
+            let k = id.index() as usize;
+            if tries[k] >= 5 {
+                continue;
+            }
+            let (Some(spot), Some(view)) = (crowd.spot(id), crowd.agent(id)) else {
+                continue;
+            };
+            if let Some(path) = mesh.find_path_between(view.at, spot)
+                && crowd.set_member_route(id, path)
+            {
+                tries[k] += 1;
+                new_routes += 1;
+            }
+        }
+        let spent = began.elapsed().as_secs_f64() * 1e3;
+        routing += spent;
+        worst_routing = worst_routing.max(spent);
+    }
+    times.sort_by(f64::total_cmp);
+    let at = |q: usize| times[(times.len() * q / 100).min(times.len() - 1)];
+    println!(
+        "{label}: median tick {:.2} ms, 95th percentile {:.2} ms, worst {:.2} ms; {sent} groups sent, {arrived} units arrived, {groups_arrived} groups arrived; {:.2} allocations a tick after the tenth (at most {worst_allocated})",
+        at(50),
+        at(95),
+        times[times.len() - 1],
+        allocated as f64 / (ticks - 10) as f64
+    );
+    if new_routes > 0 {
+        println!(
+            "    and {new_routes} new routes for members, {:.3} ms a tick on average, worst {:.2} ms",
             routing / ticks as f64,
             worst_routing
         );

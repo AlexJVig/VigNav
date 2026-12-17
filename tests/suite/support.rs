@@ -8,8 +8,9 @@ use std::collections::BinaryHeap;
 pub use vignav::geom::{COORD_LIMIT, convex_hull, cross, dist, dist_sq, grow_convex};
 pub use vignav::{
     AgentId, AgentSpec, AgentView, Angle, Coord, Crowd, CrowdSettings, Event, Follow,
-    FollowSettings, GenerateError, Hit, Kinematics, Layer, Location, MeshError, Mover, NavMesh,
-    ObstacleId, ObstacleKind, Path, PathError, Point, PolyId, Status, Terrain, Velocity,
+    FollowSettings, GenerateError, GroupId, Hit, Kinematics, Layer, Location, MeshError, Mover,
+    NavMesh, ObstacleId, ObstacleKind, Path, PathError, Point, PolyId, Status, Terrain, Velocity,
+    assign,
 };
 
 /// One metre.
@@ -642,6 +643,9 @@ pub struct Config {
     /// What every unit can do. The default is [`typical_limits`] of the
     /// radius.
     pub limits: Option<Kinematics>,
+    /// The top speed, in micrometres a tick, of units by letter, in place of
+    /// that of `limits`. Any unit not listed has the top speed of `limits`.
+    pub top_speeds: Vec<(char, u32)>,
     pub settings: CrowdSettings,
     /// Obstacles laid on the mesh before any route is planned.
     pub obstacles: Vec<(Vec<Point>, ObstacleKind)>,
@@ -658,6 +662,7 @@ impl Default for Config {
             weights: Vec::new(),
             standing: Vec::new(),
             limits: None,
+            top_speeds: Vec::new(),
             settings: CrowdSettings::default(),
             obstacles: Vec::new(),
             route_order: Vec::new(),
@@ -678,7 +683,9 @@ impl Default for Config {
 /// - its own step was no longer than its speed and 2 mm, and what else moved
 ///   it, the push of the units it overlapped, was no more than those units
 ///   allow;
-/// - events come in ascending id order, and a route is arrived at once.
+/// - events come in ascending id order, with the events of groups after
+///   those of units, and a route is arrived at once;
+/// - a unit in a group goes no faster than the slowest member's top speed.
 ///
 /// A failed check, or a failed [`Scenario::require`], panics with a picture
 /// of the map at that tick.
@@ -696,9 +703,21 @@ pub struct Scenario {
     pub events: Vec<(u64, Event)>,
     /// What each unit was doing before the first tick.
     pub before: Vec<Seen>,
+    /// Every group sent with [`Scenario::send_group`], in the order sent.
+    pub groups: Vec<Sent>,
     /// How many routes each unit was given, and how many times it arrived.
     routes: Vec<u32>,
     arrivals: Vec<u32>,
+}
+
+/// A group sent by [`Scenario::send_group`].
+#[derive(Clone, Debug)]
+pub struct Sent {
+    pub id: GroupId,
+    /// The members, by place, in the order they were given.
+    pub members: Vec<usize>,
+    /// The spot each member was given, in the same order.
+    pub spots: Vec<Point>,
 }
 
 impl Scenario {
@@ -775,7 +794,7 @@ impl Scenario {
                 edit.add(shape, *kind).unwrap();
             }
         }
-        let limits = config.limits.unwrap_or_else(|| {
+        let kinds = config.limits.unwrap_or_else(|| {
             let mut limits = typical_limits();
             limits.radius = config.radius;
             limits
@@ -785,6 +804,10 @@ impl Scenario {
         let mut before = Vec::new();
         let mut routes = Vec::new();
         for plan in &plans {
+            let mut limits = kinds;
+            if let Some(&(_, top)) = config.top_speeds.iter().find(|&&(l, _)| l == plan.letter) {
+                limits.top_speed = top;
+            }
             let at = standing(&mesh, plan.start);
             let heading = plan
                 .goal
@@ -839,6 +862,7 @@ impl Scenario {
             trace: Vec::new(),
             events: Vec::new(),
             arrivals: vec![0; routes.len()],
+            groups: Vec::new(),
             routes,
             before,
         };
@@ -863,10 +887,54 @@ impl Scenario {
         self.give(unit, path)
     }
 
+    /// Gives unit `unit` (by place), which is in a group, a new route to its
+    /// spot, and keeps it in the group.
+    pub fn give_member(&mut self, unit: usize, path: Path) -> bool {
+        self.routes[unit] += 1;
+        self.crowd.set_member_route(self.units[unit].id, path)
+    }
+
     /// Gives unit `unit` (by place) a route.
     pub fn give(&mut self, unit: usize, path: Path) -> bool {
         self.routes[unit] += 1;
         self.crowd.set_route(self.units[unit].id, Follow::new(path))
+    }
+
+    /// Sends the units `members` (by place) as one group to `goal`: see
+    /// [`send_group_to`]. Returns the group, or `None` if it was not sent.
+    pub fn send_group(
+        &mut self,
+        members: &[usize],
+        goal: Point,
+        spacing: Coord,
+    ) -> Option<GroupId> {
+        let ids: Vec<AgentId> = members.iter().map(|&m| self.units[m].id).collect();
+        let (id, spots) = send_group_to(&self.mesh, &mut self.crowd, &ids, goal, spacing)?;
+        for &member in members {
+            self.routes[member] += 1;
+        }
+        self.groups.push(Sent {
+            id,
+            members: members.to_vec(),
+            spots,
+        });
+        Some(id)
+    }
+
+    /// The most speed unit `id` may have: its own top speed, or the slowest
+    /// top speed in its group.
+    pub fn top_speed(&self, id: AgentId) -> u32 {
+        let own = |id: AgentId| {
+            let unit = self.units.iter().find(|unit| unit.id == id).unwrap();
+            unit.limits.top_speed
+        };
+        match self.crowd.group_of(id) {
+            Some(group) => {
+                let members = self.crowd.members(group).unwrap();
+                members.iter().map(|&member| own(member)).min().unwrap()
+            }
+            None => own(id),
+        }
     }
 
     /// The place of the unit drawn as `letter`.
@@ -899,6 +967,12 @@ impl Scenario {
     /// One tick, with every check.
     pub fn step(&mut self) {
         let before: Vec<Seen> = self.trace.last().unwrap_or(&self.before).clone();
+        // The most speed each unit may have this tick.
+        let tops: Vec<u32> = self
+            .units
+            .iter()
+            .map(|unit| self.top_speed(unit.id))
+            .collect();
         let mut events = Vec::new();
         self.crowd.tick(&[&self.mesh], &mut events);
         let after: Vec<Seen> = self
@@ -928,8 +1002,11 @@ impl Scenario {
             if self.blocked_at(now.at.point) {
                 fail(format!("is in blocked ground at {:?}", now.at.point));
             }
-            if now.speed > limits.top_speed {
-                fail(format!("speed {} is over the top speed", now.speed));
+            if now.speed > tops[i] {
+                fail(format!(
+                    "speed {} is over the top speed {}",
+                    now.speed, tops[i]
+                ));
             }
             if now.speed > was.speed.saturating_add(limits.accel)
                 || now.speed.saturating_add(limits.brake) < was.speed
@@ -961,15 +1038,28 @@ impl Scenario {
             }
         }
 
-        // Events: in ascending id order, and one arrival for each route.
-        for pair in events.windows(2) {
-            let (a, b) = (event_agent(pair[0]), event_agent(pair[1]));
-            if a > b {
-                self.fail(&format!(
-                    "tick {}: events out of order: {events:?}",
-                    self.tick
-                ));
-            }
+        // Events: those of units in ascending id order, then those of groups
+        // in ascending id order, and one arrival for each route.
+        let in_order = |events: &[Event]| {
+            let agents: Vec<AgentId> = events.iter().filter_map(|&e| event_agent(e)).collect();
+            let groups: Vec<GroupId> = events
+                .iter()
+                .filter_map(|&e| match e {
+                    Event::GroupArrived(group) => Some(group),
+                    _ => None,
+                })
+                .collect();
+            let first_group = events.iter().position(|e| event_agent(*e).is_none());
+            agents.windows(2).all(|pair| pair[0] <= pair[1])
+                && groups.windows(2).all(|pair| pair[0] < pair[1])
+                && first_group
+                    .is_none_or(|at| events[at..].iter().all(|e| event_agent(*e).is_none()))
+        };
+        if !in_order(&events) {
+            self.fail(&format!(
+                "tick {}: events out of order: {events:?}",
+                self.tick
+            ));
         }
         for &event in &events {
             if let Event::Arrived(id) = event {
@@ -1153,6 +1243,36 @@ impl Scenario {
     }
 }
 
+/// Sends the units `members` of `crowd` as one group to `goal` the way a game
+/// would: one route from the first of them, as many spots round the goal
+/// `spacing` apart as there are units, and each unit the spot that [`assign`]
+/// gives it. Returns the group and each member's spot, in the order the
+/// members were given, or `None` if there is no route, there is no room for
+/// as many spots as units, or the crowd refuses the group.
+pub fn send_group_to(
+    mesh: &NavMesh,
+    crowd: &mut Crowd,
+    members: &[AgentId],
+    goal: Point,
+    spacing: Coord,
+) -> Option<(GroupId, Vec<Point>)> {
+    let views: Vec<AgentView> = members
+        .iter()
+        .map(|&id| crowd.agent(id))
+        .collect::<Option<_>>()?;
+    let from = views.first()?.at;
+    let path = mesh.find_path_toward(from.point, goal, 3000).ok()?;
+    let spots = mesh.spots_round(from, goal, members.len(), spacing);
+    if spots.len() < members.len() {
+        return None;
+    }
+    let here: Vec<Point> = views.iter().map(|view| view.at.point).collect();
+    let there: Vec<Point> = spots.iter().map(|spot| spot.point).collect();
+    let mine: Vec<Location> = assign(&here, &there).iter().map(|&k| spots[k]).collect();
+    let id = crowd.move_group(&[mesh], members, path, &mine)?;
+    Some((id, mine.iter().map(|spot| spot.point).collect()))
+}
+
 /// A unit's plan: where it starts and where it is sent.
 #[derive(Clone, Copy, Debug)]
 pub struct Plan {
@@ -1180,9 +1300,11 @@ fn crowd_exact(crowd: &Crowd, id: AgentId) -> (i64, i64) {
     (i64::from(at.x) * 1000, i64::from(at.y) * 1000)
 }
 
-fn event_agent(event: Event) -> AgentId {
+/// The unit an event is about, or `None` for the event of a group.
+fn event_agent(event: Event) -> Option<AgentId> {
     match event {
-        Event::Corner { agent, .. } => agent,
-        Event::Arrived(id) | Event::Stalled(id) | Event::NeedsRoute(id) => id,
+        Event::Corner { agent, .. } => Some(agent),
+        Event::Arrived(id) | Event::Stalled(id) | Event::NeedsRoute(id) => Some(id),
+        Event::GroupArrived(_) => None,
     }
 }

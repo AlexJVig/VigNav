@@ -1,0 +1,480 @@
+//! Groups: spots for a group of units at its goal, which unit takes which
+//! spot, and the route a member of a group follows.
+//!
+//! A group moves at one speed, the slowest member's, and each member ends on
+//! a spot of its own at the goal. It keeps no shape on the way. This is
+//! Pottinger's coordinated movement ("Coordinated Unit Movement" and
+//! "Implementing Coordinated Movement", Game Developer, January and February
+//! 1999): units that are told to go together share the speed of the slowest,
+//! so that they arrive together, and each is given a slot of its own at the
+//! goal, so that they do not all try to stand on one point.
+//!
+//! - [`NavMesh::spots_round`] finds the spots: a square lattice round the
+//!   goal, on ground the group can reach and can see from the goal.
+//! - [`assign`] says which unit takes which spot, so that the units walk the
+//!   least in all and no two walks cross. It is the Hungarian method (Kuhn,
+//!   "The Hungarian Method for the Assignment Problem", Naval Research
+//!   Logistics Quarterly, 1955; Munkres, "Algorithms for the Assignment and
+//!   Transportation Problems", Journal of the Society for Industrial and
+//!   Applied Mathematics, 1957) on walks measured in micrometres, in the
+//!   form with potentials that takes `O(n² · m)` steps for `n` units and `m`
+//!   spots.
+//! - [`Crowd::move_group`](crate::Crowd::move_group) moves the units: one
+//!   route for all of them, the slowest member's top speed, and an end on
+//!   each member's own spot. The crowd keeps the group until every member
+//!   has arrived and then says so with [`Event::GroupArrived`](crate::Event).
+//!
+//! What stays the game's: choosing the goal, planning the route (from near
+//! the members to the goal), and what to do with a member that reports
+//! [`Stalled`](crate::Event::Stalled) or [`NeedsRoute`](crate::Event::NeedsRoute).
+
+use crate::follow::Follow;
+use crate::geom::{COORD_LIMIT, Coord, Point, cross};
+use crate::mesh::{CONVEX_SLACK, Location, NavMesh};
+use crate::path::Path;
+
+/// How far from the goal, in millimetres, [`NavMesh::spots_round`] looks for
+/// ground the group can reach to put the centre of its spots on.
+const CENTRE_REACH: Coord = 100_000;
+
+/// How many lattice steps from the centre [`NavMesh::spots_round`] looks for
+/// spots: a disc of about 3,200 places.
+const MOST_RINGS: i64 = 32;
+
+/// Names a group in a [`Crowd`](crate::Crowd). Ids are handed out in order
+/// and never reused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GroupId(pub(crate) u32);
+
+impl GroupId {
+    /// The number of the id: the first group made in a crowd is 0.
+    pub const fn index(self) -> u32 {
+        self.0
+    }
+}
+
+impl NavMesh {
+    /// Spots for a group that comes from `from` to stand round `goal`: up to
+    /// `count` of them, on ground the group can reach, at least `spacing`
+    /// millimetres apart, the nearest to the goal first. A `spacing` below 1
+    /// is taken as 1.
+    ///
+    /// The *centre* is the point of ordinary ground nearest to `goal` that a
+    /// unit at `from` can reach ([`nearest_reachable`](NavMesh::nearest_reachable)),
+    /// within 100 m. A goal on ground to be avoided, in a wall, or on ground
+    /// the group cannot get to, gets the centre on the nearest ground that it
+    /// can. If there is none, or `from` is off the mesh, there are no spots.
+    ///
+    /// The spots are places on a square lattice of side `spacing` through the
+    /// centre, taken in order of their distance from it: the squares of the
+    /// lattice steps first, then the vertical step, then the horizontal one,
+    /// so the order is exact and always the same. A place is kept if it is on
+    /// ordinary ground, not blocked and not avoided, that is joined to the
+    /// centre, and the centre has it in [`line_of_sight`](NavMesh::line_of_sight),
+    /// so that no spot is round a wall from the goal. The first spot is the
+    /// centre itself.
+    ///
+    /// The search stops at `count` spots, or at 32 lattice steps from the
+    /// centre, so a goal in a pocket of ground that has room for fewer spots
+    /// than `count`, or a `count` of more than about 3,000, gets fewer.
+    ///
+    /// The cost is a line of sight for each place looked at, so a group on
+    /// open ground costs about what a route query does for each unit.
+    pub fn spots_round(
+        &self,
+        from: Location,
+        goal: Point,
+        count: usize,
+        spacing: Coord,
+    ) -> Vec<Location> {
+        let mut spots = Vec::new();
+        if count == 0 {
+            return spots;
+        }
+        let Some(centre) = self.nearest_reachable(from, goal, CENTRE_REACH) else {
+            return spots;
+        };
+        let step = i64::from(spacing.max(1));
+        spots.reserve(count.min(256));
+
+        // The lattice steps `(i, j)` that are `radius` steps from the centre
+        // and no nearer than the ring before, so that the places are taken a
+        // ring at a time without working out the whole disc first. A ring is
+        // put in order by the squared distance, then `j`, then `i`.
+        let mut ring: Vec<(i64, i64, i64)> = Vec::new();
+        for radius in 0..=MOST_RINGS {
+            ring.clear();
+            let outer = radius * radius;
+            // The ring before holds the steps with `i * i + j * j` up to this
+            // (none, for the first ring).
+            let inner = if radius == 0 {
+                -1
+            } else {
+                (radius - 1) * (radius - 1)
+            };
+            for j in -radius..=radius {
+                let far = (outer - j * j).isqrt();
+                let near = if inner < j * j {
+                    0
+                } else {
+                    (inner - j * j).isqrt() + 1
+                };
+                for i in near..=far {
+                    ring.push((i * i + j * j, j, i));
+                    if i != 0 {
+                        ring.push((i * i + j * j, j, -i));
+                    }
+                }
+            }
+            ring.sort_unstable();
+            for &(_, j, i) in &ring {
+                let (x, y) = (
+                    i64::from(centre.point.x) + i * step,
+                    i64::from(centre.point.y) + j * step,
+                );
+                let limit = i64::from(COORD_LIMIT);
+                if x.abs() > limit || y.abs() > limit {
+                    continue;
+                }
+                if let Some(spot) = self.line_of_sight(centre, Point::new(x as Coord, y as Coord)) {
+                    spots.push(spot);
+                    if spots.len() == count {
+                        return spots;
+                    }
+                }
+            }
+        }
+        spots
+    }
+}
+
+/// Which unit takes which spot: for each unit, by index, the index of the
+/// spot it walks to. The spots are all different. There must be a spot for
+/// every unit; spots left over go unused.
+///
+/// The units walk the least in all, each walk measured as a straight line in
+/// micrometres, rounded down, and no two of the walks cross. Of several
+/// answers as short as each other the first is taken: a unit with a lower
+/// index takes the lower spot where it makes no difference. The answer
+/// depends only on the points and their order.
+///
+/// # Method
+///
+/// The Hungarian method of Kuhn (1955) and Munkres (1957), in the form that
+/// keeps a potential for each unit and each spot and takes the units one at a
+/// time, finds the assignment with the least total of the rounded walks, in
+/// `i64`, scanning units and spots in index order. A walk is a whole number
+/// of micrometres rounded down, so two assignments whose true totals differ
+/// by less than that can be told apart wrongly, and the answer can have two
+/// walks that cross while swapping their ends shortens the true total by a
+/// few nanometres. A last pass takes care of that: while two walks cross, it
+/// swaps their spots.
+///
+/// Two walks cross when they have a point in common and swapping the spots
+/// makes the true total strictly shorter. Walks that cross in one point,
+/// inside both, always satisfy that. Where they only touch (an end of one is
+/// on the other) or lie along each other, they may not, and are left alone
+/// when swapping makes no difference: units that stand on each other's route,
+/// all in a line, say. Every swap makes the true Euclidean total strictly
+/// shorter, and there are finitely many assignments, so the pass ends; after
+/// it the answer is within `n` micrometres of the shortest there is.
+///
+/// # Cost
+///
+/// `O(n² · m)` time for `n` units and `m` spots, and `O(n · m)` memory for
+/// the walks. On an Apple M3, in a release build, 50 units take about 0.17 ms
+/// and 200 units about 8.7 ms (see the timing example). The cost grows as the
+/// cube of the size of the group, so a group of a thousand units would take
+/// about a second at that rate, and is better shared out in parts.
+///
+/// # Panics
+///
+/// If there are fewer spots than units. Coordinates must be within
+/// [`COORD_LIMIT`], as everywhere in the crate.
+pub fn assign(units: &[Point], spots: &[Point]) -> Vec<usize> {
+    let (n, m) = (units.len(), spots.len());
+    assert!(
+        m >= n,
+        "assign needs a spot for every unit, but was given {n} units and {m} spots"
+    );
+    let mut cost = Vec::with_capacity(n * m);
+    for &unit in units {
+        cost.extend(spots.iter().map(|&spot| walk(unit, spot)));
+    }
+    let mut spot_of = least_total(n, m, &cost);
+    uncross(units, spots, &mut spot_of);
+    spot_of
+}
+
+/// The length of the walk from `a` to `b`, in micrometres, rounded down.
+fn walk(a: Point, b: Point) -> i64 {
+    let (dx, dy) = (
+        i64::from(b.x) - i64::from(a.x),
+        i64::from(b.y) - i64::from(a.y),
+    );
+    // The squares are at most 2^64 together, so times 10^6 they are below
+    // 2^85; the root is below 2^43.
+    let squared = (i128::from(dx) * i128::from(dx) + i128::from(dy) * i128::from(dy)) as u128;
+    (squared * 1_000_000).isqrt() as i64
+}
+
+/// The assignment of `n` units to `m >= n` spots with the least total of
+/// `cost`, which holds the cost of each unit's walk to each spot, a unit at a
+/// time. Returns the spot of each unit.
+///
+/// The Hungarian method in the form with potentials (Kuhn 1955, Munkres 1957;
+/// the shortest-augmenting-path form that takes a unit at a time). Row `i`
+/// and column `j` are counted from 1 in the arrays so that 0 can stand for
+/// "none". A tie goes to the lower index, because the scans are in order and
+/// use a strict comparison.
+fn least_total(n: usize, m: usize, cost: &[i64]) -> Vec<usize> {
+    // More than any total of walks: they are each below 2^43 and there are
+    // fewer than 2^20 units, so no potential comes near it.
+    const FAR: i64 = i64::MAX / 4;
+    let mut unit_potential = vec![0_i64; n + 1];
+    let mut spot_potential = vec![0_i64; m + 1];
+    // The unit now holding each spot, or 0.
+    let mut holder = vec![0_usize; m + 1];
+    // The spot before each spot on the path that makes room for a unit.
+    let mut before = vec![0_usize; m + 1];
+    let mut reach = vec![FAR; m + 1];
+    let mut seen = vec![false; m + 1];
+
+    for unit in 1..=n {
+        holder[0] = unit;
+        let mut spot = 0;
+        reach.fill(FAR);
+        seen.fill(false);
+        loop {
+            seen[spot] = true;
+            let current = holder[spot];
+            let row = &cost[(current - 1) * m..current * m];
+            let (mut delta, mut next) = (FAR, 0);
+            for j in 1..=m {
+                if seen[j] {
+                    continue;
+                }
+                let slack = row[j - 1] - unit_potential[current] - spot_potential[j];
+                if slack < reach[j] {
+                    reach[j] = slack;
+                    before[j] = spot;
+                }
+                if reach[j] < delta {
+                    delta = reach[j];
+                    next = j;
+                }
+            }
+            for j in 0..=m {
+                if seen[j] {
+                    unit_potential[holder[j]] += delta;
+                    spot_potential[j] -= delta;
+                } else {
+                    reach[j] -= delta;
+                }
+            }
+            spot = next;
+            if holder[spot] == 0 {
+                break;
+            }
+        }
+        // Make room along the path found: each spot on it passes to the unit
+        // that held the spot before it.
+        while spot != 0 {
+            let back = before[spot];
+            holder[spot] = holder[back];
+            spot = back;
+        }
+    }
+    let mut spot_of = vec![0; n];
+    for j in 1..=m {
+        if holder[j] != 0 {
+            spot_of[holder[j] - 1] = j - 1;
+        }
+    }
+    spot_of
+}
+
+/// Swaps the spots of any two units whose walks cross, until none do. Each
+/// swap makes the total of the true lengths strictly shorter, so this ends;
+/// see [`assign`].
+fn uncross(units: &[Point], spots: &[Point], spot_of: &mut [usize]) {
+    let n = units.len();
+    loop {
+        let mut swapped = false;
+        for a in 0..n {
+            for b in a + 1..n {
+                let ((u, s), (v, t)) =
+                    ((units[a], spots[spot_of[a]]), (units[b], spots[spot_of[b]]));
+                if swapping_is_shorter(u, s, v, t) {
+                    spot_of.swap(a, b);
+                    swapped = true;
+                }
+            }
+        }
+        if !swapped {
+            return;
+        }
+    }
+}
+
+/// Whether the walks `u` to `s` and `v` to `t`, if they have a point in
+/// common, are strictly shorter for swapping their ends, so that the walks
+/// are `u` to `t` and `v` to `s`. Exact: it takes no roots.
+///
+/// Let `x` be a point on both walks. Then the two walks are together
+/// `|ux| + |xs| + |vx| + |xt|`, and the triangle inequality gives
+/// `|ut| <= |ux| + |xt|` and `|vs| <= |vx| + |xs|`, so the swapped walks are
+/// never longer. They are as long only if both inequalities are equalities,
+/// which they are exactly when `x` is on the walk from `u` to `t` and on the
+/// walk from `v` to `s`. The same holds for every `x` the two walks share,
+/// since the difference in length does not depend on which.
+///
+/// - If the walks cross at a point inside both, that point is on the line of
+///   each and on the line from `u` to `t` only if `t` is on the line of the
+///   first walk too, which puts `t` at the crossing, and it is an end of the
+///   second walk, not inside it. So the swap is strictly shorter.
+/// - Otherwise, if they have a point in common, an end of one is on the
+///   other (two walks along each other have ends inside each other), and
+///   that end serves as `x`.
+fn swapping_is_shorter(u: Point, s: Point, v: Point, t: Point) -> bool {
+    // Walks whose boxes do not meet have no point in common.
+    if u.x.min(s.x) > v.x.max(t.x)
+        || v.x.min(t.x) > u.x.max(s.x)
+        || u.y.min(s.y) > v.y.max(t.y)
+        || v.y.min(t.y) > u.y.max(s.y)
+    {
+        return false;
+    }
+    let side = |a: Point, b: Point, p: Point| cross(a, b, p).signum();
+    if side(u, s, v) * side(u, s, t) < 0 && side(v, t, u) * side(v, t, s) < 0 {
+        return true;
+    }
+    [u, s, v, t]
+        .into_iter()
+        .find(|&x| on_walk(u, s, x) && on_walk(v, t, x))
+        .is_some_and(|x| !(on_walk(u, t, x) && on_walk(v, s, x)))
+}
+
+/// Whether `p` is on the straight walk from `a` to `b`, ends included.
+fn on_walk(a: Point, b: Point, p: Point) -> bool {
+    cross(a, b, p) == 0
+        && (a.x.min(b.x)..=a.x.max(b.x)).contains(&p.x)
+        && (a.y.min(b.y)..=a.y.max(b.y)).contains(&p.y)
+}
+
+/// The route one member of a group follows, from where it stands: its own
+/// place, then the points of `route` after the first, and last its own `spot`.
+/// The route's last point is the goal, so the member goes to the goal and on
+/// to its spot; a [`Follow`] skips the goal once the spot is in sight, which
+/// is how the members of a group fan out to their spots and do not all pass
+/// through the goal.
+///
+/// A member that cannot see the second point of `route` from where it stands
+/// first walks to the start of the route, by [`find_path_between`](NavMesh::find_path_between):
+/// the points of that route come before the rest. If there is no route to the
+/// start, the member heads for the second point as it is, and its [`Follow`]
+/// says what is wrong. A route of one point is a goal at the start, and its
+/// second point is itself.
+pub(crate) fn member_route(mesh: &NavMesh, at: Location, route: &Path, spot: Point) -> Follow {
+    let mut points = vec![at.point];
+    let ahead = route.points.get(1).or(route.points.first());
+    if let Some(&ahead) = ahead {
+        if mesh.line_of_sight(at, ahead).is_none() {
+            let start = route.points[0];
+            let there = route
+                .corridor
+                .first()
+                .filter(|poly| poly.index() < mesh.polygon_count())
+                .map(|&poly| Location { poly, point: start })
+                .or_else(|| mesh.nearest(start, CONVEX_SLACK as Coord));
+            if let Some(path) = there.and_then(|there| mesh.find_path_between(at, there)) {
+                points = path.points;
+            }
+        }
+        let rest = if route.points.len() > 1 {
+            &route.points[1..]
+        } else {
+            &route.points[..]
+        };
+        points.extend_from_slice(rest);
+    }
+    points.push(spot);
+    points.dedup();
+    Follow::through(points)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(x: Coord, y: Coord) -> Point {
+        Point::new(x, y)
+    }
+
+    #[test]
+    fn a_walk_is_its_length_in_micrometres_rounded_down() {
+        assert_eq!(walk(p(0, 0), p(3, 4)), 5000);
+        assert_eq!(walk(p(7, 7), p(7, 7)), 0);
+        // The square root of 2 is 1.41421356..., so a millimetre across and up
+        // is 1414 micrometres.
+        assert_eq!(walk(p(0, 0), p(1, 1)), 1414);
+        assert_eq!(walk(p(-5, 2), p(5, 2)), 10_000);
+        // The longest walk there is: across the whole range of coordinates.
+        let far = COORD_LIMIT;
+        assert_eq!(walk(p(-far, -far), p(far, far)), 1_518_500_249_988);
+    }
+
+    #[test]
+    fn no_units_need_no_spots_and_one_unit_takes_the_nearest() {
+        assert_eq!(assign(&[], &[]), Vec::<usize>::new());
+        assert_eq!(assign(&[], &[p(1, 1)]), Vec::<usize>::new());
+        assert_eq!(assign(&[p(0, 0)], &[p(50, 0), p(10, 0), p(30, 0)]), [1]);
+    }
+
+    #[test]
+    #[should_panic(expected = "needs a spot for every unit, but was given 2 units and 1 spots")]
+    fn too_few_spots_is_a_mistake() {
+        assign(&[p(0, 0), p(1, 1)], &[p(2, 2)]);
+    }
+
+    #[test]
+    fn units_on_the_same_point_take_spots_in_index_order() {
+        let spots = [p(10, 0), p(20, 0), p(30, 0)];
+        assert_eq!(assign(&[p(0, 0); 3], &spots), [0, 1, 2]);
+        // And with a spot to spare, the nearest two.
+        assert_eq!(
+            assign(&[p(0, 0); 2], &[p(30, 0), p(10, 0), p(20, 0)]),
+            [1, 2]
+        );
+    }
+
+    #[test]
+    fn walks_that_touch_end_to_end_are_not_swapped() {
+        // All on a line: the walks overlap, and swapping makes no difference.
+        assert!(!swapping_is_shorter(
+            p(0, 0),
+            p(2000, 0),
+            p(1000, 0),
+            p(3000, 0)
+        ));
+        // Two units on one point.
+        assert!(!swapping_is_shorter(p(0, 0), p(9, 9), p(0, 0), p(9, 0)));
+        // Two walks to the same spot.
+        assert!(!swapping_is_shorter(p(0, 0), p(9, 9), p(0, 9), p(9, 9)));
+        // A walk that ends on another's route: shorter to hand it that
+        // route's end... no: the total is the same either way.
+        assert!(!swapping_is_shorter(p(0, 0), p(5, 0), p(10, 0), p(5, 0)));
+    }
+
+    #[test]
+    fn walks_that_cross_are_swapped_and_walks_that_do_not_are_left() {
+        assert!(swapping_is_shorter(p(0, 0), p(10, 10), p(0, 10), p(10, 0)));
+        assert!(!swapping_is_shorter(p(0, 0), p(10, 0), p(0, 10), p(10, 10)));
+        // A walk that ends on the middle of another is not a cross, but the
+        // swap is shorter all the same: one unit stands on the other's way.
+        assert!(swapping_is_shorter(p(0, 0), p(10, 0), p(5, 5), p(5, 0)));
+        // Collinear and overlapping, the walks going opposite ways: a swap
+        // gives two short walks for two long ones.
+        assert!(swapping_is_shorter(p(0, 0), p(10, 0), p(8, 0), p(2, 0)));
+    }
+}

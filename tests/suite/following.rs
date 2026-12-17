@@ -207,6 +207,9 @@ fn a_unit_put_behind_a_wall_needs_a_new_route_at_the_next_sight_check() {
     let path = mesh.find_path(start, goal, 0).unwrap();
     assert_eq!(path.points, [start, goal]);
     let mut run = Drive::along(&mesh, path, Angle::ZERO, typical_limits());
+    // The map is 5 m wide, so no place on it is as far from the route as the
+    // default `lost_reach` of 6 m: a unit 1.5 m from its route is lost here.
+    run.settings.lost_reach = 1000;
 
     for _ in 0..10 {
         assert_eq!(run.tick(), None);
@@ -229,6 +232,32 @@ fn a_unit_put_behind_a_wall_needs_a_new_route_at_the_next_sight_check() {
     run.run(100);
     assert_eq!(run.mover.speed, 0);
     assert_eq!(run.follow.status(), Status::NeedsRoute);
+}
+
+#[test]
+fn a_unit_off_its_route_but_within_lost_reach_goes_on_and_is_stalled_not_lost() {
+    let (map, mesh) = side_wall();
+    let (start, goal) = (map.at('a'), map.at('A'));
+    let path = mesh.find_path(start, goal, 0).unwrap();
+    let mut run = Drive::along(&mesh, path, Angle::ZERO, typical_limits());
+    for _ in 0..10 {
+        assert_eq!(run.tick(), None);
+    }
+    // The same place as above, 1.5 m off the route with the goal behind the
+    // wall. The default `lost_reach` is 6 m, so this is a unit that was
+    // pushed aside, not one that was put somewhere else: it is not lost, and
+    // sight checks after the first do not make it so.
+    run.mover.place(standing(&mesh, p(1500, 4000)));
+    assert!(mesh.line_of_sight(run.mover.at, goal).is_none());
+    for _ in 0..40 {
+        assert_ne!(run.tick(), Some(Status::NeedsRoute));
+    }
+    assert_eq!(run.follow.status(), Status::Moving);
+    // It slides along the wall and round it, to the goal. (A unit that got
+    // nowhere by that would be stalled, which the game answers as it answers
+    // being lost.)
+    run.run(400);
+    assert_eq!(run.follow.status(), Status::Arrived);
 }
 
 #[test]
@@ -543,7 +572,11 @@ fn a_unit_slows_for_a_sharp_corner_and_not_for_a_straight_one() {
 fn a_unit_that_skipped_a_corner_is_still_on_the_route_it_skipped() {
     let (_, mesh) = side_wall();
     let (a, b, c) = (p(500, 2500), p(3500, 2500), p(9500, 4500));
-    let settings = FollowSettings::default();
+    // The map is too small for the default `lost_reach` of 6 m.
+    let settings = FollowSettings {
+        lost_reach: 1000,
+        ..FollowSettings::default()
+    };
     let unit = |at: Point| Mover::new(standing(&mesh, at), Angle::ZERO);
 
     // Under the wall, the goal is in sight past the corner: the corner is
