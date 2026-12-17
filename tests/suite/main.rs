@@ -7,6 +7,7 @@
 //! text ([`support::Map::drawn`]), random maps, and `check_path`, which
 //! every route should be put through whatever else a test asserts.
 
+mod avoidance;
 mod build;
 mod determinism;
 mod following;

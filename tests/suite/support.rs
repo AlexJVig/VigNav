@@ -1,15 +1,15 @@
 //! Shared fixtures: the L-shaped mesh, maps drawn as text, random maps, the
-//! checks every route must pass, and a driver that runs a unit along a route
-//! and checks every tick.
+//! checks every route must pass, a driver that runs a unit along a route and
+//! checks every tick, and a scenario that does the same for a crowd.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 pub use vignav::geom::{COORD_LIMIT, convex_hull, cross, dist, dist_sq, grow_convex};
 pub use vignav::{
-    Angle, Follow, FollowSettings, GenerateError, Hit, Kinematics, Layer, Location, MeshError,
-    Mover, NavMesh, ObstacleId, ObstacleKind, Path, PathError, Point, PolyId, Status, Terrain,
-    Velocity,
+    AgentId, AgentSpec, AgentView, Angle, Coord, Crowd, CrowdSettings, Event, Follow,
+    FollowSettings, GenerateError, Hit, Kinematics, Layer, Location, MeshError, Mover, NavMesh,
+    ObstacleId, ObstacleKind, Path, PathError, Point, PolyId, Status, Terrain, Velocity,
 };
 
 /// One metre.
@@ -164,6 +164,11 @@ impl Map {
     pub fn moved_to(mut self, origin: Point) -> Self {
         self.origin = origin;
         self
+    }
+
+    /// Every lettered cell of a drawn map, as the letter and the cell.
+    pub fn marks(&self) -> &[(char, usize)] {
+        &self.marks
     }
 
     /// The cell a letter was drawn in.
@@ -593,5 +598,591 @@ impl<'a> Drive<'a> {
                 break;
             }
         }
+    }
+}
+
+// ------------------------------------------------------------ crowds
+
+/// What one unit of a crowd was doing at the end of a tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Seen {
+    pub at: Location,
+    /// The position in micrometres, from the whole millimetres of `at`: a
+    /// crowd gives no more than that.
+    pub exact: (i64, i64),
+    pub velocity: Velocity,
+    pub heading: Angle,
+    pub speed: u32,
+    pub status: Option<Status>,
+}
+
+/// One unit of a scenario: where it starts and where it is sent.
+#[derive(Clone, Copy, Debug)]
+pub struct Unit {
+    pub id: AgentId,
+    /// The lowercase letter it was drawn as, or `?` for a unit not drawn.
+    pub letter: char,
+    pub start: Point,
+    /// Where it was ordered to go, if anywhere.
+    pub goal: Option<Point>,
+    pub limits: Kinematics,
+}
+
+/// What a scenario needs to know that a drawn map does not say.
+#[derive(Clone)]
+pub struct Config {
+    /// The radius of every unit, and of the ground the mesh is shrunk by.
+    pub radius: Coord,
+    /// The lattice, in millimetres, the mesh is drawn on.
+    pub resolution: Coord,
+    /// The weight of units by letter. Any unit not listed weighs 1.
+    pub weights: Vec<(char, u16)>,
+    /// Letters of units that are given no route and stand where they start.
+    pub standing: Vec<char>,
+    /// What every unit can do. The default is [`typical_limits`] of the
+    /// radius.
+    pub limits: Option<Kinematics>,
+    pub settings: CrowdSettings,
+    /// Obstacles laid on the mesh before any route is planned.
+    pub obstacles: Vec<(Vec<Point>, ObstacleKind)>,
+    /// The order, by letter, that routes are given to the crowd. Units not
+    /// listed come after, in letter order.
+    pub route_order: Vec<char>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            radius: 500,
+            resolution: 250,
+            weights: Vec::new(),
+            standing: Vec::new(),
+            limits: None,
+            settings: CrowdSettings::default(),
+            obstacles: Vec::new(),
+            route_order: Vec::new(),
+        }
+    }
+}
+
+/// A crowd on a map, run a tick at a time. A map is drawn as text with a
+/// lowercase letter for where a unit starts and the same letter in capitals
+/// for where it is sent; a unit with no capital stands where it is. Every
+/// tick of every run it checks, for every unit:
+///
+/// - it is on the ground, to within the 2 mm rounding allows, so never in
+///   blocked ground;
+/// - its speed is at most the top speed, and changed by at most `accel` up or
+///   `brake` down;
+/// - its heading changed by at most `turn`;
+/// - its own step was no longer than its speed and 2 mm, and what else moved
+///   it, the push of the units it overlapped, was no more than those units
+///   allow;
+/// - events come in ascending id order, and a route is arrived at once.
+///
+/// A failed check, or a failed [`Scenario::require`], panics with a picture
+/// of the map at that tick.
+pub struct Scenario {
+    pub map: Map,
+    pub mesh: NavMesh,
+    pub crowd: Crowd,
+    pub units: Vec<Unit>,
+    pub settings: CrowdSettings,
+    /// The number of ticks run.
+    pub tick: u64,
+    /// What each unit was doing after each tick: `trace[tick][unit]`.
+    pub trace: Vec<Vec<Seen>>,
+    /// Every event, with the tick it came in.
+    pub events: Vec<(u64, Event)>,
+    /// What each unit was doing before the first tick.
+    pub before: Vec<Seen>,
+    /// How many routes each unit was given, and how many times it arrived.
+    routes: Vec<u32>,
+    arrivals: Vec<u32>,
+}
+
+impl Scenario {
+    /// A scenario from a drawn map, with the defaults of [`Config`].
+    pub fn drawn(rows: &[&str]) -> Self {
+        Self::configured(rows, Config::default())
+    }
+
+    /// A scenario from a drawn map. The mesh is generated for units of the
+    /// configured radius.
+    pub fn configured(rows: &[&str], config: Config) -> Self {
+        let map = Map::drawn(rows);
+        let mesh = map
+            .terrain()
+            .generate(&Layer::new(config.radius, config.resolution))
+            .unwrap();
+        let mut letters: Vec<char> = map
+            .marks()
+            .iter()
+            .map(|&(mark, _)| mark)
+            .filter(char::is_ascii_lowercase)
+            .collect();
+        letters.sort_unstable();
+        let plans = letters
+            .iter()
+            .map(|&letter| Plan {
+                letter,
+                start: map.at(letter),
+                goal: map
+                    .marks()
+                    .iter()
+                    .any(|&(mark, _)| mark == letter.to_ascii_uppercase())
+                    .then(|| map.at(letter.to_ascii_uppercase()))
+                    .filter(|_| !config.standing.contains(&letter)),
+                weight: config
+                    .weights
+                    .iter()
+                    .find(|&&(l, _)| l == letter)
+                    .map_or(1, |&(_, weight)| weight),
+            })
+            .collect();
+        Self::new(map, mesh, plans, config)
+    }
+
+    /// A scenario on open ground `width` by `height` metres, with units
+    /// drawn where `marks` say: a letter and the metre it is in, counted from
+    /// the left and from the bottom. A lowercase letter is a start and the
+    /// same letter in capitals its goal.
+    pub fn on_open_ground(
+        width: usize,
+        height: usize,
+        marks: &[(char, usize, usize)],
+        config: Config,
+    ) -> Self {
+        let mut rows = vec![vec![b'.'; width]; height];
+        for &(letter, x, y) in marks {
+            rows[height - 1 - y][x] = letter as u8;
+        }
+        let rows: Vec<String> = rows
+            .into_iter()
+            .map(|row| String::from_utf8(row).unwrap())
+            .collect();
+        let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+        Self::configured(&rows, config)
+    }
+
+    /// A scenario on a map and mesh already made. Obstacles in the
+    /// configuration are laid on the mesh first. A plan with a goal is
+    /// routed with `find_path_toward`; one that cannot be routed stands.
+    pub fn new(map: Map, mut mesh: NavMesh, mut plans: Vec<Plan>, config: Config) -> Self {
+        {
+            let mut edit = mesh.edit_obstacles();
+            for (shape, kind) in &config.obstacles {
+                edit.add(shape, *kind).unwrap();
+            }
+        }
+        let limits = config.limits.unwrap_or_else(|| {
+            let mut limits = typical_limits();
+            limits.radius = config.radius;
+            limits
+        });
+        let mut crowd = Crowd::new(config.settings);
+        let mut units = Vec::new();
+        let mut before = Vec::new();
+        let mut routes = Vec::new();
+        for plan in &plans {
+            let at = standing(&mesh, plan.start);
+            let heading = plan
+                .goal
+                .and_then(|goal| {
+                    Angle::of(
+                        i64::from(goal.x) - i64::from(at.point.x),
+                        i64::from(goal.y) - i64::from(at.point.y),
+                    )
+                })
+                .unwrap_or(Angle::ZERO);
+            let id = crowd.add(
+                AgentSpec {
+                    layer: 0,
+                    limits,
+                    weight: plan.weight,
+                },
+                at,
+                heading,
+            );
+            units.push(Unit {
+                id,
+                letter: plan.letter,
+                start: at.point,
+                goal: plan.goal,
+                limits,
+            });
+            let view = crowd.agent(id).unwrap();
+            before.push(seen(&view, crowd_exact(&crowd, id)));
+            routes.push(0);
+        }
+        // Routes, in the order asked for and then by letter.
+        let mut order: Vec<usize> = (0..plans.len()).collect();
+        order.sort_by_key(|&i| {
+            let letter = plans[i].letter;
+            (
+                config
+                    .route_order
+                    .iter()
+                    .position(|&l| l == letter)
+                    .unwrap_or(usize::MAX),
+                letter,
+            )
+        });
+        plans.sort_by_key(|plan| plan.letter);
+        let mut scenario = Self {
+            map,
+            mesh,
+            crowd,
+            units,
+            settings: config.settings,
+            tick: 0,
+            trace: Vec::new(),
+            events: Vec::new(),
+            arrivals: vec![0; routes.len()],
+            routes,
+            before,
+        };
+        for i in order {
+            scenario.send(i);
+        }
+        scenario
+    }
+
+    /// Plans a route for unit `unit` (by place, not id) to its goal with
+    /// `find_path_toward`, and gives it to the crowd. Returns whether there
+    /// was a route to give.
+    pub fn send(&mut self, unit: usize) -> bool {
+        let unit_data = self.units[unit];
+        let Some(goal) = unit_data.goal else {
+            return false;
+        };
+        let here = self.crowd.agent(unit_data.id).unwrap().at.point;
+        let Ok(path) = self.mesh.find_path_toward(here, goal, 3000) else {
+            return false;
+        };
+        self.give(unit, path)
+    }
+
+    /// Gives unit `unit` (by place) a route.
+    pub fn give(&mut self, unit: usize, path: Path) -> bool {
+        self.routes[unit] += 1;
+        self.crowd.set_route(self.units[unit].id, Follow::new(path))
+    }
+
+    /// The place of the unit drawn as `letter`.
+    pub fn unit(&self, letter: char) -> usize {
+        self.units
+            .iter()
+            .position(|unit| unit.letter == letter)
+            .unwrap_or_else(|| panic!("no unit was drawn as {letter}"))
+    }
+
+    /// Runs `ticks` ticks.
+    pub fn run(&mut self, ticks: u64) {
+        for _ in 0..ticks {
+            self.step();
+        }
+    }
+
+    /// Runs until `done` is true of the scenario after a tick, for at most
+    /// `most` ticks. Returns whether it was.
+    pub fn run_until(&mut self, most: u64, done: impl Fn(&Self) -> bool) -> bool {
+        for _ in 0..most {
+            self.step();
+            if done(self) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// One tick, with every check.
+    pub fn step(&mut self) {
+        let before: Vec<Seen> = self.trace.last().unwrap_or(&self.before).clone();
+        let mut events = Vec::new();
+        self.crowd.tick(&[&self.mesh], &mut events);
+        let after: Vec<Seen> = self
+            .units
+            .iter()
+            .map(|unit| {
+                seen(
+                    &self.crowd.agent(unit.id).unwrap(),
+                    crowd_exact(&self.crowd, unit.id),
+                )
+            })
+            .collect();
+        self.trace.push(after.clone());
+        for &event in &events {
+            self.events.push((self.tick, event));
+        }
+
+        for (i, unit) in self.units.iter().enumerate() {
+            let (was, now, limits) = (&before[i], &after[i], &unit.limits);
+            let name = unit.letter;
+            let tick = self.tick;
+            let fail =
+                |why: String| -> ! { self.fail(&format!("unit {name}, tick {tick}: {why}")) };
+            if self.mesh.nearest(now.at.point, 2).is_none() {
+                fail(format!("left the ground at {:?}", now.at.point));
+            }
+            if self.blocked_at(now.at.point) {
+                fail(format!("is in blocked ground at {:?}", now.at.point));
+            }
+            if now.speed > limits.top_speed {
+                fail(format!("speed {} is over the top speed", now.speed));
+            }
+            if now.speed > was.speed.saturating_add(limits.accel)
+                || now.speed.saturating_add(limits.brake) < was.speed
+            {
+                fail(format!("speed went from {} to {}", was.speed, now.speed));
+            }
+            if was.heading.between(now.heading).unsigned_abs() > u64::from(limits.turn.0) {
+                fail(format!(
+                    "heading went from {:?} to {:?}",
+                    was.heading, now.heading
+                ));
+            }
+            // Its own step, then the pushes.
+            let v = now.velocity;
+            let step = i128::from(v.x) * i128::from(v.x) + i128::from(v.y) * i128::from(v.y);
+            let reach = i128::from(now.speed) + 2000;
+            if step > reach * reach {
+                fail(format!("stepped {v:?} at speed {}", now.speed));
+            }
+            let moved = (now.exact.0 - was.exact.0, now.exact.1 - was.exact.1);
+            let push = (moved.0 - i64::from(v.x), moved.1 - i64::from(v.y));
+            let pushed =
+                i128::from(push.0) * i128::from(push.0) + i128::from(push.1) * i128::from(push.1);
+            let allowed = i128::from(self.push_allowed(i, &before)) + 2000;
+            if pushed > allowed * allowed {
+                fail(format!(
+                    "was pushed {push:?} um, which units near it allow {allowed}"
+                ));
+            }
+        }
+
+        // Events: in ascending id order, and one arrival for each route.
+        for pair in events.windows(2) {
+            let (a, b) = (event_agent(pair[0]), event_agent(pair[1]));
+            if a > b {
+                self.fail(&format!(
+                    "tick {}: events out of order: {events:?}",
+                    self.tick
+                ));
+            }
+        }
+        for &event in &events {
+            if let Event::Arrived(id) = event {
+                let i = self.units.iter().position(|unit| unit.id == id).unwrap();
+                self.arrivals[i] += 1;
+                if self.arrivals[i] > self.routes[i] {
+                    self.fail(&format!(
+                        "tick {}: unit {} arrived {} times on {} routes",
+                        self.tick, self.units[i].letter, self.arrivals[i], self.routes[i]
+                    ));
+                }
+            }
+        }
+        self.tick += 1;
+    }
+
+    /// The most, in micrometres, that unit `i` can be pushed in a tick: each
+    /// unit that could have overlapped it after its step pushes by at most
+    /// the two radii together, all of them at the stiffness.
+    fn push_allowed(&self, i: usize, before: &[Seen]) -> i64 {
+        let mut total = 0;
+        for (j, other) in self.units.iter().enumerate() {
+            if j == i {
+                continue;
+            }
+            let radii = i64::from(self.units[i].limits.radius + other.limits.radius) * 1000;
+            let steps = i64::from(self.units[i].limits.top_speed + other.limits.top_speed) + 4000;
+            let (dx, dy) = (
+                before[i].exact.0 - before[j].exact.0,
+                before[i].exact.1 - before[j].exact.1,
+            );
+            if i128::from(dx) * i128::from(dx) + i128::from(dy) * i128::from(dy)
+                < i128::from(radii + steps) * i128::from(radii + steps)
+            {
+                total += radii * i64::from(self.settings.stiffness.min(1000)) / 1000;
+            }
+        }
+        total
+    }
+
+    /// Whether a point is deep inside a blocked cell of the map.
+    fn blocked_at(&self, q: Point) -> bool {
+        let (cx, cy) = (
+            (q.x - self.map.origin.x).div_euclid(M),
+            (q.y - self.map.origin.y).div_euclid(M),
+        );
+        for y in cy - 1..=cy + 1 {
+            for x in cx - 1..=cx + 1 {
+                if x < 0 || y < 0 || x >= self.map.width as i32 || y >= self.map.height as i32 {
+                    continue;
+                }
+                let cell = y as usize * self.map.width + x as usize;
+                if self.map.blocked[cell] && deep_inside(&self.map.cell_corners(cell), q) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// A text picture of the map as it was after tick `tick`: blocked cells
+    /// as `#`, units as their letters (`*` where several are in a cell).
+    pub fn picture(&self, tick: usize) -> String {
+        let seen = self.trace.get(tick).unwrap_or(&self.before);
+        let mut text = String::new();
+        for row in (0..self.map.height).rev() {
+            for column in 0..self.map.width {
+                let cell = row * self.map.width + column;
+                let here: Vec<char> = self
+                    .units
+                    .iter()
+                    .zip(seen)
+                    .filter(|(_, s)| {
+                        let at = s.at.point;
+                        let (x, y) = (
+                            (at.x - self.map.origin.x).div_euclid(M),
+                            (at.y - self.map.origin.y).div_euclid(M),
+                        );
+                        x == column as i32 && y == row as i32
+                    })
+                    .map(|(unit, _)| unit.letter)
+                    .collect();
+                text.push(match here.len() {
+                    0 if self.map.blocked[cell] => '#',
+                    0 => '.',
+                    1 => here[0],
+                    _ => '*',
+                });
+            }
+            text.push('\n');
+        }
+        for (unit, s) in self.units.iter().zip(seen) {
+            text.push_str(&format!(
+                "{}: {:?} at {:?}, speed {}, {:?}\n",
+                unit.letter, unit.id, s.at.point, s.speed, s.status
+            ));
+        }
+        text
+    }
+
+    /// Panics with `why` and a picture of the last tick run.
+    pub fn fail(&self, why: &str) -> ! {
+        let last = self.trace.len().saturating_sub(1);
+        panic!("{why}\nafter tick {last}:\n{}", self.picture(last))
+    }
+
+    /// Checks something about the scenario as it stands, and fails with a
+    /// picture if it does not hold.
+    pub fn require(&self, ok: bool, why: impl FnOnce() -> String) {
+        if !ok {
+            self.fail(&why());
+        }
+    }
+
+    /// The distance in micrometres between units `a` and `b` (by place)
+    /// after tick `tick`.
+    pub fn gap(&self, tick: usize, a: usize, b: usize) -> f64 {
+        let (p, q) = (self.trace[tick][a].exact, self.trace[tick][b].exact);
+        ((p.0 - q.0) as f64).hypot((p.1 - q.1) as f64)
+    }
+
+    /// The least distance in micrometres between two units over the run.
+    pub fn closest(&self, a: usize, b: usize) -> f64 {
+        (0..self.trace.len())
+            .map(|tick| self.gap(tick, a, b))
+            .fold(f64::MAX, f64::min)
+    }
+
+    /// The radii of two units together, in micrometres.
+    pub fn radii(&self, a: usize, b: usize) -> f64 {
+        f64::from(self.units[a].limits.radius + self.units[b].limits.radius) * 1000.0
+    }
+
+    /// How far, in micrometres, the units overlap at most, over the run,
+    /// ignoring the first `skip` ticks.
+    pub fn worst_overlap(&self, a: usize, b: usize, skip: usize) -> f64 {
+        (skip..self.trace.len())
+            .map(|tick| self.radii(a, b) - self.gap(tick, a, b))
+            .fold(f64::MIN, f64::max)
+    }
+
+    /// The status of unit `unit` after the last tick.
+    pub fn status(&self, unit: usize) -> Option<Status> {
+        self.trace.last().unwrap_or(&self.before)[unit].status
+    }
+
+    /// Where unit `unit` is after the last tick.
+    pub fn at(&self, unit: usize) -> Point {
+        self.trace.last().unwrap_or(&self.before)[unit].at.point
+    }
+
+    /// Ticks after which every unit that is still on its way has arrived:
+    /// the tick of its `Arrived` event, for each unit that had one.
+    pub fn arrival_tick(&self, unit: usize) -> Option<u64> {
+        let id = self.units[unit].id;
+        self.events
+            .iter()
+            .find(|&&(_, event)| event == Event::Arrived(id))
+            .map(|&(tick, _)| tick)
+    }
+
+    /// Puts unit `unit` (by place) at `point` between ticks, as a game does
+    /// when it teleports a unit, so that the next tick's checks start from
+    /// there.
+    pub fn place(&mut self, unit: usize, point: Point) {
+        let id = self.units[unit].id;
+        assert!(self.crowd.place(id, standing(&self.mesh, point)));
+        let view = self.crowd.agent(id).unwrap();
+        let now = seen(&view, crowd_exact(&self.crowd, id));
+        match self.trace.last_mut() {
+            Some(last) => last[unit] = now,
+            None => self.before[unit] = now,
+        }
+    }
+
+    /// Lays an obstacle on the mesh, planning nothing, and tells the crowd.
+    pub fn lay(&mut self, shape: &[Point], kind: ObstacleKind) -> ObstacleId {
+        let id = self.mesh.add_obstacle(shape, kind).unwrap();
+        self.crowd.obstacles_changed();
+        id
+    }
+}
+
+/// A unit's plan: where it starts and where it is sent.
+#[derive(Clone, Copy, Debug)]
+pub struct Plan {
+    pub letter: char,
+    pub start: Point,
+    pub goal: Option<Point>,
+    pub weight: u16,
+}
+
+fn seen(view: &AgentView, exact: (i64, i64)) -> Seen {
+    Seen {
+        at: view.at,
+        exact,
+        velocity: view.velocity,
+        heading: view.heading,
+        speed: view.speed,
+        status: view.status,
+    }
+}
+
+/// A unit's position in micrometres, from the whole millimetres a crowd
+/// gives.
+fn crowd_exact(crowd: &Crowd, id: AgentId) -> (i64, i64) {
+    let at = crowd.agent(id).unwrap().at.point;
+    (i64::from(at.x) * 1000, i64::from(at.y) * 1000)
+}
+
+fn event_agent(event: Event) -> AgentId {
+    match event {
+        Event::Corner { agent, .. } => agent,
+        Event::Arrived(id) | Event::Stalled(id) | Event::NeedsRoute(id) => id,
     }
 }

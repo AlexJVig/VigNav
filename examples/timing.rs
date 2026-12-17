@@ -11,13 +11,46 @@
 //! Each time is the best of several tries, so that it shows the work a call
 //! does and not the moments the operating system gave the core to other
 //! programs. On a busy machine one try can take a hundred times as long.
+//!
+//! Counting allocations takes a global allocator that counts, which is
+//! `unsafe` to write; the crate itself has none.
+#![allow(unsafe_code)]
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use vignav::{
-    Angle, Follow, FollowSettings, Kinematics, Layer, Location, Mover, NavMesh, ObstacleKind,
-    Point, Status, Terrain,
+    AgentSpec, Angle, Crowd, CrowdSettings, Event, Follow, FollowSettings, Kinematics, Layer,
+    Location, Mover, NavMesh, ObstacleKind, Path, Point, Status, Terrain,
 };
+
+/// How many times the program has asked for memory.
+static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+
+/// The system allocator, counting what is asked of it.
+struct Counting;
+
+// SAFETY: every call goes straight to the system allocator, which is what
+// the contract of `GlobalAlloc` asks of it; the counter is only read.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
 
 const COLS: usize = 64;
 const ROWS: usize = 52;
@@ -326,4 +359,164 @@ fn main() {
         "1000 units following routes for 600 ticks: median tick {:.2} ms, 95th percentile {:.2} ms, worst {:.2} ms; {arrived} arrived",
         ticks[300], ticks[570], ticks[599]
     );
+
+    // Crowds: units that steer round each other as well as follow routes, on
+    // the same mesh with the same 600 obstacles. Routes are found beforehand.
+    // A tick is one call of `Crowd::tick`, timed alone, with the allocations
+    // it made counted from the tenth tick on, when its buffers have grown.
+    let width = COLS as i32 * CELL;
+    let spot_between = |rng: &mut Rng, left: i32, right: i32| -> Location {
+        loop {
+            let at = Point::new(
+                left + rng.below((right - left) as usize) as i32,
+                rng.below(ROWS * CELL as usize) as i32,
+            );
+            if let Some(there) = mesh.nearest(at, 0) {
+                break there;
+            }
+        }
+    };
+    let route = |from: Location, to: Location| -> Option<Path> { mesh.find_path_between(from, to) };
+    let fifth = width / 5;
+
+    // (a) Two armies of 250: one starts in the left fifth and goes to the
+    // right fifth, the other the reverse. That is at least 154 m, more than
+    // 30 s at 5 m/s, so the run is 1200 ticks (60 s) long.
+    let mut army: Vec<(Location, Option<Path>)> = Vec::new();
+    for (from, to) in [
+        ((0, fifth), (4 * fifth, width)),
+        ((4 * fifth, width), (0, fifth)),
+    ] {
+        for _ in 0..250 {
+            let start = spot_between(&mut rng, from.0, from.1);
+            let goal = spot_between(&mut rng, to.0, to.1);
+            army.push((start, route(start, goal)));
+        }
+    }
+    crowd_run(
+        "(a) two armies of 250 crossing, 1200 ticks",
+        &mesh,
+        &army,
+        1200,
+        &mut rng,
+    );
+
+    // (b) 2000 units spread over the map, each going to a random place.
+    let mut spread: Vec<(Location, Option<Path>)> = Vec::new();
+    for _ in 0..2000 {
+        let start = spot_between(&mut rng, 0, width);
+        let goal = spot_between(&mut rng, 0, width);
+        spread.push((start, route(start, goal)));
+    }
+    crowd_run(
+        "(b) 2000 units with random goals, 300 ticks",
+        &mesh,
+        &spread,
+        300,
+        &mut rng,
+    );
+
+    // (c) 500 units standing still.
+    let mut idle: Vec<(Location, Option<Path>)> = Vec::new();
+    for _ in 0..500 {
+        idle.push((spot_between(&mut rng, 0, width), None));
+    }
+    crowd_run(
+        "(c) 500 units standing still, 100 ticks",
+        &mesh,
+        &idle,
+        100,
+        &mut rng,
+    );
+}
+
+/// Runs a crowd of units, each at a place and on a route if it has one, for
+/// `ticks` ticks, and prints how long a tick took and what it allocated.
+fn crowd_run(
+    label: &str,
+    mesh: &NavMesh,
+    units: &[(Location, Option<Path>)],
+    ticks: u64,
+    rng: &mut Rng,
+) {
+    let limits = Kinematics::per_second(500, 5000, 5000, 10_000, 6000, 20);
+    let spec = AgentSpec {
+        layer: 0,
+        limits,
+        weight: 1,
+    };
+    let mut crowd = Crowd::new(CrowdSettings::default());
+    for (at, path) in units {
+        let heading = Angle(rng.below(1 << 32) as u32);
+        let id = crowd.add(spec, *at, heading);
+        if let Some(path) = path {
+            crowd.set_route(id, Follow::new(path.clone()));
+        }
+    }
+    // As a game does, a unit that is stuck or has lost its route is given a
+    // new one, up to five times. That is timed apart from the tick.
+    let mut tries = vec![0_u8; units.len()];
+    let (mut new_routes, mut routing, mut worst_routing) = (0, 0.0_f64, 0.0_f64);
+    let mut events = Vec::with_capacity(8192);
+    // Room for every time, so that keeping them does not count as an
+    // allocation of the tick.
+    let mut times = Vec::with_capacity(ticks as usize);
+    let mut arrived = 0;
+    let (mut allocated, mut worst_allocated) = (0, 0);
+    for tick in 0..ticks {
+        let before = ALLOCATIONS.load(Ordering::Relaxed);
+        let began = Instant::now();
+        crowd.tick(&[mesh], &mut events);
+        times.push(began.elapsed().as_secs_f64() * 1e3);
+        let made = ALLOCATIONS.load(Ordering::Relaxed) - before;
+        if tick >= 10 {
+            allocated += made;
+            worst_allocated = worst_allocated.max(made);
+        }
+        arrived += events
+            .iter()
+            .filter(|event| matches!(event, Event::Arrived(_)))
+            .count();
+
+        let began = Instant::now();
+        for event in &events {
+            let id = match *event {
+                Event::Stalled(id) | Event::NeedsRoute(id) => id,
+                _ => continue,
+            };
+            let k = id.index() as usize;
+            let goal = units[k].1.as_ref().and_then(|path| path.points.last());
+            let Some(&goal) = goal else {
+                continue;
+            };
+            if tries[k] >= 5 {
+                continue;
+            }
+            tries[k] += 1;
+            let here = crowd.agent(id).expect("the unit is in the crowd").at;
+            if let Ok(path) = mesh.find_path(here.point, goal, 500) {
+                crowd.set_route(id, Follow::new(path));
+                new_routes += 1;
+            }
+        }
+        let spent = began.elapsed().as_secs_f64() * 1e3;
+        routing += spent;
+        worst_routing = worst_routing.max(spent);
+    }
+    times.sort_by(f64::total_cmp);
+    let at = |q: usize| times[(times.len() * q / 100).min(times.len() - 1)];
+    println!(
+        "{label}: median tick {:.2} ms, 95th percentile {:.2} ms, worst {:.2} ms; {arrived} arrived; {:.2} allocations a tick after the tenth (at most {worst_allocated})",
+        at(50),
+        at(95),
+        times[times.len() - 1],
+        allocated as f64 / (ticks - 10) as f64
+    );
+    if new_routes > 0 {
+        println!(
+            "    and {new_routes} new routes, {:.3} ms a tick on average, worst {:.2} ms",
+            routing / ticks as f64,
+            worst_routing
+        );
+    }
 }

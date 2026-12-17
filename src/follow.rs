@@ -198,6 +198,23 @@ impl Follow {
         Velocity::of(heading, speed as u32)
     }
 
+    /// How far the unit has to go along the route, in millimetres, rounded
+    /// up: to the point it steers for, and from there to the end. Zero once
+    /// the route has no point left to steer for.
+    pub fn left(&self, mover: &Mover) -> i64 {
+        let Some(&target) = self.points.get(self.next) else {
+            return 0;
+        };
+        let (x, y) = mover.exact();
+        // The differences are below 2^42, so the squares fit.
+        let (dx, dy) = (
+            i128::from(target.x) * 1000 - i128::from(x),
+            i128::from(target.y) * 1000 - i128::from(y),
+        );
+        let ahead = (dx * dx + dy * dy).unsigned_abs().isqrt() as i64;
+        (ahead + 999) / 1000 + self.to_go[self.next]
+    }
+
     /// The point, in micrometres, that a unit at `here` heads for along the
     /// leg that ends at `target`: a lookahead along the leg from the nearest
     /// point on it, if the unit is within a lookahead of the leg; otherwise

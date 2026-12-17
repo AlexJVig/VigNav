@@ -90,9 +90,52 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
+//! A [`Crowd`] moves many units at once, each along its own route, and has
+//! each steer round the others and be pushed off any it still overlaps. Two
+//! units meet head on in ground just two units wide, and pass on the right:
+//!
+//! ```
+//! use vignav::geom::dist;
+//! use vignav::{AgentSpec, Angle, Crowd, CrowdSettings, Event, Follow, Kinematics, NavMesh, Point};
+//!
+//! // Ground 12 m long and 2 m wide, with room for two units of 1 m across
+//! // side by side, and no more.
+//! let corners = [
+//!     Point::new(0, 0),
+//!     Point::new(12_000, 0),
+//!     Point::new(12_000, 2_000),
+//!     Point::new(0, 2_000),
+//! ];
+//! let mesh = NavMesh::from_polygons(&corners, &[[0, 1, 2, 3]])?;
+//! let limits = Kinematics::per_second(500, 5_000, 5_000, 10_000, 6_000, 20);
+//! let unit = AgentSpec { layer: 0, limits, weight: 1 };
+//!
+//! let mut crowd = Crowd::new(CrowdSettings::default());
+//! let (left, right) = (Point::new(500, 1_000), Point::new(11_500, 1_000));
+//! let a = crowd.add(unit, mesh.nearest(left, 0).ok_or("off the mesh")?, Angle::ZERO);
+//! let b = crowd.add(unit, mesh.nearest(right, 0).ok_or("off the mesh")?, Angle::HALF);
+//! crowd.set_route(a, Follow::new(mesh.find_path(left, right, 500)?));
+//! crowd.set_route(b, Follow::new(mesh.find_path(right, left, 500)?));
+//!
+//! // One call a tick for all of them. The events say who has arrived.
+//! let (mut events, mut arrived, mut closest) = (Vec::new(), 0, i64::MAX);
+//! for _ in 0..200 {
+//!     crowd.tick(&[&mesh], &mut events);
+//!     arrived += events.iter().filter(|event| matches!(event, Event::Arrived(_))).count();
+//!     let apart = dist(crowd.agent(a).unwrap().at.point, crowd.agent(b).unwrap().at.point);
+//!     closest = closest.min(apart);
+//! }
+//! assert_eq!(arrived, 2);
+//! // Passing, they were never much nearer than a metre, the two radii.
+//! assert!(closest >= 990);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
 //! The README carries the limits and the roadmap.
 
 pub mod angle;
+pub mod avoid;
+pub mod crowd;
 pub mod follow;
 pub mod generate;
 pub mod geom;
@@ -102,6 +145,8 @@ pub mod motion;
 pub mod path;
 
 pub use angle::Angle;
+pub use avoid::{AvoidSettings, Neighbour, Weights, Wish};
+pub use crowd::{AgentId, AgentSpec, AgentView, Crowd, CrowdSettings, Event};
 pub use follow::{Follow, FollowSettings, Status};
 pub use generate::{GenerateError, Layer, Terrain};
 pub use geom::{Coord, Point};
