@@ -1065,3 +1065,52 @@ fn placing_a_mover_drops_its_remainder_and_keeps_its_speed() {
     assert_eq!(mover.exact(), (8_000_000, 9_000_000));
     assert_eq!((mover.speed, mover.heading), (70_700, Angle::QUARTER));
 }
+
+#[test]
+fn walls_near_into_fills_the_list_it_is_given_with_what_walls_near_gives() {
+    let mut out = vec![(p(1, 2), p(3, 4)); 3];
+    for seed in 1..=4_u64 {
+        let mut world = scattered(seed, p(0, 0), true);
+        for _ in 0..100 {
+            let at = world.spot();
+            let reach = 500 + world.rng.below(6000) as i32;
+            // Whatever the list held, it holds what `walls_near` returns.
+            world.mesh.walls_near_into(at, reach, &mut out);
+            assert_eq!(out, world.mesh.walls_near(at, reach));
+        }
+    }
+}
+
+#[test]
+fn a_push_moves_a_mover_and_leaves_its_heading_speed_and_velocity() {
+    let mesh = field();
+    let k = limits(100_000, 100_000, 10_000, Angle::HALF);
+    let mut mover = Mover::new(standing(&mesh, p(5 * M, 5 * M)), Angle::QUARTER);
+    mover.step(&mesh, &k, Velocity { x: 0, y: 70_700 });
+    let before = (mover.heading, mover.speed, mover.velocity);
+    mover.push(&mesh, (300_400, -200_700));
+    assert_eq!(mover.exact(), (5_300_400, 4_870_000));
+    assert_eq!((mover.heading, mover.speed, mover.velocity), before);
+    // Pushes below a millimetre are kept and add up, as steps do.
+    for _ in 0..10 {
+        mover.push(&mesh, (400, 0));
+    }
+    assert_eq!(mover.exact(), (5_304_400, 4_870_000));
+    // A step goes on from where the push left it.
+    mover.step(&mesh, &k, Velocity { x: 0, y: 70_700 });
+    assert_eq!(mover.exact(), (5_304_400, 4_940_700));
+}
+
+#[test]
+fn a_push_stops_at_a_wall_and_does_nothing_off_the_ground() {
+    let mesh = field();
+    // The field's edge is at x = 0: a push toward it stops there.
+    let mut mover = Mover::new(standing(&mesh, p(M, 5 * M)), Angle::ZERO);
+    mover.push(&mesh, (-5_000_000, 0));
+    assert_eq!(mover.at.point.x, 0);
+    // And off the ground nothing moves it.
+    let off = on(PolyId(0), p(30 * M, 30 * M));
+    let mut away = Mover::new(off, Angle::ZERO);
+    away.push(&mesh, (1_000_000, 1_000_000));
+    assert_eq!(away.at, off);
+}

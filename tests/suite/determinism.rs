@@ -296,3 +296,163 @@ fn moving_the_map_by_whole_millimetres_moves_every_answer_by_as_much() {
         there.exact
     );
 }
+
+// ------------------------------------------------------------ steering
+
+/// A crowd of 30 units on each of four random maps with obstacles of both
+/// kinds, run for 400 ticks, as the numbers it answers: every tick, every
+/// unit's place, velocity, heading, speed and status, and every event.
+/// Places are told apart as in `motion_answers`.
+fn steering_answers(origin: Point) -> (Answers, [usize; 4]) {
+    let mut answers = Answers::default();
+    // How many of each kind of event there were: corners, arrivals, stalls
+    // and calls for a new route.
+    let mut counts = [0; 4];
+    for seed in 1..=4_u64 {
+        let mut world = scattered(seed, origin, true);
+        let mut crowd = Crowd::new(CrowdSettings::default());
+        let limits = typical_limits();
+        for _ in 0..30 {
+            let (start, goal) = (world.spot(), world.spot());
+            let weight = [1, 1, 1, 2, 10, 100][world.rng.below(6)];
+            let heading = Angle(world.rng.below(1 << 32) as u32);
+            let id = crowd.add(
+                AgentSpec {
+                    layer: 0,
+                    limits,
+                    weight,
+                },
+                start,
+                heading,
+            );
+            match world.mesh.find_path_toward(start.point, goal.point, 2000) {
+                Ok(path) => {
+                    crowd.set_route(id, Follow::new(path));
+                }
+                Err(_) => answers.plain.push(-1),
+            }
+        }
+        let mut events = Vec::new();
+        for _ in 0..400 {
+            crowd.tick(&[&world.mesh], &mut events);
+            record_crowd(&mut answers, &crowd, &events);
+            for &event in &events {
+                counts[match event {
+                    Event::Corner { .. } => 0,
+                    Event::Arrived(_) => 1,
+                    Event::Stalled(_) => 2,
+                    Event::NeedsRoute(_) => 3,
+                }] += 1;
+            }
+        }
+    }
+    (answers, counts)
+}
+
+/// Adds what a crowd did in one tick to `answers`.
+fn record_crowd(answers: &mut Answers, crowd: &Crowd, events: &[Event]) {
+    for (id, view) in crowd.agents() {
+        answers.location(view.at);
+        answers.plain.extend([
+            id.index() as i64,
+            view.velocity.x.into(),
+            view.velocity.y.into(),
+            view.heading.0.into(),
+            view.speed.into(),
+            view.status.map_or(-1, |status| status as i64),
+        ]);
+    }
+    for &event in events {
+        answers.plain.extend(match event {
+            Event::Corner { agent, index } => [0, agent.index() as i64, index as i64],
+            Event::Arrived(id) => [1, id.index() as i64, 0],
+            Event::Stalled(id) => [2, id.index() as i64, 0],
+            Event::NeedsRoute(id) => [3, id.index() as i64, 0],
+        });
+    }
+    answers.plain.push(events.len() as i64);
+}
+
+/// The fingerprint of the steering answers above, with the maps at the
+/// origin. Like the others, it must come out the same on every platform and
+/// changes only when the crowd is meant to behave differently.
+const RECORDED_STEERING: u64 = 0x10ad_314a_7249_ad0b;
+
+#[test]
+fn steering_matches_the_recorded_fingerprint() {
+    let (answers, counts) = steering_answers(p(0, 0));
+    // FNV-1a over every number of every answer.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |value: i64| {
+        for byte in value.to_le_bytes() {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    answers.plain.iter().for_each(|&n| mix(n));
+    answers.points.iter().for_each(|q| {
+        mix(q.x.into());
+        mix(q.y.into());
+    });
+    // The crowds must make the answers worth fingerprinting: many units on
+    // the move, and the kinds of event that a crowd has most.
+    assert!(answers.plain.len() > 200_000, "{}", answers.plain.len());
+    assert!(counts[0] > 100 && counts[1] > 20, "{counts:?}");
+    assert_eq!(
+        hash, RECORDED_STEERING,
+        "steering changed; if that is intended, set RECORDED_STEERING to {hash:#018x}"
+    );
+}
+
+#[test]
+fn moving_the_map_moves_every_unit_of_a_crowd_by_as_much() {
+    let offset = p(-123_457, 98_761);
+    let (here, there) = (steering_answers(p(0, 0)).0, steering_answers(offset).0);
+    assert_eq!(here.plain, there.plain);
+    let moved = |q: &Point| p(q.x + offset.x, q.y + offset.y);
+    assert_eq!(
+        here.points.iter().map(moved).collect::<Vec<_>>(),
+        there.points
+    );
+}
+
+#[test]
+fn the_same_crowd_built_twice_runs_the_same() {
+    assert_eq!(steering_answers(p(0, 0)), steering_answers(p(0, 0)));
+}
+
+#[test]
+fn a_crowd_cloned_part_way_carries_on_as_the_original_does() {
+    let mut world = scattered(2, p(0, 0), true);
+    let mut crowd = Crowd::new(CrowdSettings::default());
+    for _ in 0..30 {
+        let (start, goal) = (world.spot(), world.spot());
+        let id = crowd.add(
+            AgentSpec {
+                layer: 0,
+                limits: typical_limits(),
+                weight: 1,
+            },
+            start,
+            Angle::ZERO,
+        );
+        if let Ok(path) = world.mesh.find_path_toward(start.point, goal.point, 2000) {
+            crowd.set_route(id, Follow::new(path));
+        }
+    }
+    let mut events = Vec::new();
+    for _ in 0..200 {
+        crowd.tick(&[&world.mesh], &mut events);
+    }
+    let mut copy = crowd.clone();
+    let (mut a, mut b) = (Answers::default(), Answers::default());
+    let mut more = Vec::new();
+    for _ in 0..200 {
+        crowd.tick(&[&world.mesh], &mut events);
+        copy.tick(&[&world.mesh], &mut more);
+        assert_eq!(events, more);
+        record_crowd(&mut a, &crowd, &events);
+        record_crowd(&mut b, &copy, &more);
+    }
+    assert_eq!(a, b);
+    assert_eq!(crowd.tick_count(), copy.tick_count());
+}

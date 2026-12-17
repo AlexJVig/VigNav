@@ -4,9 +4,10 @@ Deterministic navigation for RTS games, in Rust: navmesh, pathfinding and
 steering that give the same result on every machine in a lockstep match.
 
 **Status.** Loading a navmesh or generating one from terrain, looking points
-up on it, finding paths across it, laying obstacles over it at run time and
-moving units along a route over the ground work and are tested. Keeping units
-off each other and moving them in groups are on the roadmap below.
+up on it, finding paths across it, laying obstacles over it at run time,
+moving units along a route over the ground, and keeping a crowd of units off
+each other and off the walls work and are tested. Moving units in groups is on
+the roadmap below.
 
 VigNav is an independent project built from published algorithms. Its feature
 set is modelled on what commercial navigation middleware such as NavPower
@@ -36,6 +37,11 @@ file formats with it.
   along walls. `Follow` steers it along a route and says when it has arrived,
   stalled or left the route. `cast`, `move_along` and `walls_near` are the
   queries behind them.
+- **Steer.** `Crowd` runs many units at once, each along its own route. Each
+  tick every unit chooses a velocity among its neighbours and the walls near
+  it (`avoid::choose`, sampled velocity obstacles), steps, and is pushed off
+  any unit it still overlaps. A heavy unit holds its line and a light one
+  gives way; two units that meet head on both keep to the right.
 
 ```rust
 use vignav::geom::grow_convex;
@@ -199,6 +205,98 @@ assert_eq!(follow.status(), Status::Arrived);
 - **Cost.** Each call is cheap enough for every unit on every tick: see the
   timing example.
 
+### Crowds
+
+A game that moves many units does not call those three things itself. It adds
+each unit to a `Crowd`, gives it a route, and calls `tick` once a tick; the
+crowd steps every unit and says what happened:
+
+```rust
+use vignav::{AgentSpec, Crowd, CrowdSettings, Event, Follow};
+
+// With `limits` as above, and `left` and `right` two places on the mesh.
+let mut crowd = Crowd::new(CrowdSettings::default());
+let unit = AgentSpec { layer: 0, limits, weight: 1 };
+let a = crowd.add(unit, mesh.nearest(left, 0).ok_or("off the mesh")?, Angle::ZERO);
+let b = crowd.add(unit, mesh.nearest(right, 0).ok_or("off the mesh")?, Angle::HALF);
+crowd.set_route(a, Follow::new(mesh.find_path(left, right, 500)?));
+crowd.set_route(b, Follow::new(mesh.find_path(right, left, 500)?));
+
+let mut events = Vec::new();
+for _ in 0..200 {
+    crowd.tick(&[&mesh], &mut events);
+    for event in &events {
+        match event {
+            Event::Arrived(id) => { /* done: give it the next order */ }
+            Event::Stalled(id) | Event::NeedsRoute(id) => { /* plan again */ }
+            Event::Corner { .. } => {}
+        }
+    }
+}
+```
+
+One tick goes in this order, and every decision in steps 2 to 4 reads what the
+units were at the start of it, so the order the units were added or given
+routes in does not change what happens:
+
+1. **Snapshot.** Each unit's position (to the micrometre), velocity, radius,
+   weight, and whether it is on its way: it has a route and the route is
+   `Moving`.
+2. **Neighbours.** Units are sorted into a grid of cells by counting sort, no
+   hashing. A unit on its way looks at the nearest `max_neighbours` (6) units
+   within `reach` (8 m), ties by id. A unit at rest looks too if a unit on its
+   way is within reach, and otherwise stands still.
+3. **Walls.** A unit keeps the walls within `wall_reach` (6 m) of it, and
+   fetches them again after it has moved a quarter of that, every
+   `wall_refresh` (16) ticks, and after `obstacles_changed` or `place`. It
+   looks at the nearest `max_walls` (8) of them.
+4. **Choose.** The route says what the unit wants and how far it has to go, and
+   `avoid::choose` picks the velocity that costs least among a fixed set of
+   samples: the wish, a stop, the current velocity, 16 directions at two
+   speeds, and eight more round the best of those. A sample costs its distance
+   from the wish (2000), from the current velocity (750), a charge for passing
+   on the left (750), and a charge for how soon it would touch something
+   (2500), in thousandths. The costs are those of Mononen's Detour crowd; the
+   "touch" is a velocity obstacle, shared between the two units by weight. Two
+   things are added to Detour's method. A touch that is later than the unit
+   would stop, at the end of its route, is not counted, so a goal that touches
+   a unit at rest can be reached. And a unit that has been held up (slower than
+   an eighth of its top speed on its way) pays up to 4000 more for standing
+   still, over 20 ticks, so that two units that each wait for the other to
+   move, because standing still costs nothing, go round each other in the end.
+   A unit at rest with a unit on its way near it chooses too, with a wish to
+   stand still, and takes its share of the avoidance by weight: it gives way.
+   Units on their way choose first, and what they choose does not depend on
+   what the units at rest choose.
+5. **Step.** Each unit takes a `Mover::step` toward its chosen velocity, within
+   its speed, acceleration and turn rate.
+6. **Separation.** Units that still overlap are pushed apart along the line
+   between their centres, by half the overlap a tick (`stiffness`), shared by
+   weight: the lighter unit moves more. The pushes are summed and applied once
+   per unit, so the order of the pairs does not matter.
+7. **Update.** Each route looks at where its unit got to, and the crowd emits
+   `Corner`, `Arrived`, `Stalled` and `NeedsRoute` events, in id order.
+
+- **Weights.** A unit of weight `w_A` takes `8 · w_B / (w_A + w_B)` eighths of
+  the avoiding in a meeting with a unit of weight `w_B`. Equal weights share
+  it evenly, which is reciprocal velocity obstacles; a tank (100) meeting an
+  infantryman (1) takes none of it and the infantryman takes all. A unit at
+  rest has its weight like any other, so it gives way as much as a moving unit
+  of the same weight does; a game that wants one to hold its place makes it
+  heavy (a hundred times is enough). It stays where it gave way to, and does
+  not go back. `Neighbour::standing`, for a game that calls `avoid::choose`
+  itself, takes a neighbour as immovable; the crowd does not set it.
+- **The right.** A sample to the left of the wish costs more than one to the
+  right, so units that meet head on both go right, and do not take it in turns
+  to dodge. The wall term counts the time to a wall four times over, where
+  Detour counts it twice, so that a unit does not trade a neighbour for the
+  wall beside it.
+- **What stays the game's.** Planning routes: on `Stalled` or `NeedsRoute` the
+  game plans again and calls `set_route`. Whether units may crush or pass
+  through each other, what a unit does at its goal, aircraft, and any rule
+  about who has the right of way beyond weight. The crowd keeps units off each
+  other; it does not decide who matters more.
+
 ## Limits
 
 - **Unit size.** Routes touch the corners of the mesh and of obstacles, so the
@@ -217,8 +315,28 @@ assert_eq!(follow.status(), Status::Arrived);
   of impact, rounded to the millimetre, which is on the ground to within 2 mm.
 - **Moving.** A unit can turn on the spot: there is no minimum turning
   radius. It slides along one wall at a time, so a unit that is pushed into a
-  corner stops in it. Other units are not in the way yet. `walls_near` looks at
-  no more than 256 pieces of ground, and leaves out walls beyond that.
+  corner stops in it. `walls_near` looks at no more than 256 pieces of ground,
+  and leaves out walls beyond that.
+- **Avoiding.** Avoidance is sampled: a unit tries a fixed set of velocities, so
+  in a crowd units can still touch, and separation resolves it. A unit looks
+  at six neighbours and eight walls. Two units that meet head on in ground
+  only one unit wide cannot pass: one waits, or both stall and the crowd
+  reports `Stalled`; backing one off is the game's choice. A crowd stalls a
+  unit after 100 ticks (5 s) without 500 mm of progress, not the 40 of a unit on
+  its own, and a stalled unit stops for good until it is given a route. In a
+  dense crowd, units that get stuck in doors, or in a pocket of units that have
+  arrived, report `Stalled` too, and a unit pushed off its route reports
+  `NeedsRoute`: a crowd needs its routes planned again, which a game does.
+  Among many obstacles this happens often: in the timing example's two armies of
+  250 crossing 600 obstacles, the crowd asked for about 1100 new routes in a
+  minute. Following a corridor of polygons instead of a line of sight to the
+  next corner would cut that; it is listed under Later. On
+  open ground, with no route given again, 94.6 per cent of 480 units arrive
+  (twelve crowds of 40, goals a metre apart), and 98.5 per cent when each is
+  given up to five new routes. Units that have
+  arrived and are given way to are pushed aside by units passing, and do not go
+  back: after a long run some are 2 to 3 m from where they stopped. A unit's
+  weight is all that tells who gives way.
 - **Ground only.** A unit moves over one mesh, on the surface it is on. It
   does not climb or fall between surfaces that overlap.
 - **Generation.** The input is a grid of square cells; blocked ground follows
@@ -262,13 +380,15 @@ Rust 1.98 or newer, edition 2024; the toolchain is pinned in
 1. **Navmesh and queries.** Done, within the limits above.
 2. **Generation.** Done for grids of cells, within the limits above.
 3. **Obstacles.** Done, within the limits above.
-4. **Steering.** Moving along a route on the ground is done, within the
-   limits above. Local avoidance and group movement are next.
+4. **Steering.** Moving along a route on the ground and local avoidance are
+   done, within the limits above. Group movement is next.
 5. **Later.** Heights; a minimum turning radius; the walls at each corner of a
    route; a cost per area; provably shortest routes; links along
    part of an edge; tiles, streaming and serialisation; jump and
    point-to-point links; generation from arbitrary 3D geometry; flying and
-   swimming volumes; debug tooling.
+   swimming volumes; debug tooling; ORCA as a second avoider; following a
+   corridor of polygons, repaired as a unit is pushed; a unit at rest going back to its place after it gave way; saving a
+   crowd to bytes.
 
 ## Tests
 
@@ -293,8 +413,9 @@ The suite lives in `tests/suite/`, one module per flow:
 | `sight` | Straight-line tests, and ground that overlaps |
 | `motion` | Angles, limits, `cast`, `move_along`, `walls_near` and `Mover`, with known answers and on random maps |
 | `following` | One unit on a route: a run worked out by hand, corners, a unit put off its route, a stuck unit, a heavy one, and units on overlapping surfaces |
-| `random` | Random maps, checked against independent searches, and units that follow routes across them |
-| `determinism` | Recorded fingerprints of routes, of generated meshes and of movement, which must match on every platform |
+| `avoidance` | Crowds: units passing head on, a gap one unit wide, eight swapping places, heavy against light, a unit at rest that gives way and one that holds its place, a goal that touches a unit at rest, separation, a wall laid in front of a unit, and routes given in a different order |
+| `random` | Random maps, checked against independent searches, units that follow routes across them, and crowds that cross open ground and mazes, with and without sending a stalled unit again |
+| `determinism` | Recorded fingerprints of routes, of generated meshes, of movement and of steering, which must match on every platform |
 
 To cover something new, add a test to the module it belongs to. A scenario is
 usually a small map drawn as text:
@@ -308,14 +429,19 @@ let map = Map::drawn(&[
 assert_eq!(route(&map).points, [map.at('S'), map.corner(2, 1), map.at('G')]);
 ```
 
-If a change alters any route, any generated mesh or any answer of the movement
-code, a fingerprint test fails and prints the new value. Update it only when
-the change is meant.
+If a change alters any route, any generated mesh, any answer of the movement
+code or anything a crowd does, a fingerprint test fails and prints the new
+value. Update it only when the change is meant.
 
 For speed, `cargo run --release --example timing` prints rough timings of
 route queries, obstacle changes, generation, `cast`, `move_along`,
 `walls_near` and a thousand units following routes, on a map the size of a
-large one.
+large one. It ends with crowds on the same map: two armies of 250 crossing,
+2000 units with random goals, and 500 standing still. As a game does, it
+gives a unit that reports `Stalled` or `NeedsRoute` a new route, up to five
+times, and times that apart from the tick. It counts allocations too: in
+these runs a tick of a crowd allocates nothing after the tenth tick, when its
+buffers have grown.
 
 ## License
 

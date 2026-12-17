@@ -11,12 +11,15 @@
 //!   "Generic Collision Detection for Games Using Ellipsoids", 2000;
 //!   Fauerby, "Improved Collision Detection and Response", 2003).
 //! - [`NavMesh::walls_near`] lists the walls round a point, for the
-//!   steering that comes next.
+//!   steering in [`avoid`](crate::avoid). [`NavMesh::walls_near_into`] does
+//!   the same into a list the caller keeps, without allocating.
 //!
 //! Speeds are in micrometres a tick, a thousandth of a millimetre, so that a
 //! slow unit or a gentle acceleration loses nothing to rounding. A [`Mover`]
 //! keeps the micrometres a millimetre position cannot hold; everything a
 //! caller reads as a place is whole millimetres.
+
+use std::cell::RefCell;
 
 use crate::angle::Angle;
 use crate::geom::{Coord, Point, cross, dot};
@@ -25,6 +28,20 @@ use crate::mesh::{CONVEX_SLACK, Location, NavMesh, PolyId};
 
 /// The most pieces [`NavMesh::walls_near`] looks at.
 const WALL_PIECES: usize = 256;
+
+/// The lists [`NavMesh::walls_near_into`] works in, kept between calls so that
+/// a call allocates nothing once they have grown to the size it needs.
+#[derive(Default)]
+struct WallScratch {
+    /// The pieces reached, in the order the search reached them.
+    seen: Vec<Node>,
+    /// The stretches of one edge that links cover.
+    covers: Vec<(i64, i64, Point, Point)>,
+}
+
+thread_local! {
+    static WALL_SCRATCH: RefCell<WallScratch> = RefCell::new(WallScratch::default());
+}
 
 /// A velocity, in micrometres a tick.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -302,30 +319,43 @@ impl NavMesh {
     /// is not on the ground, or `reach` is negative.
     pub fn walls_near(&self, at: Location, reach: Coord) -> Vec<(Point, Point)> {
         let mut walls = Vec::new();
+        self.walls_near_into(at, reach, &mut walls);
+        walls
+    }
+
+    /// [`walls_near`](NavMesh::walls_near) into a list the caller keeps:
+    /// `out` is cleared and then holds exactly what `walls_near` returns.
+    ///
+    /// The lists the search works in are kept between calls, so a call whose
+    /// `out` has room for the answer allocates nothing.
+    pub fn walls_near_into(&self, at: Location, reach: Coord, out: &mut Vec<(Point, Point)>) {
+        out.clear();
         let Some(root) = self.piece_in(at.poly.index(), at.point) else {
-            return walls;
+            return;
         };
         if reach < 0 {
-            return walls;
+            return;
         }
         let reach = i128::from(reach);
-        let mut covers = Vec::new();
-        let mut seen = vec![root];
-        let mut head = 0;
-        while head < seen.len() {
-            let piece = self.live.piece(seen[head]);
-            head += 1;
-            push_walls(piece, at.point, reach, &mut covers, &mut walls);
-            for link in &piece.links {
-                if seen.len() < WALL_PIECES
-                    && !seen.contains(&link.to)
-                    && near_segment(link.from, link.until, at.point, reach)
-                {
-                    seen.push(link.to);
+        WALL_SCRATCH.with_borrow_mut(|scratch| {
+            let WallScratch { seen, covers } = scratch;
+            seen.clear();
+            seen.push(root);
+            let mut head = 0;
+            while head < seen.len() {
+                let piece = self.live.piece(seen[head]);
+                head += 1;
+                push_walls(piece, at.point, reach, covers, out);
+                for link in &piece.links {
+                    if seen.len() < WALL_PIECES
+                        && !seen.contains(&link.to)
+                        && near_segment(link.from, link.until, at.point, reach)
+                    {
+                        seen.push(link.to);
+                    }
                 }
             }
-        }
-        walls
+        });
     }
 
     /// The straight walk of [`cast`](NavMesh::cast), with the stop not yet
@@ -673,5 +703,36 @@ impl Mover {
             y: clamp(y_now - y),
         };
         self.velocity
+    }
+
+    /// Moves the unit by `by`, in micrometres, as something outside its own
+    /// control has pushed it: another unit, say. Heading, speed and velocity
+    /// stay as they are, so a push is not part of how fast the unit goes.
+    ///
+    /// The move is [`NavMesh::move_along`]: a wall stops the push and turns
+    /// what is left of it along the wall. The remainder below a millimetre is
+    /// kept as [`step`](Mover::step) keeps it, so that a push of a few
+    /// micrometres a tick still adds up, and is dropped only where a wall
+    /// stops the unit dead. A mover that is not on the ground does not
+    /// move. Each part of the push counts as at most 2^40 micrometres, about
+    /// a thousand kilometres.
+    pub fn push(&mut self, mesh: &NavMesh, by: (i64, i64)) {
+        if mesh.piece_in(self.at.poly.index(), self.at.point).is_none() {
+            return;
+        }
+        const MOST: i64 = 1 << 40;
+        let (x, y) = self.exact();
+        let (x_next, y_next) = (x + by.0.clamp(-MOST, MOST), y + by.1.clamp(-MOST, MOST));
+        let target = Point::new(millimetres(x_next), millimetres(y_next));
+        let (there, ended) = mesh.move_core(self.at, target);
+        self.rest = match ended {
+            Ended::Free => (
+                (x_next - i64::from(target.x) * 1000) as i32,
+                (y_next - i64::from(target.y) * 1000) as i32,
+            ),
+            Ended::Slid { wall } => along_wall(wall, (x_next, y_next), there.point),
+            Ended::Held => (0, 0),
+        };
+        self.at = there;
     }
 }
