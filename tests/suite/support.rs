@@ -1,13 +1,15 @@
-//! Shared fixtures: the L-shaped mesh, maps drawn as text, random maps and
-//! the checks every route must pass.
+//! Shared fixtures: the L-shaped mesh, maps drawn as text, random maps, the
+//! checks every route must pass, and a driver that runs a unit along a route
+//! and checks every tick.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 pub use vignav::geom::{COORD_LIMIT, convex_hull, cross, dist, dist_sq, grow_convex};
 pub use vignav::{
-    GenerateError, Layer, Location, MeshError, NavMesh, ObstacleId, ObstacleKind, Path, PathError,
-    Point, PolyId, Terrain,
+    Angle, Follow, FollowSettings, GenerateError, Hit, Kinematics, Layer, Location, MeshError,
+    Mover, NavMesh, ObstacleId, ObstacleKind, Path, PathError, Point, PolyId, Status, Terrain,
+    Velocity,
 };
 
 /// One metre.
@@ -388,4 +390,208 @@ pub fn check_route(mesh: &NavMesh, path: &Path, start: Point, goal: Point) {
     // Nothing beats the straight line. Each leg is rounded down, hence the
     // allowance of a millimetre per point.
     assert!(path.length() + path.points.len() as i64 >= dist(start, goal));
+}
+
+/// A random map of 1 m cells with obstacles laid over it, as the
+/// fingerprints use: diamonds of 0.2 m to 2 m a side, every fourth of them
+/// ground to avoid when `avoided` is set, and blocked otherwise.
+pub struct Scattered {
+    pub map: Map,
+    pub mesh: NavMesh,
+    pub rng: Rng,
+}
+
+/// The random map for `seed`, moved so that its corner is at `origin`. What
+/// it holds does not depend on where that is.
+pub fn scattered(seed: u64, origin: Point, avoided: bool) -> Scattered {
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let map = Map::random(&mut rng, 24, 16, 22).moved_to(origin);
+    let mut mesh = map.navmesh();
+    let mut edit = mesh.edit_obstacles();
+    for k in 0..16_u32 {
+        let (x, y) = (
+            origin.x + rng.below(24_000) as i32,
+            origin.y + rng.below(16_000) as i32,
+        );
+        let reach = |rng: &mut Rng| 200 + rng.below(1800) as i32;
+        let shape = [
+            p(x - reach(&mut rng), y),
+            p(x, y - reach(&mut rng)),
+            p(x + reach(&mut rng), y),
+            p(x, y + reach(&mut rng)),
+        ];
+        let kind = if avoided && k.is_multiple_of(4) {
+            ObstacleKind::Avoid
+        } else {
+            ObstacleKind::Blocked
+        };
+        edit.add(&shape, kind).unwrap();
+    }
+    drop(edit);
+    Scattered { map, mesh, rng }
+}
+
+impl Scattered {
+    /// A random place on the ground, to the millimetre.
+    pub fn spot(&mut self) -> Location {
+        loop {
+            let q = p(
+                self.map.origin.x + self.rng.below(24_000) as i32,
+                self.map.origin.y + self.rng.below(16_000) as i32,
+            );
+            if let Some(at) = self.mesh.nearest(q, 0) {
+                return at;
+            }
+        }
+    }
+}
+
+/// Limits for a unit of a typical size at 20 ticks a second: 5 m/s, gaining
+/// 5 m/s each second, losing 10, turning 6 rad/s.
+pub fn typical_limits() -> Kinematics {
+    Kinematics::per_second(500, 5_000, 5_000, 10_000, 6_000, 20)
+}
+
+/// A place on the ground.
+pub fn standing(mesh: &NavMesh, point: Point) -> Location {
+    mesh.nearest(point, 0)
+        .unwrap_or_else(|| panic!("{point:?} is not on the ground"))
+}
+
+/// What a driven unit was doing at the end of one tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sample {
+    pub at: Location,
+    /// The true position, in micrometres.
+    pub exact: (i64, i64),
+    pub speed: u32,
+    pub heading: Angle,
+    pub status: Status,
+    pub next: usize,
+}
+
+/// One unit following a route, a tick at a time. Every tick it checks what
+/// must hold of any unit on any ground:
+///
+/// - it is on the ground, to within the 2 mm rounding allows, so never
+///   inside blocked ground;
+/// - its speed is at most the top speed, and changed by at most `accel` up or
+///   `brake` down;
+/// - its heading changed by at most `turn`;
+/// - it moved at most its speed, and 2 mm for rounding;
+/// - it reports how far it moved, and the route never goes back to a corner.
+pub struct Drive<'a> {
+    pub mesh: &'a NavMesh,
+    pub mover: Mover,
+    pub follow: Follow,
+    pub limits: Kinematics,
+    pub settings: FollowSettings,
+    pub tick: u64,
+    pub trace: Vec<Sample>,
+}
+
+impl<'a> Drive<'a> {
+    pub fn new(
+        mesh: &'a NavMesh,
+        at: Location,
+        heading: Angle,
+        follow: Follow,
+        limits: Kinematics,
+    ) -> Self {
+        Self {
+            mesh,
+            mover: Mover::new(at, heading),
+            follow,
+            limits,
+            settings: FollowSettings::default(),
+            tick: 0,
+            trace: Vec::new(),
+        }
+    }
+
+    /// A unit that follows `path` from its start.
+    pub fn along(mesh: &'a NavMesh, path: Path, heading: Angle, limits: Kinematics) -> Self {
+        let at = standing(mesh, path.points[0]);
+        Self::new(mesh, at, heading, Follow::new(path), limits)
+    }
+
+    /// One tick: the route says what it wants, the unit steps, the route
+    /// looks where it got to. Returns the new status if it changed.
+    pub fn tick(&mut self) -> Option<Status> {
+        let (limits, mesh) = (self.limits, self.mesh);
+        let (was, speed, heading, next) = (
+            self.mover.exact(),
+            self.mover.speed,
+            self.mover.heading,
+            self.follow.next_index(),
+        );
+        let want = self.follow.want(&self.mover, &limits);
+        let moved = self.mover.step(mesh, &limits, want);
+        let status = self
+            .follow
+            .update(mesh, &self.mover, &self.settings, self.tick);
+        let (tick, now) = (self.tick, &self.mover);
+        let exact = now.exact();
+
+        assert!(
+            mesh.nearest(now.at.point, 2).is_some(),
+            "tick {tick}: left the ground at {:?}",
+            now.at.point
+        );
+        assert!(
+            now.speed <= limits.top_speed,
+            "tick {tick}: speed {} is over the top speed",
+            now.speed
+        );
+        assert!(
+            now.speed <= speed.saturating_add(limits.accel)
+                && now.speed.saturating_add(limits.brake) >= speed,
+            "tick {tick}: speed went from {speed} to {}",
+            now.speed
+        );
+        assert!(
+            heading.between(now.heading).unsigned_abs() <= u64::from(limits.turn.0),
+            "tick {tick}: heading went from {heading:?} to {:?}",
+            now.heading
+        );
+        let (dx, dy) = (exact.0 - was.0, exact.1 - was.1);
+        let reach = i128::from(now.speed) + 2000;
+        assert!(
+            i128::from(dx) * i128::from(dx) + i128::from(dy) * i128::from(dy) <= reach * reach,
+            "tick {tick}: moved ({dx}, {dy}) um at speed {}",
+            now.speed
+        );
+        assert_eq!(
+            (i64::from(moved.x), i64::from(moved.y)),
+            (dx, dy),
+            "tick {tick}: the reported velocity is not the move"
+        );
+        assert_eq!(moved, now.velocity);
+        assert!(
+            self.follow.next_index() >= next,
+            "tick {tick}: the route went back to a corner"
+        );
+
+        self.trace.push(Sample {
+            at: now.at,
+            exact,
+            speed: now.speed,
+            heading: now.heading,
+            status: self.follow.status(),
+            next: self.follow.next_index(),
+        });
+        self.tick += 1;
+        status
+    }
+
+    /// Ticks until the route is no longer moving and the unit has come to
+    /// rest, or `most` ticks have passed.
+    pub fn run(&mut self, most: u32) {
+        for _ in 0..most {
+            self.tick();
+            if self.follow.status() != Status::Moving && self.mover.speed == 0 {
+                break;
+            }
+        }
+    }
 }

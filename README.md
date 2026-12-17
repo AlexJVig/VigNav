@@ -4,8 +4,9 @@ Deterministic navigation for RTS games, in Rust: navmesh, pathfinding and
 steering that give the same result on every machine in a lockstep match.
 
 **Status.** Loading a navmesh or generating one from terrain, looking points
-up on it, finding paths across it and laying obstacles over it at run time
-work and are tested. Steering is on the roadmap below.
+up on it, finding paths across it, laying obstacles over it at run time and
+moving units along a route over the ground work and are tested. Keeping units
+off each other and moving them in groups are on the roadmap below.
 
 VigNav is an independent project built from published algorithms. Its feature
 set is modelled on what commercial navigation middleware such as NavPower
@@ -30,6 +31,11 @@ file formats with it.
 - **Obstruct.** `add_obstacle` and `remove_obstacle` lay a convex shape over
   the mesh and lift it again. `edit_obstacles` changes many at once.
   `geom::grow_convex` grows a shape by a unit's clearance.
+- **Move.** `Mover` carries a unit over the ground a tick at a time, within
+  the speed, acceleration, braking and turn rate of its `Kinematics`, sliding
+  along walls. `Follow` steers it along a route and says when it has arrived,
+  stalled or left the route. `cast`, `move_along` and `walls_near` are the
+  queries behind them.
 
 ```rust
 use vignav::geom::grow_convex;
@@ -135,6 +141,64 @@ obstacles leave.
   reused, and the ground depends only on which obstacles are down, not on the
   order they came and went in.
 
+## Moving units
+
+A route says where to go; a unit still has to get there. `Mover` is a unit's
+body on the ground and `Follow` is its route. A game calls three things each
+tick for each unit that is on its way, and nothing else is needed:
+
+```rust
+use vignav::{Angle, Follow, FollowSettings, Kinematics, Mover, Status};
+
+// On the mesh, `start` and `goal` of the first example, with the building gone.
+let path = mesh.find_path(start, goal, 500)?;
+
+// A unit of half a metre's radius, on a game that ticks 20 times a second:
+// 5 m/s at most, speeding up by 5 m/s each second, braking by 10 m/s each
+// second, turning 6 rad/s at most.
+let limits = Kinematics::per_second(500, 5_000, 5_000, 10_000, 6_000, 20);
+let settings = FollowSettings::default();
+
+let mut mover = Mover::new(mesh.nearest(start, 0).ok_or("off the mesh")?, Angle::ZERO);
+let mut follow = Follow::new(path);
+
+for tick in 0..400 {
+    let want = follow.want(&mover, &limits); // where it would like to go
+    mover.step(&mesh, &limits, want); // where it can get to
+    match follow.update(&mesh, &mover, &settings, tick) {
+        Some(Status::NeedsRoute | Status::Stalled) => {
+            // Left the route, or stuck: find a new route and follow it.
+        }
+        Some(Status::Arrived) => break,
+        _ => {}
+    }
+}
+assert_eq!(follow.status(), Status::Arrived);
+```
+
+- **Units.** Positions are millimetres, as everywhere. Speeds and velocities
+  are micrometres a tick, so a slow unit or a gentle acceleration loses
+  nothing to rounding; `Kinematics::per_second` turns a game's per-second
+  values into them. A `Mover` keeps the micrometres a millimetre position
+  cannot hold. Angles are `Angle`, 2^32 to a turn, 0 along +x and
+  counter-clockwise, from an integer sine table: no floats and no platform
+  sine.
+- **Turning.** A unit turns by at most `turn` a tick, slows while the turn it
+  still has to make is large, and does not move at all while it is more than
+  a quarter turn off the way it wants to go. It turns on the spot.
+- **Walls.** `move_along` stops a unit at a wall and slides what is left of
+  the move along it. `cast` is the same walk without the slide, and gives the
+  point of impact and the wall that was hit. `walls_near` lists the walls round
+  a point for steering that has to look at them.
+- **Routes.** `Follow` heads for the next corner of a route, or for the point
+  of the leg a little ahead of the unit when it is near the leg, so that it
+  stays on a route that grazes a wall. It slows for corners by how sharp
+  they are, and to stop on the goal. It skips corners that are already in
+  sight, passes those it is near, and checks that the next corner is in sight
+  every few ticks. `FollowSettings` has the reaches and the tick counts.
+- **Cost.** Each call is cheap enough for every unit on every tick: see the
+  timing example.
+
 ## Limits
 
 - **Unit size.** Routes touch the corners of the mesh and of obstacles, so the
@@ -149,7 +213,14 @@ obstacles leave.
   not provably the shortest.
 - **Kinds of ground.** Ground is ordinary, avoided or blocked. There is no
   cost per area.
-- **Line of sight.** The answer is yes or no. There is no point of impact.
+- **Line of sight.** `line_of_sight` answers yes or no. `cast` gives the point
+  of impact, rounded to the millimetre, which is on the ground to within 2 mm.
+- **Moving.** A unit can turn on the spot: there is no minimum turning
+  radius. It slides along one wall at a time, so a unit that is pushed into a
+  corner stops in it. Other units are not in the way yet. `walls_near` looks at
+  no more than 256 pieces of ground, and leaves out walls beyond that.
+- **Ground only.** A unit moves over one mesh, on the surface it is on. It
+  does not climb or fall between surfaces that overlap.
 - **Generation.** The input is a grid of square cells; blocked ground follows
   cell edges, and heights are used only to tell steep cells. Polygons are
   stacked from horizontal runs, so ground beside a ragged edge comes out as
@@ -162,6 +233,7 @@ obstacles leave.
 ## Conventions
 
 - Coordinates are integer millimetres (`i32`, 1 m = 1000) on the ground plane.
+  Speeds are micrometres a tick, and angles 2^32 to a turn.
 - Everything the simulation reads uses exact integer arithmetic. No floats, no
   platform math library.
 - No iteration over hash containers. Ties break by polygon id.
@@ -190,9 +262,10 @@ Rust 1.98 or newer, edition 2024; the toolchain is pinned in
 1. **Navmesh and queries.** Done, within the limits above.
 2. **Generation.** Done for grids of cells, within the limits above.
 3. **Obstacles.** Done, within the limits above.
-4. **Steering.** Path following, local avoidance and group movement.
-5. **Later.** Where a blocked line of sight stops; heights; the walls at each
-   corner of a route; a cost per area; provably shortest routes; links along
+4. **Steering.** Moving along a route on the ground is done, within the
+   limits above. Local avoidance and group movement are next.
+5. **Later.** Heights; a minimum turning radius; the walls at each corner of a
+   route; a cost per area; provably shortest routes; links along
    part of an edge; tiles, streaming and serialisation; jump and
    point-to-point links; generation from arbitrary 3D geometry; flying and
    swimming volumes; debug tooling.
@@ -218,8 +291,10 @@ The suite lives in `tests/suite/`, one module per flow:
 | `paths` | Routes with known answers, on hand-made meshes and maps drawn as text |
 | `obstacles` | Laying, lifting and routing round obstacles of both kinds |
 | `sight` | Straight-line tests, and ground that overlaps |
-| `random` | Random maps, checked against independent searches |
-| `determinism` | Recorded fingerprints of routes and of generated meshes, which must match on every platform |
+| `motion` | Angles, limits, `cast`, `move_along`, `walls_near` and `Mover`, with known answers and on random maps |
+| `following` | One unit on a route: a run worked out by hand, corners, a unit put off its route, a stuck unit, a heavy one, and units on overlapping surfaces |
+| `random` | Random maps, checked against independent searches, and units that follow routes across them |
+| `determinism` | Recorded fingerprints of routes, of generated meshes and of movement, which must match on every platform |
 
 To cover something new, add a test to the module it belongs to. A scenario is
 usually a small map drawn as text:
@@ -233,12 +308,14 @@ let map = Map::drawn(&[
 assert_eq!(route(&map).points, [map.at('S'), map.corner(2, 1), map.at('G')]);
 ```
 
-If a change alters any route or any generated mesh, a fingerprint test fails
-and prints the new value. Update it only when the change is meant.
+If a change alters any route, any generated mesh or any answer of the movement
+code, a fingerprint test fails and prints the new value. Update it only when
+the change is meant.
 
 For speed, `cargo run --release --example timing` prints rough timings of
-route queries, obstacle changes and generation on a map the size of a large
-one.
+route queries, obstacle changes, generation, `cast`, `move_along`,
+`walls_near` and a thousand units following routes, on a map the size of a
+large one.
 
 ## License
 

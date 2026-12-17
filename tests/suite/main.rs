@@ -9,8 +9,10 @@
 
 mod build;
 mod determinism;
+mod following;
 mod generation;
 mod lookup;
+mod motion;
 mod obstacles;
 mod paths;
 mod random;

@@ -134,6 +134,16 @@ thread_local! {
     static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::default());
 }
 
+/// Which ground a straight walk may step onto.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ground {
+    /// Not ground to be avoided, unless the walk already stands on some:
+    /// what a route may cross.
+    Ordinary,
+    /// Any ground there is: what a unit may walk on.
+    Any,
+}
+
 /// Where a straight walk is trying to get to.
 #[derive(Clone, Copy)]
 enum Arrive {
@@ -230,11 +240,38 @@ impl NavMesh {
             return None;
         }
         SCRATCH.with_borrow_mut(|scratch| {
-            let end = self.walk(scratch, root, from.point, to, Arrive::Around(to))?;
+            let end = self.walk(
+                scratch,
+                root,
+                from.point,
+                to,
+                Arrive::Around(to),
+                Ground::Ordinary,
+            )?;
             Some(Location {
                 poly: PolyId(scratch.trail[end].0.0),
                 point: to,
             })
+        })
+    }
+
+    /// Walks the straight line from `s`, on the piece `root`, to `t`, over any
+    /// ground, and hands what it found to `then`: the piece the walk
+    /// arrived on, if it did, and every piece it reached, each with the place
+    /// in the list of the piece it was reached from.
+    ///
+    /// A walk that reaches more than `TRAIL_LIMIT` pieces gives up, as it
+    /// does for [`line_of_sight`](NavMesh::line_of_sight).
+    pub(crate) fn straight_walk<R>(
+        &self,
+        root: Node,
+        s: Point,
+        t: Point,
+        then: impl FnOnce(Option<Node>, &[(Node, u32)]) -> R,
+    ) -> R {
+        SCRATCH.with_borrow_mut(|scratch| {
+            let end = self.walk(scratch, root, s, t, Arrive::Around(t), Ground::Any);
+            then(end.map(|at| scratch.trail[at].0), &scratch.trail)
         })
     }
 
@@ -295,7 +332,9 @@ impl NavMesh {
             return Some(Path::straight(start, goal, vec![PolyId(from.0)]));
         }
         SCRATCH.with_borrow_mut(|scratch| {
-            if let Some(end) = self.walk(scratch, from, start, goal, Arrive::At(to)) {
+            if let Some(end) =
+                self.walk(scratch, from, start, goal, Arrive::At(to), Ground::Ordinary)
+            {
                 let mut corridor = Vec::new();
                 extend_corridor(&mut corridor, &scratch.trail, end);
                 return Some(Path::straight(start, goal, corridor));
@@ -316,6 +355,9 @@ impl NavMesh {
     /// opening is closed at both ends: the line may run along a wall or
     /// touch a corner, and the walk then goes round that corner through
     /// whatever pieces meet there.
+    ///
+    /// With [`Ground::Ordinary`] the walk will not step from ordinary
+    /// ground onto ground to be avoided; with [`Ground::Any`] it will.
     fn walk(
         &self,
         scratch: &mut Scratch,
@@ -323,6 +365,7 @@ impl NavMesh {
         s: Point,
         t: Point,
         arrive: Arrive,
+        ground: Ground,
     ) -> Option<usize> {
         let live = &self.live;
         scratch.begin_walk(live.total(), root);
@@ -343,7 +386,7 @@ impl NavMesh {
                 if scratch.walked[slot] == scratch.walk {
                     continue;
                 }
-                if link.avoid && !piece.avoid {
+                if link.avoid && !piece.avoid && ground == Ground::Ordinary {
                     continue;
                 }
                 // Seen from inside, an opening starts on the right of
@@ -493,7 +536,14 @@ impl NavMesh {
             }
             let past = arrive(&points, i + 2);
             if self
-                .walk(scratch, chain[along], points[i], points[i + 2], past)
+                .walk(
+                    scratch,
+                    chain[along],
+                    points[i],
+                    points[i + 2],
+                    past,
+                    Ground::Ordinary,
+                )
                 .is_some()
             {
                 points.remove(i + 1);
@@ -511,7 +561,14 @@ impl NavMesh {
         let mut root = from;
         for i in 0..points.len() - 1 {
             let next = arrive(&points, i + 1);
-            let Some(end) = self.walk(scratch, root, points[i], points[i + 1], next) else {
+            let Some(end) = self.walk(
+                scratch,
+                root,
+                points[i],
+                points[i + 1],
+                next,
+                Ground::Ordinary,
+            ) else {
                 // Every leg was walked once already. If rounding now says
                 // otherwise, keep the route as A* found it.
                 return as_found(taut);

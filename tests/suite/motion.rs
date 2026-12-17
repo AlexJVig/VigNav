@@ -1,0 +1,1067 @@
+//! Moving over the ground: angles, limits, straight walks that stop at walls,
+//! sliding along them, the walls round a point, and one unit's steps.
+
+use super::support::*;
+
+const TURN: f64 = 4_294_967_296.0;
+
+/// Radians, for checking angles against `f64`.
+fn radians(angle: Angle) -> f64 {
+    f64::from(angle.0) / TURN * std::f64::consts::TAU
+}
+
+/// The distance between two points as `f64`, for checks only.
+fn gap(a: Point, b: Point) -> f64 {
+    (f64::from(a.x) - f64::from(b.x)).hypot(f64::from(a.y) - f64::from(b.y))
+}
+
+/// How far `q` is from the straight line through `a` and `b`, in millimetres.
+fn off_line(a: Point, b: Point, q: Point) -> f64 {
+    cross(a, b, q) as f64 / gap(a, b).max(1.0)
+}
+
+fn on(poly: PolyId, point: Point) -> Location {
+    Location { poly, point }
+}
+
+// ---------------------------------------------------------------- angles
+
+#[test]
+fn the_axes_and_diagonals_are_exact() {
+    assert_eq!(Angle::of(1, 0), Some(Angle::ZERO));
+    assert_eq!(Angle::of(0, 1), Some(Angle::QUARTER));
+    assert_eq!(Angle::of(-1, 0), Some(Angle::HALF));
+    assert_eq!(Angle::of(0, -1), Some(Angle::HALF + Angle::QUARTER));
+    assert_eq!(Angle::of(0, 0), None);
+    for (dx, dy, eighths) in [(1, 1, 1), (-1, 1, 3), (-1, -1, 5), (1, -1, 7)] {
+        for scale in [1, 3, 1000, 1 << 40] {
+            assert_eq!(
+                Angle::of(dx * scale, dy * scale),
+                Some(Angle(eighths << 29)),
+                "({dx}, {dy}) x {scale}"
+            );
+        }
+    }
+    let one = Angle::UNIT as i32;
+    assert_eq!(Angle::ZERO.unit(), (one, 0));
+    assert_eq!(Angle::QUARTER.unit(), (0, one));
+    assert_eq!(Angle::HALF.unit(), (-one, 0));
+    assert_eq!((Angle::HALF + Angle::QUARTER).unit(), (0, -one));
+}
+
+#[test]
+fn all_eight_octants_agree_with_atan2() {
+    // One direction well inside each octant, and its mirror images.
+    for (dx, dy) in [(1000_i64, 380), (380, 1000), (-380, 1000), (-1000, 380)] {
+        for (sx, sy) in [(1, 1), (1, -1), (-1, 1), (-1, -1)] {
+            let (x, y) = (dx * sx, dy * sy);
+            let found = Angle::of(x, y).unwrap();
+            let exact = (y as f64).atan2(x as f64).rem_euclid(std::f64::consts::TAU);
+            let off = (radians(found) - exact + 3.0 * std::f64::consts::PI)
+                .rem_euclid(std::f64::consts::TAU)
+                - std::f64::consts::PI;
+            // The sine table is good to 4 parts in 10^7.
+            assert!(off.abs() < 1e-6, "({x}, {y}) is {found:?}, off by {off}");
+        }
+    }
+}
+
+#[test]
+fn of_finds_the_angle_a_unit_vector_came_from() {
+    let mut worst = 0;
+    for k in 0..6_000_u32 {
+        let angle = Angle(k.wrapping_mul(715_827).wrapping_add(k >> 3));
+        let (cos, sin) = angle.unit();
+        let back = Angle::of(i64::from(cos), i64::from(sin)).unwrap();
+        worst = worst.max(angle.between(back).abs());
+        // Scaled up or down, the direction is the same.
+        let small = Angle::of(i64::from(cos) >> 12, i64::from(sin) >> 12).unwrap();
+        assert!(angle.between(small).abs() < 1 << 13, "{angle:?}");
+    }
+    assert!(worst <= 8, "worst error {worst}");
+}
+
+#[test]
+fn between_and_turn_toward_take_the_short_way() {
+    let ten = Angle(10);
+    let back = Angle(u32::MAX - 9);
+    assert_eq!(ten.between(back), -20);
+    assert_eq!(back.between(ten), 20);
+    assert_eq!(Angle::ZERO.between(Angle::QUARTER), 1 << 30);
+    assert_eq!(Angle::QUARTER.between(Angle::ZERO), -(1 << 30));
+    // Exactly opposite is clockwise, whichever way round.
+    let half = -(1_i64 << 31);
+    assert_eq!(Angle::ZERO.between(Angle::HALF), half);
+    assert_eq!(Angle::HALF.between(Angle::ZERO), half);
+    assert_eq!(ten.between(ten + Angle::HALF), half);
+
+    let most = Angle(1000);
+    assert_eq!(ten.turn_toward(Angle(500), most), Angle(500));
+    assert_eq!(ten.turn_toward(Angle(5000), most), Angle(1010));
+    assert_eq!(ten.turn_toward(Angle(u32::MAX - 4000), most), ten - most);
+    assert_eq!(Angle::ZERO.turn_toward(Angle::HALF, most), -most);
+    assert_eq!(Angle(5).turn_toward(Angle::HALF, Angle::HALF), Angle::HALF);
+    assert_eq!(Angle(5).turn_toward(Angle(9), Angle::ZERO), Angle(5));
+    // Never more than the limit, whatever the angles.
+    for k in 0..2_000_u32 {
+        let (from, to) = (
+            Angle(k.wrapping_mul(2_654_435_761)),
+            Angle(k.wrapping_mul(40_503)),
+        );
+        let turned = from.turn_toward(to, most);
+        assert!(from.between(turned).abs() <= 1000);
+        assert!(turned.between(to).abs() <= from.between(to).abs());
+    }
+}
+
+#[test]
+fn milliradians_become_angles() {
+    let exact = |mrad: i64| {
+        let turns = mrad as f64 / 1000.0 / std::f64::consts::TAU;
+        (turns.rem_euclid(1.0) * TURN).round()
+    };
+    for mrad in [
+        0_i64, 1, 1000, 1571, 3142, 6283, 6284, 25_000, -1, -1571, -6283, 987_654,
+    ] {
+        let got = f64::from(Angle::from_milliradians(mrad).0);
+        let off = (got - exact(mrad) + 1.5 * TURN).rem_euclid(TURN) - TURN / 2.0;
+        assert!(off.abs() <= 1.0, "{mrad} mrad: {got}");
+    }
+    // A negative angle is the same as the positive one a turn on.
+    assert_eq!(
+        Angle::from_milliradians(-1000),
+        -Angle::from_milliradians(1000)
+    );
+}
+
+// ----------------------------------------------------------- kinematics
+
+#[test]
+fn limits_come_from_per_second_values() {
+    let limits = Kinematics::per_second(500, 2000, 1000, 2000, 6000, 20);
+    assert_eq!(limits.radius, 500);
+    // 2000 mm/s is 100 mm a tick at 20 ticks a second.
+    assert_eq!(limits.top_speed, 100_000);
+    // 1000 mm/s² is 2.5 mm/s every tick, and 2000 mm/s² is 5.
+    assert_eq!(limits.accel, 2500);
+    assert_eq!(limits.brake, 5000);
+    // 6 rad/s is 0.3 rad a tick.
+    let turn = 0.3 / std::f64::consts::TAU * TURN;
+    assert!((f64::from(limits.turn.0) - turn).abs() <= 1.0);
+
+    // Halves round up, and nothing is lost to a rounded intermediate.
+    let slow = Kinematics::per_second(0, 1, 1, 1, 1, 20);
+    assert_eq!((slow.top_speed, slow.accel, slow.brake), (50, 3, 3));
+    let at_30 = Kinematics::per_second(0, 1000, 1000, 1000, 1000, 30);
+    assert_eq!((at_30.top_speed, at_30.accel), (33_333, 1111));
+    let exact = 1.0 / 30.0 / std::f64::consts::TAU * TURN;
+    assert!((f64::from(at_30.turn.0) - exact).abs() <= 1.0);
+
+    // Absurd rates stop at a half turn; absurd speeds at what a `u32` holds.
+    let wild = Kinematics::per_second(0, u32::MAX, u32::MAX, u32::MAX, u32::MAX, 1);
+    assert_eq!(wild.turn, Angle::HALF);
+    assert_eq!(wild.top_speed, u32::MAX);
+    let still = Kinematics::per_second(0, 0, 0, 0, 0, 20);
+    assert_eq!((still.top_speed, still.turn), (0, Angle::ZERO));
+}
+
+#[test]
+fn velocities_are_exact_along_the_axes() {
+    assert_eq!(
+        Velocity::of(Angle::ZERO, 100_000),
+        Velocity { x: 100_000, y: 0 }
+    );
+    assert_eq!(Velocity::of(Angle::QUARTER, 7), Velocity { x: 0, y: 7 });
+    assert_eq!(Velocity::of(Angle::HALF, 7), Velocity { x: -7, y: 0 });
+    assert_eq!(
+        Velocity::of(-Angle::QUARTER, 1_000_000),
+        Velocity {
+            x: 0,
+            y: -1_000_000
+        }
+    );
+    assert_eq!(Velocity::of(Angle(12345), 0), Velocity::ZERO);
+    assert_eq!(Velocity::ZERO.speed(), 0);
+    assert_eq!(Velocity { x: 3000, y: -4000 }.speed(), 5000);
+    assert_eq!(
+        Velocity {
+            x: i32::MIN,
+            y: i32::MIN
+        }
+        .speed(),
+        3_037_000_499
+    );
+    // On the diagonal each axis is speed / sqrt 2.
+    let diagonal = Velocity::of(Angle(1 << 29), 100_000);
+    assert!((diagonal.x - 70_711).abs() <= 1 && diagonal.x == diagonal.y);
+    // Speed and direction come back out, to within the rounding.
+    for k in 0..2_000_u32 {
+        let (angle, speed) = (Angle(k.wrapping_mul(2_147_483)), 1000 + k * 997);
+        let v = Velocity::of(angle, speed);
+        assert!(v.speed().abs_diff(speed) <= 2, "{angle:?} {speed}");
+    }
+}
+
+// ------------------------------------------------------------------ cast
+
+#[test]
+fn a_clear_line_reaches_its_end() {
+    let mesh = l_shape();
+    let from = on(A, p(100, 500));
+    let to = p(1900, 500);
+    assert_eq!(mesh.cast(from, to), Ok(on(B, to)));
+    // Standing still, and a step within the polygon.
+    assert_eq!(mesh.cast(from, from.point), Ok(from));
+    assert_eq!(mesh.cast(from, p(900, 500)), Ok(on(A, p(900, 500))));
+    // Along an edge of the mesh, and into a corner of it.
+    assert_eq!(mesh.cast(on(A, p(0, 0)), p(1000, 0)), Ok(on(A, p(1000, 0))));
+    assert_eq!(mesh.cast(on(A, p(0, 0)), p(2000, 0)), Ok(on(B, p(2000, 0))));
+    // Past a corner it only touches.
+    let touch = mesh.cast(on(A, p(0, 0)), p(2000, 2000));
+    assert_eq!(touch, Ok(on(C, p(2000, 2000))));
+}
+
+#[test]
+fn a_line_stops_where_it_leaves_the_mesh() {
+    // The edge of the mesh, from one polygon.
+    let field = field();
+    let from = on(PolyId(0), p(5 * M, 5 * M));
+    assert_eq!(
+        field.cast(from, p(25 * M, 5 * M)),
+        Err(Hit {
+            at: on(PolyId(0), p(20 * M, 5 * M)),
+            wall: (p(20 * M, 0), p(20 * M, 20 * M)),
+        })
+    );
+    // The other three sides, from the middle outwards. A wall always has
+    // the ground on its left.
+    let middle = on(PolyId(0), p(10 * M, 10 * M));
+    let sides = [
+        (p(10 * M, -5 * M), p(10 * M, 0), (p(0, 0), p(20 * M, 0))),
+        (
+            p(40 * M, 10 * M),
+            p(20 * M, 10 * M),
+            (p(20 * M, 0), p(20 * M, 20 * M)),
+        ),
+        (
+            p(10 * M, 30 * M),
+            p(10 * M, 20 * M),
+            (p(20 * M, 20 * M), p(0, 20 * M)),
+        ),
+        (p(-10 * M, 10 * M), p(0, 10 * M), (p(0, 20 * M), p(0, 0))),
+    ];
+    for (to, at, wall) in sides {
+        assert_eq!(
+            field.cast(middle, to),
+            Err(Hit {
+                at: on(PolyId(0), at),
+                wall
+            })
+        );
+    }
+
+    // Round the inner corner of the L: the line leaves A through its top
+    // edge, a tenth of the way along.
+    let mesh = l_shape();
+    let hit = mesh.cast(on(A, p(500, 900)), p(1100, 1900)).unwrap_err();
+    assert_eq!(hit.at, on(A, p(560, 1000)));
+    assert_eq!(hit.wall, (p(M, M), p(0, M)));
+    // A line that runs out of the mesh over two polygons stops in the second.
+    let hit = mesh.cast(on(A, p(100, 500)), p(2500, 500)).unwrap_err();
+    assert_eq!(hit.at, on(B, p(2000, 500)));
+    assert_eq!(hit.wall, (p(2000, 0), p(2000, M)));
+}
+
+#[test]
+fn a_hit_is_rounded_to_the_nearest_millimetre() {
+    let mesh = field();
+    let from = on(PolyId(0), p(M, M));
+    // 3 m up for each 29 m along, from 1 m: it meets the wall at x = 20 m,
+    // 19 m along, which is 1.965517 m up the way: 2965.517 mm, so 2966.
+    let hit = mesh.cast(from, p(30 * M, 4 * M)).unwrap_err();
+    assert_eq!(hit.at.point, p(20 * M, 2966));
+    // 7 m up for each 29 m along: 4586.207 mm up, so 5586.207 mm: 5586.
+    let hit = mesh.cast(from, p(30 * M, 8 * M)).unwrap_err();
+    assert_eq!(hit.at.point, p(20 * M, 5586));
+    // Down and to the left, a half rounds up: 1 m back along x is 0.5 m
+    // down, to y = 9.5 m + 0.5 mm.
+    let from = on(PolyId(0), p(10 * M, 10 * M));
+    let hit = mesh.cast(from, p(-10 * M, 9 * M + 1)).unwrap_err();
+    assert_eq!(hit.at.point, p(0, 9 * M + 1 + 1000 - 500));
+}
+
+#[test]
+fn a_line_that_cannot_start_stays_where_it_is() {
+    let mesh = field();
+    let far = p(30 * M, 30 * M);
+    let stay = |at: Location| Hit {
+        at,
+        wall: (at.point, at.point),
+    };
+    // From off the ground.
+    let off = on(PolyId(0), far);
+    assert_eq!(mesh.cast(off, p(M, M)), Err(stay(off)));
+    // From a polygon that does not exist.
+    let none = on(PolyId(7), p(M, M));
+    assert_eq!(mesh.cast(none, p(2 * M, M)), Err(stay(none)));
+    // To somewhere out of range.
+    let here = on(PolyId(0), p(M, M));
+    assert_eq!(mesh.cast(here, p(i32::MAX, 0)), Err(stay(here)));
+    // From inside an obstacle.
+    let mut mesh = field();
+    mesh.add_obstacle(&rect(8, 8, 12, 12), ObstacleKind::Blocked)
+        .unwrap();
+    let inside = on(PolyId(0), p(10 * M, 10 * M));
+    assert_eq!(mesh.cast(inside, p(M, M)), Err(stay(inside)));
+    assert_eq!(mesh.move_along(inside, p(M, M)), inside);
+    assert_eq!(mesh.move_along(off, p(M, M)), off);
+}
+
+#[test]
+fn a_line_hits_the_face_of_a_block_at_a_known_point() {
+    let map = Map::drawn(&["........", "..###...", "a.###..A", "........"]);
+    // The block is 3 m wide and 2 m tall, with its lower left corner at (2 m, 1 m).
+    let (start, goal) = (map.at('a'), map.at('A'));
+    assert_eq!((start, goal), (p(500, 1500), p(7500, 1500)));
+    for mesh in [map.navmesh(), map.mesh_with_obstacles()] {
+        let from = standing(&mesh, start);
+        let hit = mesh.cast(from, goal).unwrap_err();
+        assert_eq!(hit.at.point, p(2000, 1500));
+        // The wall runs up the face with the ground to its left, to the west.
+        let (a, b) = hit.wall;
+        assert!(a.x == 2000 && b.x == 2000 && a.y < b.y, "{:?}", hit.wall);
+        assert!(a.y <= 1500 && b.y >= 1500);
+
+        // The other way, onto the east face.
+        let from = standing(&mesh, goal);
+        let hit = mesh.cast(from, start).unwrap_err();
+        assert_eq!(hit.at.point, p(5000, 1500));
+        let (a, b) = hit.wall;
+        assert!(a.x == 5000 && b.x == 5000 && a.y > b.y, "{:?}", hit.wall);
+
+        // Above the block, and below it, the way is clear.
+        let up = standing(&mesh, p(500, 3500));
+        assert!(mesh.cast(up, p(7500, 3500)).is_ok());
+        let down = standing(&mesh, p(500, 500));
+        assert!(mesh.cast(down, p(7500, 500)).is_ok());
+        // Along the top of the block, touching it.
+        let along = standing(&mesh, p(500, 3000));
+        assert!(mesh.cast(along, p(7500, 3000)).is_ok());
+        // At an angle onto the top face: 1 m up for each 3 m along.
+        let slope = standing(&mesh, p(500, 4000));
+        let hit = mesh.cast(slope, p(6500, 2000)).unwrap_err();
+        // It crosses y = 3 m at x = 3.5 m.
+        assert_eq!(hit.at.point, p(3500, 3000));
+    }
+}
+
+#[test]
+fn avoided_ground_does_not_stop_a_line_and_blocked_ground_does() {
+    let (start, end) = (p(2 * M, 10 * M), p(18 * M, 10 * M));
+    let mut mesh = field();
+    let avoid = mesh
+        .add_obstacle(&rect(8, 8, 12, 12), ObstacleKind::Avoid)
+        .unwrap();
+    let from = standing(&mesh, start);
+    // Avoided ground is walked across, though a route would go round it.
+    let there = mesh.cast(from, end).unwrap();
+    assert_eq!(there.point, end);
+    assert!(mesh.line_of_sight(from, end).is_none());
+    assert!(mesh.find_path(start, end, 0).unwrap().points.len() > 2);
+    // And a line that starts on it may cross it too.
+    let inside = standing(&mesh, p(10 * M, 10 * M));
+    assert!(mesh.cast(inside, p(19 * M, 11 * M)).is_ok());
+    assert!(mesh.remove_obstacle(avoid));
+
+    // Blocked ground stops it at the near face.
+    mesh.add_obstacle(&rect(8, 8, 12, 12), ObstacleKind::Blocked)
+        .unwrap();
+    let from = standing(&mesh, start);
+    let hit = mesh.cast(from, end).unwrap_err();
+    assert_eq!(hit.at.point, p(8 * M, 10 * M));
+    assert_eq!(hit.wall, (p(8 * M, 8 * M), p(8 * M, 12 * M)));
+    // Avoided ground beyond blocked ground makes no difference.
+    mesh.add_obstacle(&rect(14, 8, 16, 12), ObstacleKind::Avoid)
+        .unwrap();
+    assert_eq!(mesh.cast(from, end).unwrap_err().at.point, p(8 * M, 10 * M));
+}
+
+#[test]
+fn a_line_between_two_obstacles_that_meet_is_stopped_at_the_meeting() {
+    let mut mesh = field();
+    mesh.add_obstacle(&rect(6, 6, 10, 10), ObstacleKind::Blocked)
+        .unwrap();
+    mesh.add_obstacle(&rect(10, 10, 14, 14), ObstacleKind::Blocked)
+        .unwrap();
+    let (north_west, south_east) = (p(8 * M, 12 * M), p(12 * M, 8 * M));
+    for (from, to) in [(north_west, south_east), (south_east, north_west)] {
+        let hit = mesh.cast(standing(&mesh, from), to).unwrap_err();
+        assert_eq!(hit.at.point, p(10 * M, 10 * M));
+        assert_ne!(hit.wall.0, hit.wall.1);
+    }
+    // Touching a corner is not squeezing through it.
+    let (west, east) = (p(4 * M, 9 * M), p(8 * M, 11 * M));
+    assert!(mesh.cast(standing(&mesh, west), east).is_ok());
+}
+
+#[test]
+fn casts_agree_with_line_of_sight_and_every_hit_is_on_the_ground() {
+    let (mut clear, mut stopped, mut checked) = (0, 0, 0);
+    for seed in 1..=8_u64 {
+        let mut world = scattered(seed, p(0, 0), false);
+        for _ in 0..400 {
+            let from = world.spot();
+            let reach = 1 + world.rng.below(8000) as i32;
+            let to = p(
+                from.point.x + world.rng.below(2 * reach as usize + 1) as i32 - reach,
+                from.point.y + world.rng.below(2 * reach as usize + 1) as i32 - reach,
+            );
+            let mesh = &world.mesh;
+            let seen = mesh.line_of_sight(from, to);
+            let hit = match mesh.cast(from, to) {
+                // The same walk, so the same place.
+                Ok(there) => {
+                    assert_eq!(Some(there), seen, "{from:?} to {to:?}");
+                    clear += 1;
+                    continue;
+                }
+                Err(hit) => hit,
+            };
+            stopped += 1;
+            assert_eq!(seen, None, "{from:?} to {to:?}");
+            let at = hit.at.point;
+            assert!(mesh.nearest(at, 2).is_some(), "{at:?} is off the ground");
+            // On the line to a millimetre, and no further than the end.
+            assert!(off_line(from.point, to, at).abs() <= 1.0, "{at:?}");
+            assert!(gap(from.point, at) <= gap(from.point, to) + 1.0);
+            // The ground is on the wall's left, to within the rounding.
+            let (a, b) = hit.wall;
+            assert_ne!(a, b);
+            assert!(off_line(a, b, at) >= -2.0, "{at:?} is outside {a:?} {b:?}");
+            // Where the line meets the wall at a clear angle, it is open up to
+            // the stop and shut just beyond it. (At a grazing angle the
+            // rounding to a millimetre can put a point back on either side.)
+            let (a, b) = hit.wall;
+            let (wall_x, wall_y) = (f64::from(b.x - a.x), f64::from(b.y - a.y));
+            let (line_x, line_y) = (
+                f64::from(to.x - from.point.x),
+                f64::from(to.y - from.point.y),
+            );
+            let sine =
+                (wall_x * line_y - wall_y * line_x).abs() / (gap(a, b) * gap(from.point, to));
+            let (reached, length) = (gap(from.point, at), gap(from.point, to));
+            let along = |travelled: f64| {
+                p(
+                    from.point.x + (line_x * travelled / length).round() as i32,
+                    from.point.y + (line_y * travelled / length).round() as i32,
+                )
+            };
+            if sine >= 0.25 && reached >= 50.0 && reached + 10.0 < length {
+                assert!(
+                    mesh.line_of_sight(from, along(reached - 5.0)).is_some(),
+                    "{from:?} to {to:?} stopped early, at {at:?}"
+                );
+                assert_eq!(
+                    mesh.line_of_sight(from, along(reached + 10.0)),
+                    None,
+                    "{from:?} to {to:?} stopped at {at:?} but sees beyond it"
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert!(
+        clear > 300 && stopped > 300 && checked > 200,
+        "{clear} clear, {stopped} stopped, {checked} checked"
+    );
+}
+
+#[test]
+fn casts_walk_across_avoided_ground() {
+    let (mut over, mut round) = (0, 0);
+    for seed in 1..=8_u64 {
+        let mut world = scattered(seed, p(0, 0), true);
+        for _ in 0..300 {
+            let from = world.spot();
+            let to = p(
+                from.point.x + world.rng.below(8001) as i32 - 4000,
+                from.point.y + world.rng.below(8001) as i32 - 4000,
+            );
+            let mesh = &world.mesh;
+            let cast = mesh.cast(from, to);
+            // Whatever a route may walk, a unit may.
+            if mesh.line_of_sight(from, to).is_some() {
+                assert!(cast.is_ok(), "{from:?} to {to:?}");
+            }
+            match cast {
+                Ok(there) => {
+                    assert_eq!(there.point, to);
+                    assert!(mesh.contains(there.poly, to));
+                    over += 1;
+                }
+                Err(hit) => {
+                    assert!(mesh.nearest(hit.at.point, 2).is_some());
+                    round += 1;
+                }
+            }
+        }
+    }
+    assert!(over > 200 && round > 200, "{over} over, {round} stopped");
+}
+
+// ----------------------------------------------------------- move_along
+
+#[test]
+fn open_ground_is_crossed_all_the_way() {
+    let mesh = field();
+    let from = on(PolyId(0), p(2 * M, 3 * M));
+    for to in [
+        p(3 * M, 3 * M),
+        p(19 * M, 17 * M),
+        p(0, 0),
+        p(20 * M, 20 * M),
+    ] {
+        let there = mesh.move_along(from, to);
+        assert_eq!(there, on(PolyId(0), to));
+    }
+    assert_eq!(mesh.move_along(from, from.point), from);
+}
+
+#[test]
+fn a_move_straight_into_a_wall_stops_at_it() {
+    let mesh = field();
+    let from = on(PolyId(0), p(15 * M, 10 * M));
+    let there = mesh.move_along(from, p(25 * M, 10 * M));
+    assert_eq!(there, on(PolyId(0), p(20 * M, 10 * M)));
+    // And again from there: it stays.
+    assert_eq!(mesh.move_along(there, p(25 * M, 10 * M)), there);
+    // Into a block in a drawn map.
+    let map = Map::drawn(&["......", ".####.", "a.##.A", "......"]);
+    let mesh = map.navmesh();
+    let from = standing(&mesh, map.at('a'));
+    let there = mesh.move_along(from, p(3 * M, 1500));
+    assert_eq!(there.point, p(2 * M, 1500));
+}
+
+#[test]
+fn a_move_at_an_angle_into_a_wall_slides_along_it() {
+    let mesh = field();
+    // Up and to the right into the wall at x = 20 m: it meets it at
+    // (20 m, 12.5 m) and has 2.5 m of the 10 m of height left to climb.
+    let from = on(PolyId(0), p(10 * M, 10 * M));
+    let there = mesh.move_along(from, p(30 * M, 15 * M));
+    assert_eq!(there, on(PolyId(0), p(20 * M, 15 * M)));
+    // The same into each of the other walls.
+    let to = |dx: i32, dy: i32| p(10 * M + dx, 10 * M + dy);
+    assert_eq!(
+        mesh.move_along(from, to(-30 * M, 6 * M)).point,
+        p(0, 10 * M + 6 * M)
+    );
+    assert_eq!(
+        mesh.move_along(from, to(8 * M, 30 * M)).point,
+        p(10 * M + 8 * M, 20 * M)
+    );
+    assert_eq!(
+        mesh.move_along(from, to(-4 * M, -30 * M)).point,
+        p(10 * M - 4 * M, 0)
+    );
+    // Nearly along the wall: almost all of the move is kept.
+    let from = on(PolyId(0), p(19 * M, 2 * M));
+    let there = mesh.move_along(from, p(20 * M + 100, 12 * M));
+    assert_eq!(there.point, p(20 * M, 12 * M));
+}
+
+#[test]
+fn a_slide_continues_into_the_polygons_beyond() {
+    // The wall of the block runs on up through the polygon above.
+    let map = Map::drawn(&["........", "..###...", "a.###..A", "........"]);
+    for mesh in [map.navmesh(), map.mesh_with_obstacles()] {
+        let from = standing(&mesh, p(1500, 1500));
+        // To the east face at (2 m, 1.8 m), then 0.3 m further up it, in the
+        // next polygon.
+        let there = mesh.move_along(from, p(2500, 2100));
+        assert_eq!(there.point, p(2000, 2100));
+        assert!(mesh.contains(there.poly, there.point));
+        // And down it: the face is met at (2 m, 1.2 m), and the slide takes
+        // it past the block's corner into the row below.
+        let there = mesh.move_along(standing(&mesh, p(1500, 1500)), p(2500, 900));
+        assert_eq!(there.point, p(2000, 900));
+        assert!(mesh.contains(there.poly, there.point));
+    }
+}
+
+#[test]
+fn a_move_into_a_corner_stops_in_the_corner() {
+    let mesh = field();
+    let from = on(PolyId(0), p(15 * M, 15 * M));
+    let there = mesh.move_along(from, p(25 * M, 25 * M));
+    assert_eq!(there, on(PolyId(0), p(20 * M, 20 * M)));
+    // Sliding along a wall into the corner it leads to.
+    let from = on(PolyId(0), p(19 * M, 10 * M));
+    let there = mesh.move_along(from, p(24 * M, 30 * M));
+    assert_eq!(there.point, p(20 * M, 20 * M));
+    // Inside the L, at its inner corner.
+    let mesh = l_shape();
+    let from = on(A, p(500, 500));
+    let there = mesh.move_along(from, p(500, 3 * M));
+    assert_eq!(there.point, p(500, M));
+}
+
+#[test]
+fn a_move_slides_along_the_slanted_side_of_an_obstacle() {
+    // A diamond with sides at 45 degrees, a 3 m step either way.
+    let mut mesh = field();
+    let diamond = [
+        p(13 * M, 10 * M),
+        p(10 * M, 13 * M),
+        p(7 * M, 10 * M),
+        p(10 * M, 7 * M),
+    ];
+    mesh.add_obstacle(&diamond, ObstacleKind::Blocked).unwrap();
+    // Heading east from 3 m west of the face x + y = 17 m, 0.5 m below its
+    // middle, and aimed 4 m past it.
+    let from = standing(&mesh, p(4 * M, 9500));
+    let to = p(12 * M, 9500);
+    let there = mesh.move_along(from, to);
+    // It meets the face at (7.5 m, 9.5 m) with 4.5 m left to go, of which
+    // the part along the face (down and to the right) is 4.5 / sqrt 2 m.
+    let slid = 4500.0 / 2.0_f64.sqrt();
+    let want = (
+        7500.0 + slid / 2.0_f64.sqrt(),
+        9500.0 - slid / 2.0_f64.sqrt(),
+    );
+    assert!(
+        (f64::from(there.point.x) - want.0).abs() <= 2.0
+            && (f64::from(there.point.y) - want.1).abs() <= 2.0,
+        "{:?} against {want:?}",
+        there.point
+    );
+    assert!(mesh.nearest(there.point, 2).is_some());
+    // On the face to within the rounding: x + y = 17 m.
+    assert!((there.point.x + there.point.y - 17 * M).abs() <= 3);
+}
+
+#[test]
+fn moves_never_leave_the_ground_nor_go_further_than_asked() {
+    let mut steps = 0;
+    for seed in 1..=8_u64 {
+        let mut world = scattered(seed, p(0, 0), true);
+        // From random places, and then in a long walk from where each step
+        // ended, so that the rounding of one step meets the next.
+        let mut at = world.spot();
+        for step in 0..600 {
+            let from = if step % 3 == 0 { world.spot() } else { at };
+            let reach = 20 + world.rng.below(1500) as i32;
+            let to = p(
+                from.point.x + world.rng.below(2 * reach as usize + 1) as i32 - reach,
+                from.point.y + world.rng.below(2 * reach as usize + 1) as i32 - reach,
+            );
+            let there = world.mesh.move_along(from, to);
+            assert!(
+                world.mesh.nearest(there.point, 2).is_some(),
+                "seed {seed}: {from:?} to {to:?} ended off the ground at {there:?}"
+            );
+            assert!(
+                gap(from.point, there.point) <= gap(from.point, to) + 2.0,
+                "seed {seed}: {from:?} to {to:?} went to {there:?}"
+            );
+            at = there;
+            steps += 1;
+        }
+    }
+    assert_eq!(steps, 4800);
+}
+
+#[test]
+fn a_unit_pressed_against_a_slanted_wall_slides_the_whole_length_of_it() {
+    // A long slanted block across a mesh of 1 m rows: the face the unit is
+    // pressed against crosses the edges between polygons again and again.
+    let mut mesh = Map::open(12, 6).navmesh();
+    let block = [p(2000, 300), p(10_000, 3000), p(10_000, 3600), p(2000, 900)];
+    mesh.add_obstacle(&block, ObstacleKind::Blocked).unwrap();
+    let mut unit = standing(&mesh, p(5000, 500));
+    let face = (8000.0_f64, 2700.0_f64);
+    let length = face.0.hypot(face.1);
+
+    // 200 mm along x and 400 up each step: about 317 mm of it along the face.
+    let mut slid = Vec::new();
+    for _ in 0..12 {
+        let before = unit.point;
+        unit = mesh.move_along(unit, p(before.x + 200, before.y + 400));
+        assert!(mesh.nearest(unit.point, 2).is_some());
+        let (dx, dy) = (
+            f64::from(unit.point.x - before.x),
+            f64::from(unit.point.y - before.y),
+        );
+        slid.push((dx * face.0 + dy * face.1) / length);
+    }
+    // The first step walks up to the face; after that each step slides all of
+    // its along-the-face part, to within the rounding.
+    for (step, &along) in slid.iter().enumerate().skip(2) {
+        assert!(
+            (along - 317.0).abs() <= 3.0,
+            "step {step} slid {along:.1}: {slid:?}"
+        );
+    }
+    // And the unit is on the face's line, never through it: the face is the
+    // line y = 300 + 0.3375 (x - 2000).
+    let drift = f64::from(unit.point.y) - (300.0 + 0.3375 * f64::from(unit.point.x - 2000));
+    assert!(drift.abs() < 4.0, "{drift}");
+}
+
+// ------------------------------------------------------------ walls_near
+
+#[test]
+fn there_are_no_walls_in_the_middle_of_open_ground() {
+    let mesh = field();
+    let middle = on(PolyId(0), p(10 * M, 10 * M));
+    assert_eq!(mesh.walls_near(middle, 5 * M), []);
+    assert_eq!(mesh.walls_near(middle, 10 * M - 1), []);
+    assert_eq!(mesh.walls_near(middle, -1), []);
+    // Exactly 10 m away is within reach, all four sides.
+    assert_eq!(
+        mesh.walls_near(middle, 10 * M),
+        [
+            (p(0, 0), p(20 * M, 0)),
+            (p(20 * M, 0), p(20 * M, 20 * M)),
+            (p(20 * M, 20 * M), p(0, 20 * M)),
+            (p(0, 20 * M), p(0, 0)),
+        ]
+    );
+}
+
+#[test]
+fn near_a_corner_there_are_two_walls() {
+    let mesh = field();
+    let corner = on(PolyId(0), p(M, M));
+    assert_eq!(
+        mesh.walls_near(corner, 1500),
+        [(p(0, 0), p(20 * M, 0)), (p(0, 20 * M), p(0, 0))]
+    );
+    // Reach is measured to the nearest point of the wall, not to its ends.
+    let side = on(PolyId(0), p(10 * M, M));
+    assert_eq!(mesh.walls_near(side, M), [(p(0, 0), p(20 * M, 0))]);
+    assert_eq!(mesh.walls_near(side, M - 1), []);
+    // Only the part of the mesh edge that is wall: the L has a notch.
+    let l = l_shape();
+    let at = on(A, p(900, 900));
+    let walls = l.walls_near(at, 500);
+    assert!(walls.contains(&(p(M, M), p(0, M))), "{walls:?}");
+}
+
+#[test]
+fn an_obstacle_has_walls_if_it_is_blocked_and_none_if_it_is_avoided() {
+    let side = on(PolyId(0), p(6 * M, 10 * M));
+    let near = |mesh: &NavMesh| {
+        let mut walls = mesh.walls_near(standing(mesh, side.point), 3 * M);
+        walls.sort();
+        walls
+    };
+
+    let mut mesh = field();
+    let id = mesh
+        .add_obstacle(&rect(8, 8, 12, 12), ObstacleKind::Avoid)
+        .unwrap();
+    assert_eq!(near(&mesh), []);
+    mesh.remove_obstacle(id);
+
+    mesh.add_obstacle(&rect(8, 8, 12, 12), ObstacleKind::Blocked)
+        .unwrap();
+    // The west face, and the near parts of the south and north faces, which
+    // are 2.83 m away at their west ends.
+    let mut expected = vec![
+        (p(8 * M, 8 * M), p(8 * M, 12 * M)),
+        (p(12 * M, 8 * M), p(8 * M, 8 * M)),
+        (p(8 * M, 12 * M), p(12 * M, 12 * M)),
+    ];
+    expected.sort();
+    assert_eq!(near(&mesh), expected);
+    // The east face is within 6 m as the crow flies, but behind the obstacle:
+    // over the ground it is further off, and is not listed.
+    let walls = mesh.walls_near(standing(&mesh, side.point), 6 * M);
+    assert!(!walls.contains(&(p(12 * M, 12 * M), p(12 * M, 8 * M))));
+    // Once the way round to it is within reach, it is.
+    let walls = mesh.walls_near(standing(&mesh, side.point), 7 * M);
+    assert!(walls.contains(&(p(12 * M, 12 * M), p(12 * M, 8 * M))));
+    // Avoided ground over the unit and the west face: the face is now the
+    // edge of two pieces, one of them cut at y = 9 m by the avoided ground,
+    // so it is listed in two stretches. Nothing else changes.
+    mesh.add_obstacle(&rect(4, 9, 7, 11), ObstacleKind::Avoid)
+        .unwrap();
+    let mut with_avoid = vec![
+        (p(8 * M, 8 * M), p(8 * M, 9 * M)),
+        (p(8 * M, 9 * M), p(8 * M, 12 * M)),
+        (p(12 * M, 8 * M), p(8 * M, 8 * M)),
+        (p(8 * M, 12 * M), p(12 * M, 12 * M)),
+    ];
+    with_avoid.sort();
+    assert_eq!(near(&mesh), with_avoid);
+}
+
+#[test]
+fn walls_near_lists_every_wall_within_reach_and_the_same_list_twice() {
+    let mut listed = 0;
+    for seed in 1..=6_u64 {
+        let mut world = scattered(seed, p(0, 0), true);
+        for _ in 0..200 {
+            let at = world.spot();
+            let reach = 500 + world.rng.below(6000) as i32;
+            let walls = world.mesh.walls_near(at, reach);
+            assert_eq!(walls, world.mesh.walls_near(at, reach));
+            for &(a, b) in &walls {
+                assert_ne!(a, b);
+                // Within reach of the point, to the rounding of the nearest point.
+                let (ax, ay, bx, by) = (
+                    f64::from(a.x),
+                    f64::from(a.y),
+                    f64::from(b.x),
+                    f64::from(b.y),
+                );
+                let (px, py) = (f64::from(at.point.x), f64::from(at.point.y));
+                let length = (bx - ax).hypot(by - ay);
+                let along = (((px - ax) * (bx - ax) + (py - ay) * (by - ay)) / (length * length))
+                    .clamp(0.0, 1.0);
+                let near = (px - (ax + along * (bx - ax))).hypot(py - (ay + along * (by - ay)));
+                assert!(
+                    near <= f64::from(reach) + 0.01,
+                    "{a:?} {b:?} is {near} away"
+                );
+                // The ground is on the left of a wall, or on it.
+                assert!(
+                    mesh_side(&world.mesh, a, b),
+                    "seed {seed}: no ground left of {a:?} {b:?}"
+                );
+            }
+            listed += walls.len();
+        }
+    }
+    assert!(listed > 1000, "{listed} walls");
+}
+
+/// Whether there is ground just left of the middle of the wall `a`-`b`.
+fn mesh_side(mesh: &NavMesh, a: Point, b: Point) -> bool {
+    let middle = p((a.x + b.x) / 2, (a.y + b.y) / 2);
+    // 5 mm to the left of the wall.
+    let (dx, dy) = (f64::from(b.x - a.x), f64::from(b.y - a.y));
+    let length = dx.hypot(dy);
+    let left = p(
+        middle.x + (-dy / length * 5.0).round() as i32,
+        middle.y + (dx / length * 5.0).round() as i32,
+    );
+    mesh.nearest(left, 2).is_some()
+}
+
+// ----------------------------------------------------------------- mover
+
+fn limits(top: u32, accel: u32, brake: u32, turn: Angle) -> Kinematics {
+    Kinematics {
+        radius: 500,
+        top_speed: top,
+        accel,
+        brake,
+        turn,
+    }
+}
+
+#[test]
+fn a_mover_accelerates_to_top_speed_and_brakes_to_a_stop() {
+    let mesh = field();
+    let k = limits(100_000, 10_000, 20_000, Angle::HALF);
+    let mut mover = Mover::new(standing(&mesh, p(2 * M, 10 * M)), Angle::ZERO);
+    let far = Velocity { x: 1_000_000, y: 0 };
+
+    // 10, 20, ... 100 mm a tick, and then 100 mm a tick.
+    let mut x = 2_000_000_i64;
+    for tick in 1..=14_i64 {
+        let moved = mover.step(&mesh, &k, far);
+        let speed = (10_000 * tick).min(100_000);
+        assert_eq!(mover.speed, speed as u32, "tick {tick}");
+        assert_eq!(
+            moved,
+            Velocity {
+                x: speed as i32,
+                y: 0
+            }
+        );
+        x += speed;
+        assert_eq!(mover.exact(), (x, 10_000_000), "tick {tick}");
+    }
+    assert_eq!(mover.heading, Angle::ZERO);
+
+    // Told to stop, it loses 20 mm a tick: 80, 60, 40, 20, 0.
+    for speed in [80_000, 60_000, 40_000, 20_000, 0] {
+        let moved = mover.step(&mesh, &k, Velocity::ZERO);
+        assert_eq!(mover.speed, speed);
+        assert_eq!(moved.x, speed as i32);
+        x += i64::from(speed);
+    }
+    assert_eq!(mover.exact(), (x, 10_000_000));
+    // 550 mm to get up to speed, 400 at speed and 200 braking.
+    assert_eq!(mover.at.point, p(2 * M + 550 + 400 + 200, 10 * M));
+    // Still: nothing moves, and the heading stays.
+    assert_eq!(mover.step(&mesh, &k, Velocity::ZERO), Velocity::ZERO);
+    assert_eq!(mover.heading, Angle::ZERO);
+}
+
+#[test]
+fn a_mover_turns_by_no_more_than_its_limit_and_slows_while_it_turns() {
+    let mesh = field();
+    // A quarter of a quarter turn a tick, and an acceleration that takes
+    // it straight to the speed it can have.
+    let k = limits(100_000, u32::MAX, u32::MAX, Angle(1 << 28));
+    let mut mover = Mover::new(standing(&mesh, p(10 * M, 10 * M)), Angle::ZERO);
+    let up = Velocity { x: 0, y: 100_000 };
+
+    // 67.5, 45, 22.5 and then 0 degrees of turn are left after each tick.
+    for (tick, left) in [(1, 67.5_f64), (2, 45.0), (3, 22.5), (4, 0.0), (5, 0.0)] {
+        mover.step(&mesh, &k, up);
+        let turned = 22.5 * f64::from(tick.min(4));
+        assert!(
+            (radians(mover.heading).to_degrees() - turned).abs() < 1e-3,
+            "tick {tick}"
+        );
+        let allowed = 100_000.0 * left.to_radians().cos();
+        assert!(
+            (f64::from(mover.speed) - allowed).abs() <= 1.0,
+            "tick {tick}: speed {} against {allowed}",
+            mover.speed
+        );
+    }
+    assert_eq!(mover.heading, Angle::QUARTER);
+    assert_eq!(mover.speed, 100_000);
+
+    // Told to go the way it came, it turns clockwise at the same rate. It
+    // does not move at all while the turn left is a quarter or more: 157.5,
+    // 135, 112.5 and 90 degrees. With 67.5 left it moves again.
+    let mut mover = Mover::new(standing(&mesh, p(10 * M, 10 * M)), Angle::ZERO);
+    let back = Velocity { x: -100_000, y: 0 };
+    let start = mover.at.point;
+    for tick in 1..=4 {
+        mover.step(&mesh, &k, back);
+        assert_eq!(mover.heading, -Angle(tick << 28));
+        assert_eq!(mover.speed, 0);
+        assert_eq!(mover.at.point, start);
+    }
+    mover.step(&mesh, &k, back);
+    assert_eq!(mover.heading, -Angle(5 << 28));
+    assert!(
+        mover.speed > 38_000 && mover.speed < 38_500,
+        "{}",
+        mover.speed
+    );
+}
+
+#[test]
+fn a_mover_keeps_the_part_of_a_millimetre_it_cannot_show() {
+    let mesh = field();
+    let k = limits(300, 300, 300, Angle::HALF);
+    let start = p(5 * M, 5 * M);
+    let mut mover = Mover::new(standing(&mesh, start), Angle::ZERO);
+    let slow = Velocity { x: 300, y: 0 };
+    for tick in 1..=10_i64 {
+        mover.step(&mesh, &k, slow);
+        // 0.3 mm a tick: the true position is exact, the millimetre follows it.
+        assert_eq!(mover.exact(), (5_000_000 + 300 * tick, 5_000_000));
+        assert_eq!(
+            i64::from(mover.at.point.x),
+            (5_000_000 + 300 * tick + 500).div_euclid(1000)
+        );
+    }
+    // 10 ticks of 0.3 mm is exactly 3 mm.
+    assert_eq!(mover.at.point, p(5 * M + 3, 5 * M));
+    assert_eq!(mover.exact(), (5_003_000, 5_000_000));
+
+    // The same, going backwards and on both axes.
+    let mut mover = Mover::new(standing(&mesh, start), Angle::ZERO);
+    let diagonal = Velocity { x: -300, y: 400 };
+    for _ in 0..10 {
+        mover.step(&mesh, &limits(500, 500, 500, Angle::HALF), diagonal);
+    }
+    let (x, y) = mover.exact();
+    // The speed is 500 and the direction is the table's, so within a part
+    // in a million of 3 mm back and 4 mm up.
+    assert!(
+        (x - 4_997_000).abs() <= 10 && (y - 5_004_000).abs() <= 10,
+        "{x} {y}"
+    );
+}
+
+#[test]
+fn a_wall_stops_a_mover_and_it_slides() {
+    let mesh = field();
+    // Facing north-east, wanting to go that way at 141 mm a tick.
+    let k = limits(141_421, u32::MAX, u32::MAX, Angle::HALF);
+    let mut mover = Mover::new(standing(&mesh, p(19_950, 5 * M)), Angle(1 << 29));
+    let want = Velocity {
+        x: 100_000,
+        y: 100_000,
+    };
+    let mut ys = Vec::new();
+    for _ in 0..4 {
+        mover.step(&mesh, &k, want);
+        // Never past the wall, and on it from the first tick.
+        assert_eq!(mover.at.point.x, 20 * M);
+        ys.push(mover.at.point.y);
+        // Nothing is kept of the part across the wall.
+        assert_eq!(mover.exact().0 % 1000, 0);
+    }
+    // The first step is 100 mm up and 100 mm right, with 50 mm of that
+    // taken by the wall; all 100 of the upward part is kept, and each step
+    // after that slides 100 mm up.
+    assert_eq!(ys[0], 5 * M + 100);
+    assert!(
+        ys.windows(2)
+            .all(|pair| (pair[1] - pair[0] - 100).abs() <= 1),
+        "{ys:?}"
+    );
+}
+
+#[test]
+fn a_mover_meeting_a_wall_nearly_head_on_creeps_along_it() {
+    let mesh = field();
+    // 100 mm a tick, wanting to go 0.3 mm up for each of them: a hundredth
+    // of a degree off square on to the wall at x = 20 m.
+    let k = limits(100_000, u32::MAX, u32::MAX, Angle::HALF);
+    let mut mover = Mover::new(standing(&mesh, p(20 * M, 5 * M)), Angle::ZERO);
+    let want = Velocity { x: 100_000, y: 300 };
+    let before = mover.exact();
+    for tick in 1..=100 {
+        mover.step(&mesh, &k, want);
+        assert_eq!(mover.at.point.x, 20 * M);
+        // The creep adds up to a whole millimetre every third tick or so,
+        // though it is 0.3 mm a tick: it is not rounded away.
+        let (_, y) = mover.exact();
+        let expected = before.1 + 300 * tick;
+        assert!(
+            (y - expected).abs() <= 1000,
+            "tick {tick}: {y} um, not {expected} um"
+        );
+    }
+    assert_eq!(mover.at.point.y, 5 * M + 30);
+}
+
+#[test]
+fn a_mover_off_the_ground_stays_put() {
+    let mesh = field();
+    let k = limits(100_000, 10_000, 10_000, Angle::HALF);
+    let off = on(PolyId(0), p(30 * M, 30 * M));
+    let mut mover = Mover::new(off, Angle::ZERO);
+    mover.velocity = Velocity { x: 5, y: 5 };
+    let moved = mover.step(&mesh, &k, Velocity { x: 100_000, y: 0 });
+    assert_eq!(moved, Velocity::ZERO);
+    assert_eq!(mover.velocity, Velocity::ZERO);
+    assert_eq!(mover.at, off);
+    assert_eq!(mover.speed, 0);
+}
+
+#[test]
+fn placing_a_mover_drops_its_remainder_and_keeps_its_speed() {
+    let mesh = field();
+    let k = limits(100_000, 100_000, 10_000, Angle::HALF);
+    let mut mover = Mover::new(standing(&mesh, p(5 * M, 5 * M)), Angle::QUARTER);
+    mover.step(&mesh, &k, Velocity { x: 0, y: 70_700 });
+    assert_eq!(mover.exact(), (5_000_000, 5_070_700));
+    mover.place(standing(&mesh, p(8 * M, 9 * M)));
+    assert_eq!(mover.exact(), (8_000_000, 9_000_000));
+    assert_eq!((mover.speed, mover.heading), (70_700, Angle::QUARTER));
+}

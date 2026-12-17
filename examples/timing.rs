@@ -14,7 +14,10 @@
 
 use std::time::Instant;
 
-use vignav::{Layer, NavMesh, ObstacleKind, Point, Terrain};
+use vignav::{
+    Angle, Follow, FollowSettings, Kinematics, Layer, Location, Mover, NavMesh, ObstacleKind,
+    Point, Status, Terrain,
+};
 
 const COLS: usize = 64;
 const ROWS: usize = 52;
@@ -203,4 +206,124 @@ fn main() {
         .collect();
     time("far routes  on generated ground", &ground, &far);
     time("near routes on generated ground", &ground, &near);
+
+    // Movement over the 4 m squares with the 600 obstacles on them, as the
+    // routes among obstacles were timed. Each call is timed alone, best of
+    // three, as the routes are.
+    let spots: Vec<Location> = (0..4000)
+        .map(|_| {
+            loop {
+                if let Some(at) = mesh.nearest(anywhere(&mut rng), 0) {
+                    break at;
+                }
+            }
+        })
+        .collect();
+    // A line from each spot, of a length between `least` and `most`
+    // millimetres, in a random direction.
+    let lines = |rng: &mut Rng, least: i64, most: i64| -> Vec<(Location, Point)> {
+        spots
+            .iter()
+            .map(|&from| {
+                loop {
+                    let step = |rng: &mut Rng| rng.below(2 * most as usize + 1) as i64 - most;
+                    let (dx, dy) = (step(rng), step(rng));
+                    let squared = dx * dx + dy * dy;
+                    if squared >= least * least && squared <= most * most {
+                        let to = Point::new(from.point.x + dx as i32, from.point.y + dy as i32);
+                        break (from, to);
+                    }
+                }
+            })
+            .collect()
+    };
+    let report = |label: &str, mut micros: Vec<f64>| {
+        micros.sort_by(f64::total_cmp);
+        let at = |q: usize| micros[micros.len() * q / 100];
+        println!(
+            "{label}: median {:.2} us, 95th percentile {:.2} us",
+            at(50),
+            at(95)
+        );
+    };
+    let best_of_three = |call: &dyn Fn()| {
+        (0..3)
+            .map(|_| {
+                let began = Instant::now();
+                call();
+                began.elapsed().as_secs_f64() * 1e6
+            })
+            .fold(f64::MAX, f64::min)
+    };
+    let steps = lines(&mut rng, 100, 1000);
+    report(
+        "moves of 0.1 to 1 m, sliding along walls",
+        steps
+            .iter()
+            .map(|&(from, to)| {
+                best_of_three(&|| {
+                    std::hint::black_box(mesh.move_along(from, to));
+                })
+            })
+            .collect(),
+    );
+    let casts = lines(&mut rng, 1000, 20_000);
+    report(
+        "casts of 1 to 20 m",
+        casts
+            .iter()
+            .map(|&(from, to)| {
+                best_of_three(&|| {
+                    std::hint::black_box(mesh.cast(from, to).ok());
+                })
+            })
+            .collect(),
+    );
+    report(
+        "walls within 8 m",
+        spots
+            .iter()
+            .map(|&from| {
+                best_of_three(&|| {
+                    std::hint::black_box(mesh.walls_near(from, 8000));
+                })
+            })
+            .collect(),
+    );
+
+    // A thousand units on routes between random places they can reach, for
+    // 600 ticks (30 s at 20 ticks a second). A tick is the three calls a game
+    // makes for each unit still on its way; routes are found beforehand.
+    let limits = Kinematics::per_second(500, 5000, 5000, 10_000, 6000, 20);
+    let settings = FollowSettings::default();
+    let mut movers: Vec<(Mover, Follow)> = Vec::new();
+    while movers.len() < 1000 {
+        let (from, to) = (spots[rng.below(spots.len())], spots[rng.below(spots.len())]);
+        if let Some(path) = mesh.find_path_between(from, to) {
+            let heading = Angle(rng.below(1 << 32) as u32);
+            let follow = Follow::new(path).with_stagger(movers.len() as u32);
+            movers.push((Mover::new(from, heading), follow));
+        }
+    }
+    let mut ticks = Vec::new();
+    for tick in 0..600_u64 {
+        let began = Instant::now();
+        for (mover, follow) in &mut movers {
+            if follow.status() == Status::Moving || mover.speed > 0 {
+                let want = follow.want(mover, &limits);
+                mover.step(&mesh, &limits, want);
+                follow.update(&mesh, mover, &settings, tick);
+            }
+        }
+        ticks.push(began.elapsed().as_secs_f64() * 1e3);
+    }
+    let arrived = movers
+        .iter()
+        .filter(|(mover, follow)| follow.status() == Status::Arrived && mover.speed == 0)
+        .count();
+    ticks.sort_by(f64::total_cmp);
+    println!(
+        "1000 units following routes for 600 ticks: median tick {:.2} ms, 95th percentile {:.2} ms, worst {:.2} ms; {arrived} arrived",
+        ticks[300], ticks[570], ticks[599]
+    );
 }
