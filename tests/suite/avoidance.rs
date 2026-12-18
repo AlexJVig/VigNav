@@ -428,7 +428,7 @@ fn three_coincident_units_separate_the_same_way_every_time() {
 // ----------------------------------------------------------- obstacles
 
 #[test]
-fn a_wall_laid_across_the_way_stops_a_unit_at_it() {
+fn a_wall_laid_across_the_way_gets_a_unit_a_new_route_at_the_next_sight_check() {
     let mut run = Scenario::on_open_ground(20, 5, &[('u', 1, 2), ('U', 18, 2)], Config::default());
     run.run(20);
     assert!(
@@ -436,10 +436,39 @@ fn a_wall_laid_across_the_way_stops_a_unit_at_it() {
         "it has not reached the place of the wall"
     );
     // A wall right across the ground, 1 m thick.
+    let laid = run.trace.len() as u64;
     run.lay(&rect(10, 0, 11, 5), ObstacleKind::Blocked);
-    // Time to reach it, and then the stall window of a crowd.
-    run.run(40 + 100 + 10);
-    // The unit comes up to the wall and is never in it, whatever the tick.
+    run.run(160);
+    let id = run.units[0].id;
+    // The unit says at once that it needs a new route, at the first sight
+    // check since the wall was laid: a tick in `sight_every` (4), whatever the
+    // unit's stagger. The point it steers for is no longer in sight from
+    // where it saw it, and the leg is cut by the wall, so the unit does not go
+    // up to the wall and stay there for the 100 ticks of a crowd's stall
+    // window, as it did before a route that is cut was found out.
+    let told: Vec<u64> = run
+        .events
+        .iter()
+        .filter(|&&(_, event)| event == Event::NeedsRoute(id))
+        .map(|&(tick, _)| tick)
+        .collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+    let sight_every = u64::from(FollowSettings::default().sight_every);
+    assert!(
+        told[0] >= laid && told[0] < laid + sight_every,
+        "wall laid before tick {laid}, told in tick {}",
+        told[0]
+    );
+    run.require(
+        !run.events
+            .iter()
+            .any(|&(_, event)| event == Event::Stalled(id)),
+        || "the unit stalled".into(),
+    );
+    run.require(run.status(0) == Some(Status::NeedsRoute), || {
+        format!("status is {:?}", run.status(0))
+    });
+    // The unit is never in the wall, and it brakes to a stop well short of it.
     for tick in 20..run.trace.len() {
         let x = run.trace[tick][0].exact.0;
         run.require(x <= 10_000_000 + 2000, || {
@@ -447,11 +476,8 @@ fn a_wall_laid_across_the_way_stops_a_unit_at_it() {
         });
     }
     let x = run.at(0).x;
-    run.require(x > 9000, || {
-        format!("stopped at x = {x} mm, short of the wall")
-    });
-    run.require(run.status(0) == Some(Status::Stalled), || {
-        format!("status is {:?}", run.status(0))
+    run.require(x < 8000 && run.trace.last().unwrap()[0].speed == 0, || {
+        format!("at x = {x} mm, not stopped short of the wall")
     });
 }
 

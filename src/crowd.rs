@@ -389,10 +389,14 @@ pub enum Event {
     /// crowd or too little speed. Plan again.
     Stalled(AgentId),
     /// A unit has left its route: it cannot see the corner it steers for and
-    /// is further than [`FollowSettings::lost_reach`] from the route. Plan
-    /// again. A unit that is pushed off its route by a crowd, and is nearer
-    /// than that, goes on, and is [`Stalled`](Event::Stalled) if it gets
-    /// nowhere.
+    /// is further than [`FollowSettings::lost_reach`] from the route. Or its
+    /// route is shown to be cut: it cannot see the corner, and straight walks
+    /// show that no way leads to it and that some way is cut (a wall was laid
+    /// across the route, say; see [`Follow::update`]). Plan again. A unit that
+    /// is pushed off its route by a crowd, and is nearer than that, and cannot
+    /// tell that the route is cut, goes on, and is [`Stalled`](Event::Stalled)
+    /// if it gets nowhere. So does one on the first stretch of a route that
+    /// cannot be walked, until it has seen its point.
     NeedsRoute(AgentId),
     /// Every member still in a group has arrived. The group is dissolved. It
     /// comes after the events of the units, groups in ascending id order.
@@ -854,8 +858,10 @@ impl Crowd {
     /// [`Mover::place`]. The route is kept, and reports
     /// [`NeedsRoute`](Event::NeedsRoute) if the unit is further than
     /// [`FollowSettings::lost_reach`] from it and cannot see where it was
-    /// going. The place is the unit's [home](Crowd::home), until a route that
-    /// it is on arrives.
+    /// going, or if it is nearer and cannot see where it was going and
+    /// straight walks show that the route is cut (see [`Follow::update`]). The
+    /// place is the unit's [home](Crowd::home), until a route that it is on
+    /// arrives.
     /// Returns whether the unit is in the crowd.
     pub fn place(&mut self, id: AgentId, at: Location) -> bool {
         let Some(slot) = self.slot(id) else {

@@ -149,6 +149,141 @@ fn units_follow_routes_across_random_maps_and_arrive() {
     assert!(ticks_run > units * 30, "{ticks_run} ticks in all");
 }
 
+/// What came of units put out of sight of the point they steer for, on random
+/// maps.
+#[derive(Debug, Default)]
+struct PutBehind {
+    /// Units put out of sight, within `lost_reach` of their leg.
+    put: usize,
+    /// Of those, units that arrived with no call for a new route.
+    arrived: usize,
+    /// Units that said `NeedsRoute`, and units that said `Stalled`.
+    needed_a_route: usize,
+    stalled: usize,
+    /// Units still on their way when the time was up.
+    unfinished: usize,
+    /// The ticks that the units that arrived took, from being put.
+    ticks: u64,
+}
+
+/// The distance in millimetres from `q` to the segment from `a` to `b`.
+fn from_segment(q: Point, a: Point, b: Point) -> f64 {
+    let (qx, qy) = (f64::from(q.x), f64::from(q.y));
+    let (ax, ay) = (f64::from(a.x), f64::from(a.y));
+    let (dx, dy) = (f64::from(b.x) - ax, f64::from(b.y) - ay);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 == 0.0 {
+        0.0
+    } else {
+        (((qx - ax) * dx + (qy - ay) * dy) / len2).clamp(0.0, 1.0)
+    };
+    (qx - ax - t * dx).hypot(qy - ay - t * dy)
+}
+
+/// Units on 12 random 20 by 14 m maps with 22 to 44 per cent of the cells
+/// blocked, each sent along a route and, 10 ticks on, put somewhere else on
+/// the ground at random: within 5 m of its leg (the default `lost_reach` is
+/// 6 m), out of sight of the point it steers for. Each is then run for 600
+/// ticks, with no new route given.
+fn units_put_out_of_sight() -> PutBehind {
+    let mut result = PutBehind::default();
+    for seed in 1..=12_u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let map = Map::random(&mut rng, 20, 14, 20 + 2 * seed as usize);
+        let mesh = map.navmesh();
+        let regions = map.regions();
+        let free: Vec<usize> = (0..map.blocked.len())
+            .filter(|&cell| !map.blocked[cell])
+            .collect();
+        let mut made = 0;
+        let mut tries = 0;
+        while made < 40 && tries < 4000 {
+            tries += 1;
+            let (from, to) = (free[rng.below(free.len())], free[rng.below(free.len())]);
+            if from == to || regions[from] != regions[to] {
+                continue;
+            }
+            let (start, goal) = (map.centre(from), map.centre(to));
+            let path = mesh.find_path(start, goal, 0).unwrap();
+            if path.length() < 6000 {
+                continue;
+            }
+            let points = path.points.clone();
+            let follow = Follow::new(path).with_stagger(made as u32);
+            let mut run = Drive::new(
+                &mesh,
+                standing(&mesh, start),
+                Angle::ZERO,
+                follow,
+                typical_limits(),
+            );
+            for _ in 0..10 {
+                run.tick();
+            }
+            let next = run.follow.next_index();
+            if run.follow.status() != Status::Moving || next == 0 {
+                continue;
+            }
+            // Somewhere to be put: out of sight of the point it steers for.
+            let here = run.mover.at.point;
+            let to = p(
+                here.x + rng.below(10_001) as i32 - 5000,
+                here.y + rng.below(10_001) as i32 - 5000,
+            );
+            let Some(there) = mesh.nearest(to, 0) else {
+                continue;
+            };
+            if mesh.line_of_sight(there, points[next]).is_some()
+                || from_segment(there.point, points[next - 1], points[next]) > 5000.0
+            {
+                continue;
+            }
+            made += 1;
+            run.mover.place(there);
+            let put = run.tick;
+            while run.follow.status() == Status::Moving && run.tick < put + 600 {
+                if let Some(status) = run.tick() {
+                    match status {
+                        Status::NeedsRoute => result.needed_a_route += 1,
+                        Status::Stalled => result.stalled += 1,
+                        _ => {}
+                    }
+                }
+            }
+            result.put += 1;
+            match run.follow.status() {
+                Status::Arrived => {
+                    result.arrived += 1;
+                    result.ticks += run.tick - put;
+                }
+                Status::Moving => result.unfinished += 1,
+                _ => {}
+            }
+        }
+    }
+    result
+}
+
+#[test]
+fn units_put_out_of_sight_within_lost_reach_go_on_when_the_ground_has_not_changed() {
+    // 480 units, 40 on each of 12 maps, put out of sight of the point they
+    // steer for, within 5 m of their leg, and run with no new route given.
+    // The ground does not change, so no route is cut, whatever a unit's
+    // straight walks show: a unit that cannot tell goes on, slides along the
+    // wall and gets round it, or stalls. Measured: 246 arrive, taking 58
+    // ticks on average from being put; 234 stall, after 40 ticks with no
+    // progress; none says `NeedsRoute` and none is still on its way after 600
+    // ticks. That is as the code before a route that is cut said so gave it.
+    // This is a guard against false alarms: a unit that is only displaced
+    // must not be told that its route is cut.
+    let put = units_put_out_of_sight();
+    assert_eq!(put.put, 480);
+    assert_eq!(put.needed_a_route, 0, "{put:?}");
+    assert_eq!(put.unfinished, 0, "{put:?}");
+    assert_eq!((put.arrived, put.stalled), (246, 234), "{put:?}");
+    assert_eq!(put.ticks / (put.arrived as u64), 58, "{put:?}");
+}
+
 /// What came of 12 crowds of 40 units crossing 12 random maps.
 #[derive(Debug, Default)]
 struct Crossing {

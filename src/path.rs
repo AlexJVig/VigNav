@@ -59,9 +59,11 @@ impl std::error::Error for PathError {}
 /// belongs to.
 const TOUCHING: Coord = CONVEX_SLACK as Coord;
 
-/// The most pieces a straight walk will look at before giving up. A walk
-/// that gives up is treated as blocked, and the search takes over.
-const TRAIL_LIMIT: usize = 2048;
+/// The most pieces a straight walk will look at before giving up. A route
+/// query treats a walk that gives up as blocked, and the search takes over.
+/// A walk that gives up has a trail of this many pieces and arrives nowhere,
+/// which is how [`Follow`](crate::Follow) tells it from a walk that is blocked.
+pub(crate) const TRAIL_LIMIT: usize = 2048;
 
 /// What A* knows about a piece it has reached.
 #[derive(Clone, Copy)]

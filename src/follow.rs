@@ -14,8 +14,9 @@
 //! [`Follow::update`] each tick, and replans when `update` says to.
 
 use crate::angle::Angle;
+use crate::cut;
 use crate::geom::{Coord, Point, dist};
-use crate::mesh::NavMesh;
+use crate::mesh::{Location, NavMesh};
 use crate::motion::{Kinematics, Mover, Velocity};
 use crate::path::Path;
 
@@ -34,7 +35,8 @@ pub struct FollowSettings {
     /// on: it [needs a route](Status::NeedsRoute). A unit nearer than that,
     /// pushed aside by a crowd, say, goes on steering for the corner and
     /// slides along walls, and is reported [`Stalled`](Status::Stalled) if it
-    /// gets nowhere. At least `corner_reach`.
+    /// gets nowhere, unless straight walks show that its route is cut, when it
+    /// needs a route too: see [`Follow::update`]. At least `corner_reach`.
     pub lost_reach: Coord,
     /// The goal this near, in millimetres, counts as arrived at.
     pub arrive_reach: Coord,
@@ -76,10 +78,13 @@ pub enum Status {
     Arrived,
     /// No progress for `stall_ticks`: a wall, a crowd or too little speed.
     Stalled,
-    /// The corner it is steering for is out of sight and the unit is further
-    /// than `lost_reach` from the stretch of the route it is on, so the unit
-    /// has left its route, perhaps put elsewhere by the game: ask for a new
-    /// one.
+    /// The corner it is steering for is out of sight and either the unit is
+    /// further than `lost_reach` from the stretch of the route it is on, so it
+    /// has left its route, perhaps put elsewhere by the game, or straight walks
+    /// show that the route is cut, because a wall has been laid across it, say:
+    /// ask for a new one. A unit that is near its route and cannot tell does
+    /// not say this, nor does one whose first stretch of the route cannot be
+    /// walked: see [`Follow::update`].
     NeedsRoute,
 }
 
@@ -105,6 +110,9 @@ pub struct Follow {
     idle: u32,
     stagger: u32,
     status: Status,
+    /// Where the unit was at the last sight check that saw the point it steers
+    /// for. Forgotten when that point changes.
+    anchor: Option<Location>,
 }
 
 impl Follow {
@@ -114,7 +122,12 @@ impl Follow {
     }
 
     /// Follows a route from another planner: the points in order, the first
-    /// where the route starts.
+    /// where the route starts. Each leg is taken to be a straight walk over the
+    /// ground: a unit out of sight of its point, that has passed a corner of the
+    /// route, and whose leg cannot be walked, is told
+    /// [`NeedsRoute`](Status::NeedsRoute). On the first stretch of the route
+    /// that is so only once the unit has seen its point, and a wall laid across
+    /// the way is found from where it saw it.
     ///
     /// A route of one point, or of none, is arrived at at once: the first
     /// [`update`](Follow::update) reports [`Status::Arrived`].
@@ -148,6 +161,7 @@ impl Follow {
             idle: 0,
             stagger: 0,
             status: Status::Moving,
+            anchor: None,
         }
     }
 
@@ -284,12 +298,32 @@ impl Follow {
     /// 3. On ticks where `tick + stagger` is a multiple of `sight_every`, the
     ///    route skips ahead while the point after the next is in
     ///    [`line_of_sight`](NavMesh::line_of_sight), up to four times. If
-    ///    the next point is not in sight and the mover is further than
+    ///    the next point is in sight, the route notes where the mover stands:
+    ///    its *anchor*. If it is not, and the mover is further than
     ///    `lost_reach` from the stretch of the route it is on, the route
-    ///    [`NeedsRoute`](Status::NeedsRoute). (A unit that is wide of a leg,
-    ///    where the leg grazes a wall, cannot see past the wall, and slides
-    ///    along it, as does one pushed aside by others; if it gets nowhere
-    ///    it is stalled.)
+    ///    [`NeedsRoute`](Status::NeedsRoute). If it is not, and the mover is
+    ///    on the route, the route looks, by straight walks over the ground,
+    ///    for a way that leads to the point, and for a way that is cut. A way
+    ///    by the anchor leads if the point is still in sight from there and
+    ///    the mover can walk straight to it over any ground; it is cut if the
+    ///    point is no longer in sight from there. A way by the route leads if
+    ///    the mover can walk straight to the last corner passed, over any
+    ///    ground, and along each leg from there to the point, over ordinary
+    ///    ground; it is cut if a leg cannot be walked, but only if the mover
+    ///    has passed a corner of the route: on the first stretch, where
+    ///    nothing shows that the leg was ever open, it is unknown. A way that
+    ///    neither leads nor is cut is unknown. The route
+    ///    [`NeedsRoute`](Status::NeedsRoute) when no way leads and at least one
+    ///    is cut, as when a wall has been laid across it. A unit that cannot
+    ///    tell goes on: one that is pushed aside by others, or round the wall
+    ///    of a leg that grazes it, slides along the wall, and if it gets
+    ///    nowhere it is stalled. A walk that gives up, as
+    ///    [`line_of_sight`](NavMesh::line_of_sight) does on a very long way,
+    ///    counts as one that arrives. (A wall laid across the first leg before
+    ///    the mover has seen its first point is not found, and the mover is
+    ///    stalled.) The anchor is forgotten when the point
+    ///    the route steers for changes. The walks are made on each such check,
+    ///    and nothing is remembered between checks but the anchor.
     /// 4. `stall_ticks` ticks without the distance left falling by
     ///    `stall_progress` are [`Stalled`](Status::Stalled).
     pub fn update(
@@ -308,9 +342,13 @@ impl Follow {
         let here = mover.exact();
 
         // Corners passed. Never the goal, which is arrived at instead.
+        let before = self.next;
         while self.next + 1 < self.points.len() && self.passed(mesh, mover, here, settings) {
             self.since = self.next;
             self.next += 1;
+        }
+        if self.next != before {
+            self.forget();
         }
 
         let goal = self.points[self.next];
@@ -323,6 +361,7 @@ impl Follow {
 
         let every = u64::from(settings.sight_every.max(1));
         if (tick + u64::from(self.stagger)).is_multiple_of(every) {
+            let before = self.next;
             for _ in 0..MOST_SKIPPED {
                 let Some(&after) = self.points.get(self.next + 1) else {
                     break;
@@ -332,10 +371,23 @@ impl Follow {
                 }
                 self.next += 1;
             }
+            if self.next != before {
+                self.forget();
+            }
             if mesh
                 .line_of_sight(mover.at, self.points[self.next])
-                .is_none()
-                && !self.on_route(here, settings)
+                .is_some()
+            {
+                self.anchor = Some(mover.at);
+            } else if !self.on_route(here, settings)
+                || cut::is_cut(
+                    mesh,
+                    mover.at,
+                    self.anchor,
+                    &self.points,
+                    self.since,
+                    self.next,
+                )
             {
                 return Some(self.finish(Status::NeedsRoute));
             }
@@ -384,6 +436,12 @@ impl Follow {
     fn finish(&mut self, status: Status) -> Status {
         self.status = status;
         status
+    }
+
+    /// Forgets where the point was last seen: the point the unit steers for
+    /// has changed.
+    fn forget(&mut self) {
+        self.anchor = None;
     }
 
     /// Whether the mover, at `here` in micrometres, is within `lost_reach`
@@ -518,4 +576,423 @@ fn braking_speed(brake: u32, left: u128, then: u128) -> u128 {
     // brake < 2^32, then < 2^32 and left < 2^73, so this stays below 2^108.
     let room = 2 * brake * left + then * then + brake * then;
     ((brake * brake + 4 * room).isqrt() - brake) / 2
+}
+
+#[cfg(test)]
+mod tests {
+    //! The test of whether a route is cut, tried on ground built here, with the
+    //! unit put where each case needs it and a sight check made by hand. Sight
+    //! is checked on ticks 0, 4, 8, ...: the routes here have no stagger.
+
+    use super::*;
+    use crate::live::ObstacleKind;
+    use crate::path::TRAIL_LIMIT;
+
+    fn p(x: Coord, y: Coord) -> Point {
+        Point::new(x, y)
+    }
+
+    /// A strip of ground `length` squares long, 1 m wide, a polygon to the
+    /// metre, with a bay 1 m deep on top of the three squares from each of
+    /// `bays` on. A unit in a bay cannot see along the strip: the line from it
+    /// runs out of the ground through the bay's roof.
+    fn strip(length: i32, bays: &[i32]) -> NavMesh {
+        let (mut vertices, mut polygons) = (Vec::new(), Vec::new());
+        for x in 0..=length {
+            vertices.push(p(x * 1000, 0));
+            vertices.push(p(x * 1000, 1000));
+        }
+        for k in 0..length as u32 {
+            polygons.push(vec![2 * k, 2 * k + 2, 2 * k + 3, 2 * k + 1]);
+        }
+        for &bay in bays {
+            let top = vertices.len() as u32;
+            for x in 0..=3 {
+                vertices.push(p((bay + x) * 1000, 2000));
+            }
+            for k in 0..3_u32 {
+                let at = 2 * (bay as u32 + k);
+                polygons.push(vec![at + 1, at + 3, top + k + 1, top + k]);
+            }
+        }
+        NavMesh::from_polygons(&vertices, &polygons).unwrap()
+    }
+
+    /// The whole width of the strip, `width` mm of it from `x` on.
+    fn across(x: Coord, width: Coord) -> [Point; 4] {
+        [p(x, 0), p(x + width, 0), p(x + width, 1000), p(x, 1000)]
+    }
+
+    /// A route through `points` after a first point that the unit has passed:
+    /// it is on the leg from `points[0]` to `points[1]`, and so on.
+    fn after_a_corner(mut points: Vec<Point>) -> Follow {
+        points.insert(0, p(200, 300));
+        let mut follow = Follow::through(points);
+        (follow.since, follow.next) = (1, 2);
+        follow
+    }
+
+    fn mover_at(mesh: &NavMesh, at: Point) -> Mover {
+        Mover::new(mesh.nearest(at, 0).unwrap(), Angle::ZERO)
+    }
+
+    /// Puts `mover` at `at` and makes the sight check of tick `tick`.
+    fn look(
+        mesh: &NavMesh,
+        mover: &mut Mover,
+        follow: &mut Follow,
+        at: Point,
+        tick: u64,
+    ) -> Option<Status> {
+        mover.place(mesh.nearest(at, 0).unwrap());
+        let settings = FollowSettings {
+            lost_reach: 1_000_000,
+            ..FollowSettings::default()
+        };
+        follow.update(mesh, mover, &settings, tick)
+    }
+
+    /// A room 10 m by 6 m with a wall for each of `walls`, as the corners
+    /// (x0, y0) and (x1, y1) of the wall in millimetres.
+    fn room(walls: &[(Coord, Coord, Coord, Coord)]) -> NavMesh {
+        let corners = [p(0, 0), p(10_000, 0), p(10_000, 6_000), p(0, 6_000)];
+        let mut mesh = NavMesh::from_polygons(&corners, &[[0, 1, 2, 3]]).unwrap();
+        for &(x0, y0, x1, y1) in walls {
+            let wall = [p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y1)];
+            mesh.add_obstacle(&wall, ObstacleKind::Blocked).unwrap();
+        }
+        mesh
+    }
+
+    /// The route along the bottom of the room, under any walls that hang from
+    /// its top.
+    const START: Point = Point::new(500, 500);
+    const GOAL: Point = Point::new(9500, 500);
+
+    #[test]
+    fn a_leg_over_more_pieces_than_a_walk_follows_is_not_called_cut() {
+        let mut mesh = strip(2500, &[0]);
+        let (start, goal) = (p(500, 500), p(2_499_500, 500));
+        let path = mesh.find_path(start, goal, 0).unwrap();
+        assert_eq!(path.points, [start, goal]);
+        // The walk along the leg gives up after `TRAIL_LIMIT` pieces, with
+        // 2500 to go: it neither arrives nor is blocked.
+        let at = mesh.nearest(start, 0).unwrap();
+        let root = mesh.piece_in(at.poly.index(), start).unwrap();
+        let (arrived, pieces) =
+            mesh.leg_walk(root, start, goal, |end, trail| (end.is_some(), trail.len()));
+        assert_eq!((arrived, pieces), (false, TRAIL_LIMIT));
+
+        // So the goal is out of sight from the start, and the route is not
+        // called cut.
+        let mut follow = Follow::new(path);
+        let mut mover = mover_at(&mesh, start);
+        assert_eq!(look(&mesh, &mut mover, &mut follow, start, 0), None);
+        assert_eq!(follow.anchor, None);
+
+        // A wall across the strip 1000 pieces along, which a walk reaches, is
+        // found at the next check by a unit that has passed a corner, and not
+        // on the first stretch of a route.
+        let mut near = mesh.clone();
+        near.add_obstacle(&across(1_000_000, 1000), ObstacleKind::Blocked)
+            .unwrap();
+        let mut copy = follow.clone();
+        assert_eq!(look(&near, &mut mover, &mut copy, start, 4), None);
+        let mut passed = after_a_corner(vec![start, goal]);
+        assert_eq!(
+            look(&near, &mut mover, &mut passed, start, 4),
+            Some(Status::NeedsRoute)
+        );
+        // A wall 2300 pieces along is further than a walk goes, and is not.
+        mesh.add_obstacle(&across(2_300_000, 1000), ObstacleKind::Blocked)
+            .unwrap();
+        let mut passed = after_a_corner(vec![start, goal]);
+        assert_eq!(look(&mesh, &mut mover, &mut passed, start, 4), None);
+    }
+
+    #[test]
+    fn a_walk_from_the_anchor_that_gives_up_is_not_called_cut() {
+        // The anchor is the start of a strip of 2500 squares with the goal at
+        // the far end: the walk from it gives up. The unit is in a bay 1000
+        // squares along, with no straight walk back, to the anchor or to
+        // the start. Nothing shows the route to be cut.
+        let mesh = strip(2500, &[1000]);
+        let (start, goal) = (p(500, 500), p(2_499_500, 500));
+        let mut follow = Follow::through(vec![start, goal]);
+        follow.anchor = mesh.nearest(start, 0);
+        let mut mover = mover_at(&mesh, p(1_001_500, 1500));
+        assert_eq!(
+            look(&mesh, &mut mover, &mut follow, p(1_001_500, 1500), 0),
+            None
+        );
+        // The same, with a wall across the strip 1500 squares along, which the
+        // walk from the anchor reaches: that shows the route cut.
+        let mut walled = mesh.clone();
+        walled
+            .add_obstacle(&across(1_500_000, 1000), ObstacleKind::Blocked)
+            .unwrap();
+        assert_eq!(
+            look(&walled, &mut mover, &mut follow, p(1_001_500, 1500), 0),
+            Some(Status::NeedsRoute)
+        );
+    }
+
+    #[test]
+    fn a_leg_that_gives_up_leads_even_where_the_anchor_is_cut() {
+        // A strip of 4200 squares. The route runs from the first to the last,
+        // a leg of 4050 squares that a walk gives up on. The unit saw the goal
+        // from 3000 squares along, and a wall laid at 3500 now cuts that line.
+        // The route leads as far as a walk can tell, and the unit, at the
+        // start, is not told.
+        let mut mesh = strip(4200, &[]);
+        let (start, goal) = (p(100_500, 500), p(4_149_500, 500));
+        let mut follow = Follow::through(vec![start, goal]);
+        follow.anchor = mesh.nearest(p(3_000_500, 500), 0);
+        let mut mover = mover_at(&mesh, start);
+        mesh.add_obstacle(&across(3_500_000, 1000), ObstacleKind::Blocked)
+            .unwrap();
+        assert!(mesh.line_of_sight(follow.anchor.unwrap(), goal).is_none());
+        assert_eq!(look(&mesh, &mut mover, &mut follow, start, 0), None);
+    }
+
+    #[test]
+    fn a_unit_notes_where_it_saw_its_point_and_is_judged_at_each_check() {
+        // A wall across the strip between two bays. The route begins to the
+        // east of it.
+        let mut mesh = strip(100, &[0, 49]);
+        mesh.add_obstacle(&across(20_000, 1000), ObstacleKind::Blocked)
+            .unwrap();
+        let (start, goal) = (p(48_500, 500), p(99_500, 500));
+        let mut follow = Follow::through(vec![start, goal]);
+        let mut mover = mover_at(&mesh, start);
+
+        // In sight of the goal, the unit notes where it is.
+        assert_eq!(look(&mesh, &mut mover, &mut follow, start, 0), None);
+        let seen_from = Some(mover.at);
+        assert_eq!(follow.anchor, seen_from);
+
+        // In the east bay, out of sight: a straight walk leads back to where
+        // it saw the goal, and the goal is in sight from there. The anchor
+        // stays.
+        assert_eq!(
+            look(&mesh, &mut mover, &mut follow, p(50_500, 1500), 4),
+            None
+        );
+        assert_eq!(follow.anchor, seen_from);
+
+        // In the west bay no straight walk leads back to the anchor, nor to
+        // the start of the route: the wall is in the way. The unit cannot
+        // tell that the route is cut, and goes on, check after check.
+        for tick in [8, 12] {
+            assert_eq!(
+                look(&mesh, &mut mover, &mut follow, p(1500, 1500), tick),
+                None
+            );
+        }
+        assert_eq!(follow.anchor, seen_from);
+
+        // A wall laid across the strip between the anchor and the goal cuts
+        // the line from the anchor: the unit in the west bay is told at the
+        // next check, though it still has no walk back.
+        let mut changed = mesh.clone();
+        changed
+            .add_obstacle(&across(70_000, 1000), ObstacleKind::Blocked)
+            .unwrap();
+        let mut west = follow.clone();
+        assert_eq!(
+            look(&changed, &mut mover, &mut west, p(1500, 1500), 16),
+            Some(Status::NeedsRoute)
+        );
+        // So is the unit in the east bay, which can walk back, but not along
+        // the leg.
+        let mut east = follow.clone();
+        assert_eq!(
+            look(&changed, &mut mover, &mut east, p(50_500, 1500), 16),
+            Some(Status::NeedsRoute)
+        );
+
+        // Back on the strip with the goal in sight, the unit notes where it
+        // stands now.
+        assert_eq!(
+            look(&mesh, &mut mover, &mut follow, p(40_500, 500), 20),
+            None
+        );
+        assert_eq!(follow.anchor, Some(mover.at));
+    }
+
+    #[test]
+    fn the_anchor_is_forgotten_when_the_point_the_unit_steers_for_changes() {
+        // Three points in a line along the strip, and a bay beyond the middle
+        // one, where the goal is out of sight.
+        let mesh = strip(100, &[49]);
+        let (start, middle, goal) = (p(500, 500), p(50_000, 500), p(99_500, 500));
+        let mut follow = Follow::through(vec![start, middle, goal]);
+        follow.anchor = mesh.nearest(start, 0);
+        follow.next = 1;
+        let mut mover = mover_at(&mesh, p(50_500, 1500));
+        assert_eq!(
+            look(&mesh, &mut mover, &mut follow, p(50_500, 1500), 4),
+            None
+        );
+        // The unit has passed the middle point and steers for the goal, and
+        // what it knew about the middle one is gone.
+        assert_eq!((follow.since, follow.next), (1, 2));
+        assert_eq!(follow.anchor, None);
+    }
+
+    #[test]
+    fn a_wall_between_the_anchor_and_the_point_cuts_a_route_the_unit_cannot_walk_back_along() {
+        // Under both of two walls that hang from the top of the room. The unit
+        // is between them, out of sight of the goal, with the first wall
+        // between it and the start of the route: by the route it cannot tell.
+        let mut mesh = room(&[(4000, 1000, 5000, 6000), (8000, 1000, 9000, 6000)]);
+        let (seen_from, pushed_to) = (p(5500, 500), p(6500, 2000));
+        let mut follow = Follow::through(vec![START, GOAL]);
+        let mut mover = mover_at(&mesh, seen_from);
+        assert_eq!(look(&mesh, &mut mover, &mut follow, seen_from, 0), None);
+        assert_eq!(follow.anchor, mesh.nearest(seen_from, 0));
+        // It goes on while the anchor leads: the goal is in sight from there,
+        // and a straight walk leads to it.
+        assert_eq!(look(&mesh, &mut mover, &mut follow, pushed_to, 4), None);
+        // A low wall laid across the bottom, between the anchor and the goal.
+        mesh.add_obstacle(
+            &[p(7000, 0), p(7500, 0), p(7500, 1000), p(7000, 1000)],
+            ObstacleKind::Blocked,
+        )
+        .unwrap();
+        assert!(mesh.line_of_sight(follow.anchor.unwrap(), GOAL).is_none());
+        // The unit with an anchor is told.
+        assert_eq!(
+            look(&mesh, &mut mover, &mut follow, pushed_to, 8),
+            Some(Status::NeedsRoute)
+        );
+        // The same unit with no anchor cannot tell, and goes on.
+        let mut fresh = Follow::through(vec![START, GOAL]);
+        assert_eq!(look(&mesh, &mut mover, &mut fresh, pushed_to, 8), None);
+    }
+
+    #[test]
+    fn a_wall_that_cuts_the_anchor_but_not_the_route_does_not_cut_it() {
+        // Open ground. The unit saw the goal from high up in the room, and a
+        // wall laid since hides the goal from there, and from where the unit
+        // is now. The leg along the bottom is open, and so is the way to its
+        // start.
+        let mut mesh = room(&[]);
+        let (seen_from, pushed_to) = (p(4500, 3000), p(6000, 4000));
+        let mut follow = Follow::through(vec![START, GOAL]);
+        let mut mover = mover_at(&mesh, seen_from);
+        assert_eq!(look(&mesh, &mut mover, &mut follow, seen_from, 0), None);
+        mesh.add_obstacle(
+            &[p(7000, 1500), p(7500, 1500), p(7500, 6000), p(7000, 6000)],
+            ObstacleKind::Blocked,
+        )
+        .unwrap();
+        assert!(mesh.line_of_sight(follow.anchor.unwrap(), GOAL).is_none());
+        assert!(
+            mesh.line_of_sight(mesh.nearest(pushed_to, 0).unwrap(), GOAL)
+                .is_none()
+        );
+        for tick in [4, 8, 12] {
+            assert_eq!(look(&mesh, &mut mover, &mut follow, pushed_to, tick), None);
+        }
+    }
+
+    #[test]
+    fn a_wall_across_the_leg_behind_a_unit_does_not_cut_it_while_the_anchor_leads() {
+        // A wall that hangs from the top, hiding the goal from the middle of
+        // the room, and a unit that saw the goal from under it, at 5.5 m.
+        let mut mesh = room(&[(8000, 1000, 9000, 6000)]);
+        let (seen_from, pushed_to) = (p(5500, 500), p(6500, 2000));
+        let mut follow = after_a_corner(vec![START, GOAL]);
+        let mut mover = mover_at(&mesh, seen_from);
+        assert_eq!(look(&mesh, &mut mover, &mut follow, seen_from, 0), None);
+        // A low wall laid across the leg behind the unit, between it and the
+        // start. Nothing happens while the goal is in sight.
+        mesh.add_obstacle(
+            &[p(3000, 0), p(3500, 0), p(3500, 1000), p(3000, 1000)],
+            ObstacleKind::Blocked,
+        )
+        .unwrap();
+        assert_eq!(look(&mesh, &mut mover, &mut follow, seen_from, 4), None);
+        // Pushed out of sight, the unit can walk back to where it saw the
+        // goal, and the goal is in sight from there: no `NeedsRoute`, though
+        // the leg is cut behind it.
+        assert_eq!(look(&mesh, &mut mover, &mut follow, pushed_to, 8), None);
+        // Without the anchor the route shows it: the unit can walk to the start,
+        // and the leg from there is cut. (On the first stretch of a route it
+        // shows nothing.)
+        let mut fresh = after_a_corner(vec![START, GOAL]);
+        assert_eq!(
+            look(&mesh, &mut mover, &mut fresh, pushed_to, 8),
+            Some(Status::NeedsRoute)
+        );
+        let mut first = Follow::through(vec![START, GOAL]);
+        assert_eq!(look(&mesh, &mut mover, &mut first, pushed_to, 8), None);
+    }
+
+    #[test]
+    fn a_leg_that_cannot_be_walked_is_cut_only_after_a_corner_of_the_route() {
+        // Two walls that hang from the top, and a low one across the leg. A
+        // unit west of the first wall has a walk back to the start, and the leg
+        // from there is cut. On the first stretch of the route, which the unit
+        // has not left, that shows nothing, check after check, and it goes on.
+        let mesh = room(&[
+            (4000, 1000, 5000, 6000),
+            (8000, 1000, 9000, 6000),
+            (6500, 0, 7000, 1000),
+        ]);
+        let mut first = Follow::through(vec![START, GOAL]);
+        let mut mover = mover_at(&mesh, p(2000, 3000));
+        for tick in [0, 4, 8, 12] {
+            assert_eq!(
+                look(&mesh, &mut mover, &mut first, p(2000, 3000), tick),
+                None
+            );
+        }
+        // After a corner of the route, the same unit, in the same place, is
+        // told at once.
+        let mut later = after_a_corner(vec![START, GOAL]);
+        assert_eq!(
+            look(&mesh, &mut mover, &mut later, p(2000, 3000), 0),
+            Some(Status::NeedsRoute)
+        );
+        // And a route that has just been made, whose first leg is the one
+        // that cannot be walked, is not told again and again.
+        let mut again = Follow::through(vec![p(2000, 3000), GOAL]);
+        for tick in [0, 4, 8, 12] {
+            assert_eq!(
+                look(&mesh, &mut mover, &mut again, p(2000, 3000), tick),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn a_unit_that_could_not_tell_is_told_at_the_check_where_it_can() {
+        // Two walls that hang from the top, and a low one across the leg,
+        // which the way above it goes round.
+        let mesh = room(&[
+            (4000, 1000, 5000, 6000),
+            (8000, 1000, 9000, 6000),
+            (6500, 0, 7000, 1000),
+        ]);
+        let mut follow = after_a_corner(vec![START, GOAL]);
+        let mut mover = mover_at(&mesh, p(6000, 2000));
+        // Between the walls, out of sight of the goal, with the first wall
+        // between the unit and the start, and no anchor: it cannot tell, check
+        // after check.
+        for tick in [0, 4] {
+            assert_eq!(
+                look(&mesh, &mut mover, &mut follow, p(6000, 2000), tick),
+                None
+            );
+        }
+        // Put west of the first wall, out of sight of the goal behind it, with
+        // a walk back to the start: the leg from there to the goal is cut, and
+        // it is told at that check.
+        assert_eq!(
+            look(&mesh, &mut mover, &mut follow, p(2000, 3000), 8),
+            Some(Status::NeedsRoute)
+        );
+    }
 }

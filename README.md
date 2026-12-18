@@ -40,8 +40,10 @@ file formats with it.
 - **Move.** `Mover` carries a unit over the ground a tick at a time, within
   the speed, acceleration, braking and turn rate of its `Kinematics`, sliding
   along walls. `Follow` steers it along a route and says when it has arrived,
-  stalled or left the route. `cast`, `move_along` and `walls_near` are the
-  queries behind them.
+  stalled or left the route, or when the route is shown to be cut: a unit that
+  cannot see the corner it steers for, and finds by straight walks that no way
+  leads to it and that some way is cut, needs a new route at its next sight
+  check. `cast`, `move_along` and `walls_near` are the queries behind them.
 - **Steer.** `Crowd` runs many units at once, each along its own route. Each
   tick every unit chooses a velocity among its neighbours and the walls near
   it (`avoid::choose`, sampled velocity obstacles), steps, and is pushed off
@@ -213,6 +215,31 @@ assert_eq!(follow.status(), Status::Arrived);
   they are, and to stop on the goal. It skips corners that are already in
   sight, passes those it is near, and checks that the next corner is in sight
   every few ticks. `FollowSettings` has the reaches and the tick counts.
+- **Cut routes.** At a sight check at which the corner is not in sight and the
+  unit is within `lost_reach` of its route, `Follow` looks, by straight walks
+  over the ground and with no search, for a way that leads to the corner and
+  for a way that is cut. There are two ways. By the *anchor*, the place where
+  the unit last saw the corner: if the corner is no longer in sight from there,
+  the way is cut; if it is, and a straight walk leads from the unit to the
+  anchor over any ground, the way leads; if no walk does, the unit cannot
+  tell. By the *route*: a straight walk from the unit to the last corner it
+  passed, over any ground (if none leads, the unit cannot tell), and then
+  along each leg of the route to the corner over ordinary ground. If every leg
+  can be walked the way leads. A leg that cannot be walked is cut, but only if
+  the unit has passed a corner of its route: on the first stretch, nothing
+  shows that the leg was ever open (a route may be made with a first leg that
+  cannot be walked, and a unit may stand where its route begins), and the unit
+  cannot tell until it has seen its point, when the anchor speaks. (So a route
+  that has just been made is not called cut again at once.) The unit says
+  `NeedsRoute` if no way leads and one is cut: a wall laid across the leg
+  it is on, say, or across the next. A unit that cannot tell goes on as it
+  would without the test: it steers for the corner, slides along walls, and
+  says `Stalled` if that gets it nowhere. The walks are made at every such
+  check, and nothing is kept between checks but the anchor, which is forgotten
+  when the corner the unit steers for changes. A walk over more than 2048
+  pieces of ground gives up, and counts as one that arrives: a route is not
+  called cut for what no walk could see. Steering is the same with or without
+  the test; it only adds the one `NeedsRoute`.
 - **Cost.** Each call is cheap enough for every unit on every tick: see the
   timing example.
 
@@ -486,16 +513,42 @@ let group = crowd.move_group(&[&mesh], &units, route, &mine).unwrap();
   unit after 100 ticks (5 s) without 500 mm of progress, not the 40 of a unit on
   its own, and a stalled unit stops for good until it is given a route. In a
   dense crowd, units that get stuck in doors, or in a pocket of units that have
-  arrived, report `Stalled` too. A unit reports `NeedsRoute` only when it is
-  lost: it cannot see the corner it steers for and is more than 6 m
-  (`FollowSettings::lost_reach`) from its route; a unit pushed aside by a crowd
-  goes on, and slides along walls, and reports `Stalled` if that gets it
-  nowhere. A crowd needs its routes planned again, which a game does. Among
-  many obstacles this happens often: in the timing example's two armies of
-  250 crossing 600 obstacles, the crowd asked for about 365 new routes in a
-  minute (1100 when a unit pushed off its leg asked for one at once). Following
-  a corridor of polygons instead of a line of sight to the next corner would
-  cut that; it is listed under Later. On
+  arrived, report `Stalled` too. A unit reports `NeedsRoute` only at a sight
+  check at which it cannot see the corner it steers for, and then in two cases.
+  It is lost: it is more than 6 m (`FollowSettings::lost_reach`) from its
+  route. Or its route is shown to be cut (see Cut routes above), as when a wall
+  is laid across it. A unit pushed aside by a crowd goes on, and slides along
+  walls, and reports `Stalled` if that gets it nowhere, whether or not it has a
+  straight walk back to its route: a unit put behind a wall with no straight
+  walk back cannot tell that its route is cut, and goes on as it would without
+  the test, though a wall may have been laid across its route that it cannot
+  know of. A wall laid across the first leg of a route before the unit has seen
+  its first point (at most one sight check) is not found either, and the unit
+  is stalled. A wall laid across a leg beyond the corner the unit steers for is
+  found when the unit steers for the far end of that leg, and a leg over more
+  than 2048 pieces is never found cut. A crowd needs its routes
+  planned again, which a game does. Among many obstacles this happens often: in
+  the timing example's two armies of 250 crossing 600 obstacles, the crowd
+  asked for about 365 new routes in a minute (1100 when a unit pushed off its
+  leg asked for one at once). Of those 365, 341 are for units that stalled and
+  24 for units that were lost: the new routes a crowd asks for come from units
+  stuck among other units, and no way of following a route frees those.
+  Following a corridor of polygons was built to cut the number, measured and
+  removed. A unit pushed out of sight of its corner kept the pieces of ground
+  that led back to it, and steered for the first corner of the funnel through
+  them (the method of the path corridor in Mononen's Detour). It made crowds
+  worse: the two armies asked for 414 new routes and 253 arrived, against 365
+  and 270 without it, and in the mazes one unit wide 265 units arrived against
+  279 (233 when a unit headed exactly for the corner). The same corridor with
+  the steering as it is now was level with no corridor (341 new routes, 273
+  arrived): a unit that slides along the wall gets round it as well. The test
+  for a cut route finds nothing on ground that has not changed. In each of the
+  timing example's crowd runs it is made at 16 000 to 20 000 sight checks and
+  calls no route cut, and the crowds ask for the same new routes and stall the
+  same units as without it. On the random maps of the tests, 480 units put out
+  of sight of their corner within 5 m of their leg, with the ground as it was,
+  do as they did before there was a test: 246 arrive, 234 stall and none says
+  `NeedsRoute`. On
   open ground, with no route given again, 95.4 per cent of 480 units arrive
   (twelve crowds of 40, goals a metre apart), and 98.75 per cent when each is
   given up to five new routes. Units that have
@@ -519,7 +572,7 @@ let group = crowd.move_group(&[&mesh], &units, route, &mine).unwrap();
   goal of its own, do 95.4); with a route to its own spot for a member that
   stalls, up to five times, 91.0 against 91.0 per cent. In mazes one unit
   wide, with members given routes up to five times, 49 per cent of the 380
-  units arrive, against 55 per cent of the same units sent one by one and 75
+  units arrive, against 55 per cent of the same units sent one by one and 73
   per cent of units each sent to a goal; with units half as wide, 73 per cent
   of the 440, against 76 and 98. A member that has arrived is within 200 mm
   of a spot of its group 100 ticks after its group is done in 82 per cent of
@@ -582,8 +635,11 @@ Rust 1.98 or newer, edition 2024; the toolchain is pinned in
 2. **Generation.** Done for grids of cells, within the limits above.
 3. **Obstacles.** Done, within the limits above.
 4. **Steering.** Done, within the limits above.
-5. **Corridors.** In progress. The walls at each corner of a route are done;
-   following a corridor of polygons, repaired as a unit is pushed, is not.
+5. **Corridors.** Done, within the limits above. The walls at each corner of a
+   route are done, and so is a route that says within a sight check when it is
+   shown to be cut. Following a corridor of polygons, repaired as a unit is
+   pushed, was built and measured, made crowds worse, and was dropped: see
+   Avoiding under Limits.
 6. **Later.** Heights; a minimum turning radius; a cost per area; provably
    shortest routes; links along part of an edge; tiles, streaming and
    serialisation; jump and point-to-point links; generation from arbitrary 3D
@@ -614,16 +670,20 @@ The suite lives in `tests/suite/`, one module per flow:
 | `sight` | Straight-line tests, and ground that overlaps |
 | `corners` | The walls at each corner of a route: worked out by hand on an L, a building passed on each hand, ground to be avoided and a winding corridor; ground that overlaps; routes that are stale or nonsense; and on random maps, the walls against `walls_near`, the hand of each wall worked out again, and the same answers when a map is built twice or moved |
 | `motion` | Angles, limits, `cast`, `move_along`, `walls_near` and `Mover`, with known answers and on random maps |
-| `following` | One unit on a route: a run worked out by hand, corners, a unit put off its route, a stuck unit, a heavy one, and units on overlapping surfaces |
+| `following` | One unit on a route: a run worked out by hand, corners, a unit put off its route, a stuck unit, a heavy one, units on overlapping surfaces, and a route that is cut: a unit put behind a wall that goes on as it did, a first leg that cannot be walked, a wall laid across the leg in front of a unit, across a later leg, between its anchor and the goal, behind it and while it is out of sight, an obstacle laid elsewhere, and the same run when a map is moved or a unit copied |
 | `avoidance` | Crowds: units passing head on, a gap one unit wide, eight swapping places, heavy against light, a unit at rest that gives way and one that holds its place, a goal that touches a unit at rest, separation, a wall laid in front of a unit, and routes given in a different order |
-| `random` | Random maps, checked against independent searches, units that follow routes across them, and crowds and groups that cross open ground and mazes, with and without sending a stalled unit again |
+| `random` | Random maps, checked against independent searches, units that follow routes across them, units put out of sight of their corner, and crowds and groups that cross open ground and mazes, with and without sending a stalled unit again |
 | `homing` | A unit going home: its home from where it starts, from a route's end, from `place` and with none while it is on a route; a unit pushed aside that waits for quiet and goes back; one that never gets quiet; no event while it goes; no sight of home; a crowd passing; members after their group is gone; giving up and taking its place; and two runs the same |
 | `groups` | Spots round a goal on open ground, in corners, round walls, on islands, in blocked and avoided ground; `assign` against hand-worked answers and brute force, with no two walks crossing; eight units through a gap with one slower than the rest; two groups crossing; members leaving by `set_route`, `stop`, `remove` and a new group; `spot` and `set_member_route`; `disband`; calls that cannot be made; and the order of calls |
 | `determinism` | Recorded fingerprints of routes, of generated meshes, of movement, of steering and of groups, which must match on every platform |
 
 Swapping homes is tested in `src/crowd.rs`, on lattices of units built by
 hand, with one unit put outside the lattice: a game cannot do that without
-giving the unit a new home.
+giving the unit a new home. The test for a cut route has unit tests in
+`src/cut.rs` and `src/follow.rs` too, on rooms and a strip of 2500 squares
+built by hand: each way and each verdict, the first stretch of a route, a leg
+of more pieces than a walk follows, the anchor, and what is forgotten when the
+point changes.
 
 To cover something new, add a test to the module it belongs to. A scenario is
 usually a small map drawn as text:

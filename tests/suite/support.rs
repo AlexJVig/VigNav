@@ -496,6 +496,16 @@ pub struct Drive<'a> {
     pub trace: Vec<Sample>,
 }
 
+/// A [`Drive`] without its mesh: see [`Drive::into_parts`].
+pub struct DriveParts {
+    pub mover: Mover,
+    pub follow: Follow,
+    pub limits: Kinematics,
+    pub settings: FollowSettings,
+    pub tick: u64,
+    pub trace: Vec<Sample>,
+}
+
 impl<'a> Drive<'a> {
     pub fn new(
         mesh: &'a NavMesh,
@@ -588,6 +598,32 @@ impl<'a> Drive<'a> {
         });
         self.tick += 1;
         status
+    }
+
+    /// What a drive holds besides the mesh, so that a test can change the mesh
+    /// between ticks, which a borrow of it would not let it.
+    pub fn into_parts(self) -> DriveParts {
+        DriveParts {
+            mover: self.mover,
+            follow: self.follow,
+            limits: self.limits,
+            settings: self.settings,
+            tick: self.tick,
+            trace: self.trace,
+        }
+    }
+
+    /// A drive that goes on from `parts` on `mesh`.
+    pub fn from_parts(mesh: &'a NavMesh, parts: DriveParts) -> Self {
+        Self {
+            mesh,
+            mover: parts.mover,
+            follow: parts.follow,
+            limits: parts.limits,
+            settings: parts.settings,
+            tick: parts.tick,
+            trace: parts.trace,
+        }
     }
 
     /// Ticks until the route is no longer moving and the unit has come to

@@ -210,6 +210,7 @@ pub mod angle;
 pub mod avoid;
 pub mod corners;
 pub mod crowd;
+mod cut;
 pub mod follow;
 pub mod generate;
 pub mod geom;

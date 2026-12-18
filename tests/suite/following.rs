@@ -246,7 +246,10 @@ fn a_unit_off_its_route_but_within_lost_reach_goes_on_and_is_stalled_not_lost() 
     // The same place as above, 1.5 m off the route with the goal behind the
     // wall. The default `lost_reach` is 6 m, so this is a unit that was
     // pushed aside, not one that was put somewhere else: it is not lost, and
-    // sight checks after the first do not make it so.
+    // sight checks after the first do not make it so. It saw the goal at the
+    // check on tick 8, so it has an anchor, and a straight walk leads to it
+    // from here, and from the anchor the goal is in sight: the route is not
+    // cut either.
     run.mover.place(standing(&mesh, p(1500, 4000)));
     assert!(mesh.line_of_sight(run.mover.at, goal).is_none());
     for _ in 0..40 {
@@ -255,8 +258,258 @@ fn a_unit_off_its_route_but_within_lost_reach_goes_on_and_is_stalled_not_lost() 
     assert_eq!(run.follow.status(), Status::Moving);
     // It slides along the wall and round it, to the goal. (A unit that got
     // nowhere by that would be stalled, which the game answers as it answers
-    // being lost.)
-    run.run(400);
+    // being lost.) It arrives at tick 56 and is at rest at tick 60, at
+    // (9502, 2500), which is where it was before a route that is cut was
+    // found out.
+    let mut arrived = None;
+    for _ in 0..400 {
+        if run.tick().is_some() {
+            arrived = Some(run.tick - 1);
+            break;
+        }
+    }
+    assert_eq!(arrived, Some(56));
+    run.run(100);
+    assert_eq!(run.follow.status(), Status::Arrived);
+    assert_eq!((run.tick, run.mover.at.point), (60, p(9502, 2500)));
+}
+
+#[test]
+fn a_unit_that_has_not_seen_its_point_is_judged_by_the_route() {
+    // The same, with a unit put out of sight before it has seen the goal: it
+    // has no anchor, and a straight walk leads to the start of the route, and
+    // the leg from there to the goal is open: the route leads.
+    let (map, mesh) = side_wall();
+    let (start, goal) = (map.at('a'), map.at('A'));
+    let path = mesh.find_path(start, goal, 0).unwrap();
+    // Sight is checked on ticks 3, 7, 11, ...
+    let follow = Follow::new(path).with_stagger(1);
+    let mut run = Drive::new(
+        &mesh,
+        standing(&mesh, start),
+        Angle::ZERO,
+        follow,
+        typical_limits(),
+    );
+    run.mover.place(standing(&mesh, p(1500, 4000)));
+    assert!(mesh.line_of_sight(run.mover.at, goal).is_none());
+    let mut arrived = None;
+    for _ in 0..400 {
+        if run.tick().is_some() {
+            arrived = Some(run.tick - 1);
+            break;
+        }
+    }
+    // As before a route that is cut was found out: at tick 53, and at rest at
+    // tick 57, at (9502, 2500).
+    assert_eq!(arrived, Some(53));
+    run.run(100);
+    assert_eq!(run.follow.status(), Status::Arrived);
+    assert_eq!((run.tick, run.mover.at.point), (57, p(9502, 2500)));
+}
+
+#[test]
+fn an_obstacle_laid_elsewhere_while_a_unit_is_out_of_sight_does_not_stop_it() {
+    let (map, mut mesh) = side_wall();
+    let (start, goal) = (map.at('a'), map.at('A'));
+    let path = mesh.find_path(start, goal, 0).unwrap();
+    let mut run = Drive::along(&mesh, path, Angle::ZERO, typical_limits());
+    for _ in 0..10 {
+        run.tick();
+    }
+    run.mover.place(standing(&mesh, p(1500, 4000)));
+    for _ in 0..4 {
+        assert_eq!(run.tick(), None);
+    }
+    // A block a metre across, off the route, laid at tick 14. The next check
+    // is on tick 16: the anchor still leads, and the unit goes on.
+    let parts = run.into_parts();
+    mesh.add_obstacle(&rect(7, 0, 8, 1), ObstacleKind::Blocked)
+        .unwrap();
+    let mut run = Drive::from_parts(&mesh, parts);
+    let mut arrived = None;
+    for _ in 0..400 {
+        if run.tick().is_some() {
+            arrived = Some(run.tick - 1);
+            break;
+        }
+    }
+    assert_eq!(arrived, Some(56));
+    run.run(100);
+    assert_eq!(run.follow.status(), Status::Arrived);
+    assert_eq!((run.tick, run.mover.at.point), (60, p(9502, 2500)));
+}
+
+#[test]
+fn a_wall_laid_across_the_leg_while_a_unit_is_out_of_sight_is_found_at_the_next_check() {
+    let (map, mut mesh) = side_wall();
+    let (start, goal) = (map.at('a'), map.at('A'));
+    let path = mesh.find_path(start, goal, 0).unwrap();
+    let mut run = Drive::along(&mesh, path, Angle::ZERO, typical_limits());
+    for _ in 0..10 {
+        run.tick();
+    }
+    run.mover.place(standing(&mesh, p(1500, 4000)));
+    // The check on tick 12 finds the route open, by the anchor.
+    for _ in 0..4 {
+        assert_eq!(run.tick(), None);
+    }
+    // A wall across the whole ground, laid at tick 14. The unit is not told
+    // before the next check, on tick 16, and then it is: the goal is no longer
+    // in sight from the anchor. (The unit has passed no corner of its route,
+    // so the leg shows nothing, and the anchor is what tells it.)
+    let parts = run.into_parts();
+    mesh.add_obstacle(&rect(7, 0, 8, 5), ObstacleKind::Blocked)
+        .unwrap();
+    let mut run = Drive::from_parts(&mesh, parts);
+    assert_eq!(run.tick, 14);
+    assert_eq!(run.tick(), None);
+    assert_eq!(run.tick(), None);
+    assert_eq!(run.tick(), Some(Status::NeedsRoute));
+    assert_eq!(run.tick - 1, 16);
+}
+
+#[test]
+fn a_unit_on_a_surface_is_judged_on_that_surface() {
+    // A road, one square 10 m by 6 m, and a deck over it that is two squares
+    // with a gap of 2 m between them. None joins to another. A route from one
+    // side of the deck to the other cannot be walked, though the road under
+    // the gap is open.
+    let (left, right) = (rect(0, 0, 4, 6), rect(6, 0, 10, 6));
+    let vertices: Vec<Point> = rect(0, 0, 10, 6)
+        .iter()
+        .chain(&left)
+        .chain(&right)
+        .copied()
+        .collect();
+    let none = [None; 4];
+    let mesh = NavMesh::from_linked_polygons(
+        &vertices,
+        &[[0, 1, 2, 3], [4, 5, 6, 7], [8, 9, 10, 11]],
+        &[none, none, none],
+    )
+    .unwrap();
+    let (road, deck) = (PolyId(0), PolyId(1));
+    let (start, goal) = (p(M, 3 * M), p(9 * M, 3 * M));
+    let follow = || Follow::through(vec![start, goal]);
+    // On the road the goal is in sight, and nothing is wrong.
+    let mut run = Drive::new(
+        &mesh,
+        on(road, start),
+        Angle::ZERO,
+        follow(),
+        typical_limits(),
+    );
+    for _ in 0..8 {
+        assert_eq!(run.tick(), None);
+    }
+    // On the deck it is out of sight at once, and the road under the gap is
+    // not the unit's surface. It has not passed a corner of its route and has
+    // never seen its point, so nothing shows that the route was ever open:
+    // it goes on, check after check, to the edge of the gap, and is stalled
+    // there, as it was before a route that is cut was found out.
+    let mut run = Drive::new(
+        &mesh,
+        on(deck, start),
+        Angle::ZERO,
+        follow(),
+        typical_limits(),
+    );
+    assert!(mesh.line_of_sight(run.mover.at, goal).is_none());
+    let mut told = None;
+    while told.is_none() && run.tick < 400 {
+        told = run.tick();
+    }
+    assert_eq!(told, Some(Status::Stalled));
+    assert!(run.mover.at.point.x <= 4 * M);
+}
+
+/// The side wall of [`side_wall`] with its corner at `origin`, a unit put
+/// behind the wall at the tick it is put, and then every tick: where the unit
+/// is, in micrometres, and its status.
+fn behind_the_side_wall(origin: Point) -> Vec<((i64, i64), Status)> {
+    let map = Map::drawn(&[
+        "...#......",
+        "...#......",
+        "a........A",
+        "..........",
+        "..........",
+    ])
+    .moved_to(origin);
+    let mesh = map.navmesh();
+    let (start, goal) = (map.at('a'), map.at('A'));
+    let path = mesh.find_path(start, goal, 0).unwrap();
+    let mut run = Drive::along(&mesh, path, Angle::ZERO, typical_limits());
+    for _ in 0..10 {
+        run.tick();
+    }
+    run.mover
+        .place(standing(&mesh, p(origin.x + 1500, origin.y + 4000)));
+    let mut seen = Vec::new();
+    for _ in 0..80 {
+        run.tick();
+        seen.push((run.mover.exact(), run.follow.status()));
+    }
+    seen
+}
+
+#[test]
+fn moving_the_map_moves_a_unit_put_behind_a_wall_by_as_much() {
+    let offset = p(-123_457, 98_761);
+    let here = behind_the_side_wall(p(0, 0));
+    let there = behind_the_side_wall(offset);
+    assert_eq!(here.len(), there.len());
+    // The unit arrives, after being out of sight for 40 ticks.
+    assert!(here.iter().any(|seen| seen.1 == Status::Arrived));
+    for (tick, (a, b)) in here.iter().zip(&there).enumerate() {
+        assert_eq!(
+            (
+                a.0.0 + i64::from(offset.x) * 1000,
+                a.0.1 + i64::from(offset.y) * 1000
+            ),
+            b.0,
+            "tick {tick}"
+        );
+        assert_eq!(a.1, b.1, "tick {tick}");
+    }
+    // The same map twice gives the same.
+    assert_eq!(here, behind_the_side_wall(p(0, 0)));
+}
+
+#[test]
+fn a_copy_of_a_unit_with_an_anchor_carries_on_as_the_original_does() {
+    let (map, mesh) = side_wall();
+    let (start, goal) = (map.at('a'), map.at('A'));
+    let path = mesh.find_path(start, goal, 0).unwrap();
+    let mut run = Drive::along(&mesh, path, Angle::ZERO, typical_limits());
+    for _ in 0..10 {
+        run.tick();
+    }
+    run.mover.place(standing(&mesh, p(1500, 4000)));
+    // The copy is made after the check on tick 12 has noted the anchor, and
+    // the original and the copy are the same, down to the route.
+    for _ in 0..4 {
+        run.tick();
+    }
+    let mut copy = Drive::from_parts(
+        &mesh,
+        DriveParts {
+            mover: run.mover.clone(),
+            follow: run.follow.clone(),
+            limits: run.limits,
+            settings: run.settings,
+            tick: run.tick,
+            trace: run.trace.clone(),
+        },
+    );
+    assert_eq!(run.follow, copy.follow);
+    for tick in 0..60 {
+        let (a, b) = (run.tick(), copy.tick());
+        assert_eq!(a, b, "tick {tick}");
+        assert_eq!(run.mover.exact(), copy.mover.exact(), "tick {tick}");
+        assert_eq!(run.mover.heading, copy.mover.heading, "tick {tick}");
+        assert_eq!(run.follow, copy.follow, "tick {tick}");
+    }
     assert_eq!(run.follow.status(), Status::Arrived);
 }
 
@@ -281,6 +534,289 @@ fn a_unit_put_where_its_corner_is_still_in_sight_goes_on() {
     run.run(400);
     assert_eq!(run.follow.status(), Status::Arrived);
     assert!(dist(run.mover.at.point, goal) <= 100);
+}
+
+// ------------------------------------------------- a route that is cut
+
+#[test]
+fn a_unit_put_behind_a_wall_with_no_straight_walk_back_goes_on_as_it_did() {
+    // The route runs along the top, over a wall that closes the ground below
+    // it but for the far end. The unit is put under the wall, 1.5 m from
+    // where it began: within `lost_reach` of its route, and out of sight of
+    // the goal. A straight line from it to where it last saw the goal, and to
+    // where the route began, runs through the wall. It cannot tell that its
+    // route is cut, and it is not: the ground is as it was. So it goes on,
+    // slides along the wall to the gap at its far end, and arrives.
+    let map = Map::drawn(&["a........A", "########..", ".........."]);
+    let mesh = map.navmesh();
+    let (start, goal) = (map.at('a'), map.at('A'));
+    let path = mesh.find_path(start, goal, 0).unwrap();
+    let mut run = Drive::along(&mesh, path, Angle::ZERO, typical_limits());
+    for _ in 0..10 {
+        assert_eq!(run.tick(), None);
+    }
+    run.mover.place(standing(&mesh, p(1500, 500)));
+    assert!(mesh.line_of_sight(run.mover.at, goal).is_none());
+    assert!(dist(run.mover.at.point, start) < i64::from(FollowSettings::default().lost_reach));
+    // No sight check, on ticks 12, 16 and so on, calls for a new route.
+    for _ in 0..30 {
+        assert_ne!(run.tick(), Some(Status::NeedsRoute));
+    }
+    assert_eq!(run.follow.status(), Status::Moving);
+    // It arrives at tick 51 and is at rest at tick 55, at (9502, 2502), as it
+    // did before a route that is cut was found out.
+    let mut arrived = None;
+    for _ in 0..400 {
+        if run.tick().is_some() {
+            arrived = Some(run.tick - 1);
+            break;
+        }
+    }
+    assert_eq!(arrived, Some(51));
+    run.run(100);
+    assert_eq!(run.follow.status(), Status::Arrived);
+    assert_eq!((run.tick, run.mover.at.point), (55, p(9502, 2502)));
+}
+
+#[test]
+fn a_first_leg_that_cannot_be_walked_is_not_called_cut_and_the_unit_goes_on_as_it_did() {
+    // A route made up from where the unit stands, behind the side wall, to the
+    // goal: its first leg runs through the wall. The unit is on its first
+    // point and has never seen its second, so nothing shows that the leg was
+    // ever open, and it is not told `NeedsRoute`, at any of its sight checks.
+    // It goes on to the wall and is stalled there at tick 52, at the same
+    // place as it was before a route that is cut was found out.
+    let (map, mesh) = side_wall();
+    let goal = map.at('A');
+    let start = p(1500, 4000);
+    let mut run = Drive::new(
+        &mesh,
+        standing(&mesh, start),
+        Angle::ZERO,
+        Follow::through(vec![start, goal]),
+        typical_limits(),
+    );
+    assert!(mesh.line_of_sight(run.mover.at, goal).is_none());
+    let mut told = None;
+    for _ in 0..400 {
+        if let Some(status) = run.tick() {
+            told = Some((status, run.tick - 1));
+            break;
+        }
+    }
+    assert_eq!(told, Some((Status::Stalled, 52)));
+    assert_eq!(run.mover.at.point, p(3000, 3528));
+}
+
+#[test]
+fn a_wall_laid_across_the_leg_in_front_of_a_unit_gets_it_a_new_route_at_the_next_sight_check() {
+    let mut mesh = field();
+    let (start, goal) = (p(2 * M, 10 * M), p(18 * M, 10 * M));
+    let path = mesh.find_path(start, goal, 0).unwrap();
+    let mut run = Drive::along(&mesh, path, Angle::ZERO, typical_limits());
+    for _ in 0..13 {
+        assert_eq!(run.tick(), None);
+    }
+    // A wall 1 m thick and 8 m long across the leg, with ground round it.
+    let parts = run.into_parts();
+    mesh.add_obstacle(&rect(10, 6, 11, 14), ObstacleKind::Blocked)
+        .unwrap();
+    let mut run = Drive::from_parts(&mesh, parts);
+    // Sight was checked on tick 12. The next check is on tick 16, and the
+    // goal is out of sight then, from the unit and from where it saw the goal
+    // on tick 12: the anchor shows the way cut. (The unit is on the first
+    // stretch of its route, where a leg that cannot be walked shows nothing,
+    // so it is the anchor that speaks.) It says so at once, and does not go on
+    // up to the wall to stall there, which is what it did before a route that
+    // is cut was found out: it went on to the wall, at x = 10 m, and was
+    // stalled there at tick 79.
+    assert_eq!(run.tick, 13);
+    for _ in 13..16 {
+        assert_eq!(run.tick(), None);
+    }
+    assert_eq!(run.tick(), Some(Status::NeedsRoute));
+    assert_eq!(run.tick - 1, 16);
+    run.run(200);
+    assert_eq!(run.follow.status(), Status::NeedsRoute);
+    assert_eq!(run.mover.speed, 0);
+    assert_eq!(run.mover.at.point, p(4713, 10 * M));
+}
+
+#[test]
+fn a_wall_laid_across_a_later_leg_is_found_at_the_first_sight_check_after_the_corner_before_it() {
+    // A wall that hangs from the top, with the way round at its foot: the route
+    // is the corners (4000, 1000) and (5000, 1000), and then the last leg
+    // to the goal.
+    let map = Map::drawn(&[
+        "....#.....",
+        "....#.....",
+        "a...#....A",
+        "....#.....",
+        "..........",
+    ]);
+    let mut mesh = map.navmesh();
+    let (start, goal) = (map.at('a'), map.at('A'));
+    let path = mesh.find_path(start, goal, 0).unwrap();
+    assert_eq!(path.points.len(), 4);
+    let corner = path.points[2];
+    // Sight is checked on ticks 3, 7, 11, ...
+    let follow = Follow::new(path).with_stagger(1);
+    let mut run = Drive::new(
+        &mesh,
+        standing(&mesh, start),
+        Angle::ZERO,
+        follow,
+        typical_limits(),
+    );
+    for _ in 0..5 {
+        assert_eq!(run.tick(), None);
+    }
+    // A wall across the whole map beyond the last leg's start: the unit is on
+    // the first leg, and nothing it sees is changed.
+    let parts = run.into_parts();
+    mesh.add_obstacle(&rect(7, 0, 8, 5), ObstacleKind::Blocked)
+        .unwrap();
+    let mut run = Drive::from_parts(&mesh, parts);
+    let mut passed = None;
+    let told = loop {
+        let (tick, before) = (run.tick, run.follow.next_index());
+        let status = run.tick();
+        if run.follow.next_index() == 3 && before == 2 {
+            passed = Some(tick);
+        }
+        if status.is_some() {
+            break (tick, status);
+        }
+        assert!(tick < 100, "never told");
+    };
+    // It goes on to the corner, which it sees all the way, and passes it at
+    // tick 28 (and the one before it at tick 24). Its next sight check is on
+    // tick 31: the goal is out of sight from the corner, behind the wall that
+    // the last leg crosses, and no leg of the route from the corner leads to
+    // it.
+    assert_eq!(passed, Some(28));
+    assert_eq!(told, (31, Some(Status::NeedsRoute)));
+    assert!(dist(run.trace[28].at.point, corner) <= 500);
+    // Before a route that is cut was found out it went on to the wall and was
+    // stalled there, at tick 75. Now it brakes to a stop short of it.
+    run.run(100);
+    assert_eq!(run.mover.speed, 0);
+    // It is told at x = 5.8 m, braking over 1 m: the wall is at x = 7 m.
+    assert_eq!(run.mover.at.point.x, 6828);
+}
+
+#[test]
+fn a_wall_laid_between_the_anchor_and_the_goal_cuts_a_route_the_unit_has_no_walk_back_along() {
+    // The route runs along the top, over a wall that closes the ground below
+    // it but for the far end. The unit has seen the goal from the route. A
+    // block is laid across the route beyond it, and the unit is put under the
+    // wall, where no straight walk leads back to where it saw the goal or to
+    // where the route began. By the route it cannot tell. By the anchor, the
+    // goal is no longer in sight from where it saw it: the way is cut, and
+    // there is no way that leads, so the unit is told at its next sight check,
+    // though the ground has a way to the goal through the gap at the far end.
+    let map = Map::drawn(&["a........A", "########..", ".........."]);
+    let mut mesh = map.navmesh();
+    let (start, goal) = (map.at('a'), map.at('A'));
+    let path = mesh.find_path(start, goal, 0).unwrap();
+    let mut run = Drive::along(&mesh, path, Angle::ZERO, typical_limits());
+    for _ in 0..10 {
+        assert_eq!(run.tick(), None);
+    }
+    let seen_from = run.trace[8].at;
+    assert!(mesh.line_of_sight(seen_from, goal).is_some());
+    let parts = run.into_parts();
+    mesh.add_obstacle(&rect(7, 2, 8, 3), ObstacleKind::Blocked)
+        .unwrap();
+    let mut run = Drive::from_parts(&mesh, parts);
+    run.mover.place(standing(&mesh, p(1500, 500)));
+    assert!(mesh.line_of_sight(seen_from, goal).is_none());
+    assert!(mesh.line_of_sight(run.mover.at, goal).is_none());
+    assert!(mesh.line_of_sight(run.mover.at, seen_from.point).is_none());
+    // Ticks 10 and 11 are not sight checks, and 12 is.
+    assert_eq!(run.tick(), None);
+    assert_eq!(run.tick(), None);
+    assert_eq!(run.tick(), Some(Status::NeedsRoute));
+    assert_eq!(run.tick - 1, 12);
+    run.run(100);
+    assert_eq!(run.mover.speed, 0);
+    assert_eq!(run.follow.status(), Status::NeedsRoute);
+}
+
+#[test]
+fn a_wall_that_cuts_the_line_from_the_anchor_but_not_the_leg_does_not_cut_the_route() {
+    // A unit pushed 4 m above its route sees the goal from there, and then a
+    // block is laid between it and the goal, above the route. It is put where
+    // the block hides the goal, with a straight walk back to the start of the
+    // route and then along the leg, which the block does not cross. The line
+    // from the anchor is cut, and the leg leads: the route is not cut, and
+    // the unit is not told, check after check.
+    let mut mesh = field();
+    let (start, goal) = (p(2 * M, 10 * M), p(18 * M, 10 * M));
+    let path = mesh.find_path(start, goal, 0).unwrap();
+    let mut run = Drive::along(&mesh, path, Angle::ZERO, typical_limits());
+    for _ in 0..10 {
+        assert_eq!(run.tick(), None);
+    }
+    run.mover.place(standing(&mesh, p(8 * M, 14 * M)));
+    // The check on tick 12 notes where it is: the goal is in sight.
+    assert_eq!(run.tick(), None);
+    assert_eq!(run.tick(), None);
+    let seen_from = run.mover.at;
+    assert!(mesh.line_of_sight(seen_from, goal).is_some());
+    let parts = run.into_parts();
+    mesh.add_obstacle(&rect(12, 11, 14, 13), ObstacleKind::Blocked)
+        .unwrap();
+    let mut run = Drive::from_parts(&mesh, parts);
+    run.mover.place(standing(&mesh, p(11 * M, 13 * M)));
+    assert!(mesh.line_of_sight(seen_from, goal).is_none());
+    assert!(mesh.line_of_sight(run.mover.at, goal).is_none());
+    let (here, back) = (run.mover.at, standing(&mesh, start));
+    assert!(mesh.line_of_sight(here, back.point).is_some());
+    assert!(mesh.line_of_sight(back, goal).is_some());
+    for _ in 0..16 {
+        assert_ne!(run.tick(), Some(Status::NeedsRoute));
+    }
+}
+
+#[test]
+fn a_wall_laid_across_the_leg_behind_a_unit_does_not_cut_its_route_while_it_can_walk_back_to_the_anchor()
+ {
+    // The unit runs on from the start and sees the goal. A block is laid
+    // across the route behind it, between it and the start. Nothing happens
+    // while the goal is in sight. The unit is then put out of sight of the goal
+    // behind the side wall, with a straight walk back to where it last saw
+    // the goal: that leads, and the unit is not told, though a walk along the
+    // route from its start is cut. (A unit with no anchor in the same place is
+    // told: see `src/follow.rs`.)
+    let (map, mut mesh) = side_wall();
+    let (start, goal) = (map.at('a'), map.at('A'));
+    let path = mesh.find_path(start, goal, 0).unwrap();
+    let mut run = Drive::along(&mesh, path, Angle::ZERO, typical_limits());
+    for _ in 0..10 {
+        assert_eq!(run.tick(), None);
+    }
+    let seen_from = run.trace[8].at;
+    assert!(seen_from.point.x > 900, "{:?}", seen_from.point);
+    let parts = run.into_parts();
+    let block = [p(700, 2000), p(900, 2000), p(900, 3000), p(700, 3000)];
+    mesh.add_obstacle(&block, ObstacleKind::Blocked).unwrap();
+    let mut run = Drive::from_parts(&mesh, parts);
+    // The goal is in sight at the check on tick 12, and nothing is said.
+    assert_eq!(run.tick(), None);
+    assert_eq!(run.tick(), None);
+    assert_eq!(run.tick(), None);
+    assert!(mesh.line_of_sight(run.mover.at, goal).is_some());
+    let seen_from = run.mover.at;
+    // Put behind the wall, where the goal is hidden, the unit has a straight
+    // walk back to where it saw it, and none along the route.
+    run.mover.place(standing(&mesh, p(1500, 4000)));
+    assert!(mesh.line_of_sight(run.mover.at, goal).is_none());
+    assert!(mesh.line_of_sight(run.mover.at, seen_from.point).is_some());
+    assert!(mesh.line_of_sight(standing(&mesh, start), goal).is_none());
+    for _ in 0..16 {
+        assert_ne!(run.tick(), Some(Status::NeedsRoute));
+    }
 }
 
 #[test]
