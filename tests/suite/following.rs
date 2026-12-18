@@ -1139,3 +1139,137 @@ fn a_unit_that_skipped_a_corner_is_still_on_the_route_it_skipped() {
         Some(Status::NeedsRoute)
     );
 }
+
+// ---------------------------------- a corner where two walls meet
+
+/// Ground round two walls that meet at the corner (1 m, 1 m), each wall one
+/// cell of 1 m:
+///
+/// ```text
+/// ...    polygon 3: the top row
+/// .#.    polygon 1: the cell left of the wall; polygon 2: the cell right of it
+/// #.G    polygon 0: the two cells of the bottom row that are not wall
+/// ```
+///
+/// Polygons 0 and 1 are on either side of the corner and touch only there.
+/// The way from one to the other is up, along the top row and down again.
+/// Returns the mesh, the corner as the place of a unit that stands on polygon
+/// 1, the higher of the two, and the goal, on polygon 0.
+fn corner_of_two_walls() -> (NavMesh, Location, Location) {
+    let map = Map::drawn(&["...", ".#.", "#.G"]);
+    let mesh = map.navmesh();
+    let unit = on(PolyId(1), map.corner(1, 1));
+    let goal = on(PolyId(0), map.at('G'));
+    (mesh, unit, goal)
+}
+
+#[test]
+fn a_route_planned_by_the_point_at_a_corner_where_two_walls_meet_starts_on_the_lower_polygon() {
+    let (mesh, unit, goal) = corner_of_two_walls();
+    let (lower, higher) = (PolyId(0), PolyId(1));
+    assert_eq!((unit.point, goal.point), (p(M, M), p(2500, 500)));
+
+    // The two polygons are on either side of the corner and touch only there.
+    assert!(mesh.neighbors(lower).all(|other| other != Some(higher)));
+    assert_eq!(mesh.locate_all(unit.point), [lower, higher]);
+    assert_eq!(mesh.locate(unit.point), Some(lower));
+
+    // So a route from the point starts on the lower one, and goes straight to
+    // a goal on it.
+    let by_point = mesh.find_path(unit.point, goal.point, 0).unwrap();
+    assert_eq!(by_point.points, [unit.point, goal.point]);
+    assert_eq!(by_point.corridor, [lower]);
+    // `find_path_toward` looks the start up in the same way.
+    assert_eq!(
+        mesh.find_path_toward(unit.point, goal.point, 500).unwrap(),
+        by_point
+    );
+
+    // A unit on the lower polygon can walk its first leg. The unit on the
+    // higher one cannot: nothing joins the two but the corner.
+    let below = on(lower, unit.point);
+    assert_eq!(mesh.line_of_sight(below, goal.point), Some(goal));
+    assert_eq!(mesh.line_of_sight(unit, goal.point), None);
+}
+
+#[test]
+fn a_unit_on_the_higher_polygon_does_not_move_on_a_route_planned_by_its_point_and_is_stalled() {
+    let (mesh, unit, goal) = corner_of_two_walls();
+    let by_point = mesh.find_path(unit.point, goal.point, 0).unwrap();
+    assert_eq!(by_point.corridor, [PolyId(0)]);
+
+    // Facing the goal, so that it does not first have to turn. The first leg
+    // is one it cannot walk, and it has not seen its point, so it is not told
+    // the route is cut: it is stalled, 40 ticks after the first look.
+    let heading = Angle::of(
+        i64::from(goal.point.x - unit.point.x),
+        i64::from(goal.point.y - unit.point.y),
+    )
+    .unwrap();
+    let mut run = Drive::new(
+        &mesh,
+        unit,
+        heading,
+        Follow::new(by_point),
+        typical_limits(),
+    );
+    let mut told = None;
+    for _ in 0..400 {
+        if let Some(status) = run.tick() {
+            told = Some((status, run.tick - 1));
+            break;
+        }
+    }
+    assert_eq!(told, Some((Status::Stalled, 40)));
+    // It never moved: the walls are in the way of every step it tries.
+    assert_eq!(run.mover.at, unit);
+    assert!(
+        run.trace
+            .iter()
+            .all(|sample| sample.at == unit && sample.exact == (1_000_000, 1_000_000)),
+        "{:?}",
+        run.trace.iter().find(|sample| sample.at != unit)
+    );
+    assert_eq!(run.follow.status(), Status::Stalled);
+}
+
+#[test]
+fn a_route_planned_from_the_place_of_a_unit_at_that_corner_goes_round_and_the_unit_arrives() {
+    let (mesh, unit, goal) = corner_of_two_walls();
+    let top = [p(M, 2 * M), p(2 * M, 2 * M)];
+
+    let own = mesh.find_path_between(unit, goal).unwrap();
+    assert_eq!(own.points, [unit.point, top[0], top[1], goal.point]);
+    assert_eq!(own.corridor, [PolyId(1), PolyId(3), PolyId(2), PolyId(0)]);
+    check_route(&mesh, &own, unit.point, goal.point);
+    // Its first leg can be walked from where the unit stands.
+    assert_eq!(
+        mesh.line_of_sight(unit, top[0]),
+        Some(on(PolyId(1), top[0]))
+    );
+
+    // The same route comes of `nearest_reachable` and then `find_path_between`,
+    // how a unit is sent toward a goal it may not reach: here the nearest
+    // place it can get to is the goal itself. (`find_path_toward` by the point
+    // gives the route that stalls, above.)
+    assert_eq!(mesh.nearest_reachable(unit, goal.point, 500), Some(goal));
+    assert_eq!(
+        mesh.nearest_reachable(unit, goal.point, 500)
+            .and_then(|near| mesh.find_path_between(unit, near)),
+        Some(own.clone())
+    );
+
+    let mut run = Drive::new(&mesh, unit, Angle::ZERO, Follow::new(own), typical_limits());
+    let mut told = None;
+    for _ in 0..400 {
+        if let Some(status) = run.tick() {
+            told = Some((status, run.tick - 1));
+            break;
+        }
+    }
+    // Within 100 mm of the goal at tick 38, and at rest 3 mm from it.
+    assert_eq!(told, Some((Status::Arrived, 38)));
+    run.run(100);
+    assert_eq!(run.mover.speed, 0);
+    assert_eq!(run.mover.at, on(PolyId(0), p(2501, 497)));
+}

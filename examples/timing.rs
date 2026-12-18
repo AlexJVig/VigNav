@@ -516,7 +516,8 @@ fn crowd_run(
         }
     }
     // As a game does, a unit that is stuck or has lost its route is given a
-    // new one, up to five times. That is timed apart from the tick.
+    // new one from the polygon it is on, up to five times. That is timed
+    // apart from the tick.
     let mut tries = vec![0_u8; units.len()];
     let (mut new_routes, mut routing, mut worst_routing) = (0, 0.0_f64, 0.0_f64);
     let mut events = Vec::with_capacity(8192);
@@ -547,16 +548,27 @@ fn crowd_run(
                 _ => continue,
             };
             let k = id.index() as usize;
-            let goal = units[k].1.as_ref().and_then(|path| path.points.last());
-            let Some(&goal) = goal else {
+            // The end of the route the unit was given, with the polygon it ends on.
+            let goal = units[k].1.as_ref().and_then(|path| {
+                Some(Location {
+                    poly: *path.corridor.last()?,
+                    point: *path.points.last()?,
+                })
+            });
+            let Some(goal) = goal else {
                 continue;
             };
             if tries[k] >= 5 {
                 continue;
             }
             tries[k] += 1;
+            // Plan from the unit's own place, not from its point: a point can
+            // be on two polygons that do not join there, such as the two
+            // across the corner where two walls meet, and `find_path` takes
+            // the lower one, which may not be the one the unit is on. A route
+            // from the wrong one can start with a leg the unit cannot walk.
             let here = crowd.agent(id).expect("the unit is in the crowd").at;
-            if let Ok(path) = mesh.find_path(here.point, goal, 500) {
+            if let Some(path) = mesh.find_path_between(here, goal) {
                 crowd.set_route(id, Follow::new(path));
                 new_routes += 1;
             }

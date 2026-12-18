@@ -22,11 +22,15 @@ file formats with it.
 - **Generate.** `Terrain::generate` builds a mesh from a grid of passable and
   blocked cells, keeping a unit's radius clear of blocked ground.
 - **Look up.** `locate` finds the polygon a point is on, and `locate_all` every
-  polygon where surfaces overlap. `nearest` finds the closest point of the
-  mesh, and `nearest_reachable` the closest one a given unit can get to.
+  polygon it is on, where surfaces overlap or two walls meet at a corner.
+  `nearest` finds the closest point of the mesh, and `nearest_reachable` the
+  closest one a given unit can get to.
 - **Route.** `find_path` and `find_path_between` return the corner points of a
-  route and the polygons it crosses. `find_path_toward` routes as near to the
-  goal as the start can get when the goal itself is out of reach.
+  route and the polygons it crosses. `find_path` takes points and looks each
+  up by itself; `find_path_between` takes places, so plan a unit's route from
+  its own `Location` with it (see One point, two polygons under Limits).
+  `find_path_toward` routes as near to the goal as the start can get when the
+  goal itself is out of reach.
 - **See.** `line_of_sight` tells whether a unit can walk straight from one
   point to another.
 - **Corners.** `wall_corners` takes a route and says, for each of its points
@@ -186,7 +190,8 @@ for tick in 0..400 {
     mover.step(&mesh, &limits, want); // where it can get to
     match follow.update(&mesh, &mover, &settings, tick) {
         Some(Status::NeedsRoute | Status::Stalled) => {
-            // Left the route, or stuck: find a new route and follow it.
+            // Left the route, or stuck: plan a new route from `mover.at`,
+            // the unit's own place, with `find_path_between`, and follow it.
         }
         Some(Status::Arrived) => break,
         _ => {}
@@ -266,7 +271,10 @@ for _ in 0..200 {
     for event in &events {
         match event {
             Event::Arrived(id) => { /* done: give it the next order */ }
-            Event::Stalled(id) | Event::NeedsRoute(id) => { /* plan again */ }
+            Event::Stalled(id) | Event::NeedsRoute(id) => {
+                // Plan again from the unit's own place, `crowd.agent(id)`'s
+                // `at`, with `find_path_between`.
+            }
             Event::Corner { .. } | Event::GroupArrived(_) => {}
         }
     }
@@ -338,10 +346,11 @@ routes in does not change what happens, but for one thing in step 1:
   Detour counts it twice, so that a unit does not trade a neighbour for the
   wall beside it.
 - **What stays the game's.** Planning routes: on `Stalled` or `NeedsRoute` the
-  game plans again and calls `set_route`. Whether units may crush or pass
-  through each other, what a unit does at its goal, aircraft, and any rule
-  about who has the right of way beyond weight. The crowd keeps units off each
-  other; it does not decide who matters more.
+  game plans again, from the unit's own `Location` with `find_path_between`,
+  and calls `set_route`. Whether units may crush or pass through each other,
+  what a unit does at its goal, aircraft, and any rule about who has the right
+  of way beyond weight. The crowd keeps units off each other; it does not
+  decide who matters more.
 
 ### Groups
 
@@ -486,6 +495,20 @@ let group = crowd.move_group(&[&mesh], &units, route, &mine).unwrap();
   `locate` returns the polygon with the lowest id: use `locate_all` and pick,
   then route with `find_path_between`. An obstacle cuts every surface it lies
   over.
+- **One point, two polygons.** The same is true at a corner where two walls
+  meet: the polygons on its two sides touch only there, do not join, and a
+  point on the corner is on both. `locate` and `find_path` take the lowest id,
+  which may not be the polygon a unit standing there is on. A route planned
+  from the point for a unit on the higher one starts on the lower, and its
+  first leg can be one the unit cannot walk: it gets nowhere and reports
+  `Stalled`. Plan a unit's route from its own `Location` with
+  `find_path_between`, and for a goal it may not reach, find the point with
+  `nearest_reachable` first. A `Location` does not tell two sides apart inside
+  one polygon. Where two obstacles on one polygon meet at a point, a unit on
+  that point is taken to be on one side of them, the same one wherever it
+  came from. `line_of_sight` does not pass between the two obstacles, but
+  `move_along` does in one direction: a unit that comes to the point from the
+  other side slides on along the wall beyond it.
 - **Shortest paths.** A route is straight whenever a straight walk is clear.
   Otherwise it is the shortest one through the ground A* picked, with any
   corner dropped that the corner before it can see past. That is good, but
@@ -529,8 +552,8 @@ let group = crowd.move_group(&[&mesh], &units, route, &mine).unwrap();
   than 2048 pieces is never found cut. A crowd needs its routes
   planned again, which a game does. Among many obstacles this happens often: in
   the timing example's two armies of 250 crossing 600 obstacles, the crowd
-  asked for about 365 new routes in a minute (1100 when a unit pushed off its
-  leg asked for one at once). Of those 365, 341 are for units that stalled and
+  asked for about 361 new routes in a minute (1100 when a unit pushed off its
+  leg asked for one at once). Of those 361, 337 are for units that stalled and
   24 for units that were lost: the new routes a crowd asks for come from units
   stuck among other units, and no way of following a route frees those.
   Following a corridor of polygons was built to cut the number, measured and
@@ -541,11 +564,16 @@ let group = crowd.move_group(&[&mesh], &units, route, &mine).unwrap();
   and 270 without it, and in the mazes one unit wide 265 units arrived against
   279 (233 when a unit headed exactly for the corner). The same corridor with
   the steering as it is now was level with no corridor (341 new routes, 273
-  arrived): a unit that slides along the wall gets round it as well. The test
-  for a cut route finds nothing on ground that has not changed. In each of the
-  timing example's crowd runs it is made at 16 000 to 20 000 sight checks and
-  calls no route cut, and the crowds ask for the same new routes and stall the
-  same units as without it. On the random maps of the tests, 480 units put out
+  arrived): a unit that slides along the wall gets round it as well. These
+  figures, and the 1100, were measured when the example planned a new route
+  from a unit's point alone; planning it from the polygon the unit is on takes
+  365 to 361 and 270 to 271 by itself, as one unit on a corner shared by two
+  polygons was given five routes it could not start on (see One point, two
+  polygons). The test for a cut route finds nothing on ground that has not
+  changed. In each of the timing example's three crowd runs with routes (a, b
+  and d) it is made at 15 900 to 19 500 sight checks and calls no route cut, and
+  the crowds ask for the same new routes and stall the same units as without
+  it. On the random maps of the tests, 480 units put out
   of sight of their corner within 5 m of their leg, with the ground as it was,
   do as they did before there was a test: 246 arrive, 234 stall and none says
   `NeedsRoute`. On
@@ -670,7 +698,7 @@ The suite lives in `tests/suite/`, one module per flow:
 | `sight` | Straight-line tests, and ground that overlaps |
 | `corners` | The walls at each corner of a route: worked out by hand on an L, a building passed on each hand, ground to be avoided and a winding corridor; ground that overlaps; routes that are stale or nonsense; and on random maps, the walls against `walls_near`, the hand of each wall worked out again, and the same answers when a map is built twice or moved |
 | `motion` | Angles, limits, `cast`, `move_along`, `walls_near` and `Mover`, with known answers and on random maps |
-| `following` | One unit on a route: a run worked out by hand, corners, a unit put off its route, a stuck unit, a heavy one, units on overlapping surfaces, and a route that is cut: a unit put behind a wall that goes on as it did, a first leg that cannot be walked, a wall laid across the leg in front of a unit, across a later leg, between its anchor and the goal, behind it and while it is out of sight, an obstacle laid elsewhere, and the same run when a map is moved or a unit copied |
+| `following` | One unit on a route: a run worked out by hand, corners, a unit put off its route, a stuck unit, a heavy one, units on overlapping surfaces, and a route that is cut: a unit put behind a wall that goes on as it did, a first leg that cannot be walked, a wall laid across the leg in front of a unit, across a later leg, between its anchor and the goal, behind it and while it is out of sight, an obstacle laid elsewhere, and the same run when a map is moved or a unit copied; and a unit on the corner where two walls meet, which a route planned by its point leaves stalled and one planned from its own place takes round |
 | `avoidance` | Crowds: units passing head on, a gap one unit wide, eight swapping places, heavy against light, a unit at rest that gives way and one that holds its place, a goal that touches a unit at rest, separation, a wall laid in front of a unit, and routes given in a different order |
 | `random` | Random maps, checked against independent searches, units that follow routes across them, units put out of sight of their corner, and crowds and groups that cross open ground and mazes, with and without sending a stalled unit again |
 | `homing` | A unit going home: its home from where it starts, from a route's end, from `place` and with none while it is on a route; a unit pushed aside that waits for quiet and goes back; one that never gets quiet; no event while it goes; no sight of home; a crowd passing; members after their group is gone; giving up and taking its place; and two runs the same |
@@ -707,12 +735,13 @@ route queries, obstacle changes, generation, `cast`, `move_along`,
 large one, and of the spots round a goal and who takes which, for 50 and 200
 units. It ends with crowds on the same map: two armies of 250 crossing, 2000
 units with random goals, ten groups of 50, and 500 standing still. As a game
-does, it gives a unit that reports `Stalled` or `NeedsRoute` a new route (a
-member of a group, a route to its spot), up to five times, and times that
-apart from the tick. It counts allocations too: in
-these runs a tick of a crowd allocates nothing after the tenth tick, when its
-buffers have grown, but for a unit's first fetch of its walls, which allocates
-the list once: in the 500 standing still, four units that went home do it.
+does, it gives a unit that reports `Stalled` or `NeedsRoute` a new route,
+planned from the polygon the unit is on (for a member of a group, a route to
+its spot), up to five times, and times that apart from the tick. It counts
+allocations too: in these runs a tick of a crowd allocates nothing after the
+tenth tick, when its buffers have grown, but for a unit's first fetch of its
+walls, which allocates the list once: in the 500 standing still, four units
+that went home do it.
 
 ## License
 

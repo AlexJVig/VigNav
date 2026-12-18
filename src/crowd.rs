@@ -217,9 +217,13 @@
 //! # What stays the game's
 //!
 //! - **Planning.** A crowd never plans a route. On [`Event::NeedsRoute`] and
-//!   [`Event::Stalled`] the game plans again and calls
+//!   [`Event::Stalled`] the game plans again, from the unit's own place
+//!   ([`AgentView::at`]) with
+//!   [`find_path_between`](NavMesh::find_path_between), and calls
 //!   [`set_route`](Crowd::set_route); on [`Event::Arrived`] there is nothing
-//!   to do.
+//!   to do. A route planned from the unit's point alone starts on the lowest
+//!   polygon the point is on, which at a corner where two walls meet may not
+//!   be the unit's: see [`find_path`](NavMesh::find_path).
 //! - **Crushing and passing through.** Units never pass through each other
 //!   here. A game where a tank crushes infantry, or friends pass through
 //!   each other, moves those units itself, or leaves them out of the crowd.
@@ -386,14 +390,17 @@ pub enum Event {
     /// say it again.
     Arrived(AgentId),
     /// A unit has made no progress along its route for too long: a wall, a
-    /// crowd or too little speed. Plan again.
+    /// crowd or too little speed. Plan again, from the unit's own place
+    /// ([`AgentView::at`]) with [`find_path_between`](NavMesh::find_path_between).
     Stalled(AgentId),
     /// A unit has left its route: it cannot see the corner it steers for and
     /// is further than [`FollowSettings::lost_reach`] from the route. Or its
     /// route is shown to be cut: it cannot see the corner, and straight walks
     /// show that no way leads to it and that some way is cut (a wall was laid
-    /// across the route, say; see [`Follow::update`]). Plan again. A unit that
-    /// is pushed off its route by a crowd, and is nearer than that, and cannot
+    /// across the route, say; see [`Follow::update`]). Plan again, from the
+    /// unit's own place ([`AgentView::at`]) with
+    /// [`find_path_between`](NavMesh::find_path_between). A unit that is
+    /// pushed off its route by a crowd, and is nearer than that, and cannot
     /// tell that the route is cut, goes on, and is [`Stalled`](Event::Stalled)
     /// if it gets nowhere. So does one on the first stretch of a route that
     /// cannot be walked, until it has seen its point.
@@ -1017,7 +1024,8 @@ impl Crowd {
 
     /// The spot a unit was given when it was sent with its group, if it is in
     /// one. A game that wants a new route for one member, because it stalled
-    /// or lost its way, plans one from where the member is to this spot and
+    /// or lost its way, plans one from where the member is ([`AgentView::at`])
+    /// to this spot with [`find_path_between`](NavMesh::find_path_between) and
     /// gives it with [`set_member_route`](Crowd::set_member_route). It is
     /// always the spot that was given: members swap homes (see [Going
     /// home](crate::crowd#going-home)) only when their group has arrived and

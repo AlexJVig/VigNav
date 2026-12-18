@@ -11,7 +11,9 @@
 //!
 //! A [`Follow`] decides what the unit wants; a [`Mover`] carries it out. A
 //! game calls [`Follow::want`], then [`Mover::step`], then
-//! [`Follow::update`] each tick, and replans when `update` says to.
+//! [`Follow::update`] each tick, and plans a new route when `update` says to:
+//! from the unit's own [`Mover::at`], with
+//! [`find_path_between`](NavMesh::find_path_between).
 
 use crate::angle::Angle;
 use crate::cut;
@@ -82,9 +84,10 @@ pub enum Status {
     /// further than `lost_reach` from the stretch of the route it is on, so it
     /// has left its route, perhaps put elsewhere by the game, or straight walks
     /// show that the route is cut, because a wall has been laid across it, say:
-    /// ask for a new one. A unit that is near its route and cannot tell does
-    /// not say this, nor does one whose first stretch of the route cannot be
-    /// walked: see [`Follow::update`].
+    /// plan a new one from the unit's own place with
+    /// [`find_path_between`](NavMesh::find_path_between). A unit that is near
+    /// its route and cannot tell does not say this, nor does one whose first
+    /// stretch of the route cannot be walked: see [`Follow::update`].
     NeedsRoute,
 }
 

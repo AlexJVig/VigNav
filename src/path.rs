@@ -173,6 +173,14 @@ impl NavMesh {
     /// The returned route starts and ends at the moved points. A goal on
     /// ground to be avoided is moved to the nearest ordinary ground the
     /// start can reach.
+    ///
+    /// Each point is looked up by itself alone. Where a point is on more than
+    /// one polygon (one surface over another, or a corner at which two walls
+    /// meet, where the polygons on its two sides touch only at the corner) it
+    /// is taken to be on the one with the lowest id. That may not be the one a
+    /// unit standing there is on, and the first leg of the route can then be
+    /// one the unit cannot walk. Plan a unit's route from its own
+    /// [`Location`] with [`find_path_between`](NavMesh::find_path_between).
     pub fn find_path(&self, start: Point, goal: Point, snap: Coord) -> Result<Path, PathError> {
         let reach = snap.max(TOUCHING);
         let (from, start) = self.snapped(start, reach).ok_or(PathError::StartOffMesh)?;
@@ -187,6 +195,14 @@ impl NavMesh {
     ///
     /// Use this where a unit ordered to somewhere it cannot go should get as
     /// near as it can: a goal inside a building or across a gap.
+    ///
+    /// The start is looked up by its point alone, as for
+    /// [`find_path`](NavMesh::find_path): where it is on more than one polygon
+    /// it is taken to be on the one with the lowest id, which may not be the
+    /// one a unit there is on. Plan a unit's route from its own [`Location`]
+    /// instead: find the point with
+    /// [`nearest_reachable`](NavMesh::nearest_reachable) and route to it with
+    /// [`find_path_between`](NavMesh::find_path_between).
     pub fn find_path_toward(
         &self,
         start: Point,
@@ -210,7 +226,11 @@ impl NavMesh {
     ///
     /// Use this where the caller tracks which polygon a unit is on, and
     /// wherever polygons overlap and [`locate`](NavMesh::locate) cannot tell
-    /// them apart.
+    /// them apart. The place of a unit ([`Mover::at`](crate::Mover::at), or
+    /// [`AgentView::at`](crate::AgentView::at) for a crowd) is the start to
+    /// plan its route from. The polygon `locate` gives for its point can be
+    /// another, with no way across to it from the unit: at a corner where two
+    /// walls meet, say.
     pub fn find_path_between(&self, start: Location, goal: Location) -> Option<Path> {
         let from = self.piece_in(start.poly.index(), start.point)?;
         let to = self.piece_in(goal.poly.index(), goal.point)?;

@@ -260,17 +260,22 @@ impl NavMesh {
             })
     }
 
-    /// The polygon whose ground `p` is on. On a shared edge, and where
-    /// polygons overlap, this is the one with the lowest id; see
-    /// [`locate_all`](NavMesh::locate_all). A point inside a blocking
-    /// obstacle is on no polygon.
+    /// The polygon whose ground `p` is on. On a shared edge, where polygons
+    /// overlap, and at a corner where polygons touch at that one point, this
+    /// is the one with the lowest id; see [`locate_all`](NavMesh::locate_all).
+    /// A point inside a blocking obstacle is on no polygon.
+    ///
+    /// Where polygons do not join at `p`, a unit standing there may be on
+    /// another than this one: plan its route from its own [`Location`] with
+    /// [`find_path_between`](NavMesh::find_path_between).
     pub fn locate(&self, p: Point) -> Option<PolyId> {
         self.piece_at(p).map(|(polygon, _)| PolyId(polygon))
     }
 
     /// Every polygon whose ground `p` is on, in ascending order. There is
-    /// more than one on a shared edge and wherever one surface passes over
-    /// another, such as a bridge over a road.
+    /// more than one on a shared edge, wherever one surface passes over
+    /// another, such as a bridge over a road, and at a corner where polygons
+    /// touch at that one point, as across the corner where two walls meet.
     pub fn locate_all(&self, p: Point) -> Vec<PolyId> {
         let Some(cell) = self.grid.cell_at(p) else {
             return Vec::new();
