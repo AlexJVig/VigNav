@@ -131,6 +131,76 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
+//! Units sent to one place together are a group. The mesh gives each a spot
+//! round the goal ([`NavMesh::spots_round`]), [`assign`] shares the spots out
+//! so that the walks are as short as they can be and none cross, and
+//! [`Crowd::move_group`] sends them. They go at the speed of the slowest, and
+//! the crowd says [`Event::GroupArrived`] when all have reached their spots:
+//!
+//! ```
+//! use vignav::geom::dist;
+//! use vignav::{
+//!     AgentSpec, Angle, Crowd, CrowdSettings, Event, Kinematics, NavMesh, Point, assign,
+//! };
+//!
+//! // Open ground 30 m by 10 m.
+//! let corners = [
+//!     Point::new(0, 0),
+//!     Point::new(30_000, 0),
+//!     Point::new(30_000, 10_000),
+//!     Point::new(0, 10_000),
+//! ];
+//! let mesh = NavMesh::from_polygons(&corners, &[[0, 1, 2, 3]])?;
+//! let limits = Kinematics::per_second(500, 5_000, 5_000, 10_000, 6_000, 20);
+//! let mut crowd = Crowd::new(CrowdSettings::default());
+//! let mut units = Vec::new();
+//! for k in 0..6 {
+//!     let at = Point::new(2_000 + 1_200 * (k % 3), 3_000 + 1_200 * (k / 3));
+//!     let spec = AgentSpec { layer: 0, limits, weight: 1 };
+//!     units.push(crowd.add(spec, mesh.nearest(at, 0).ok_or("off the mesh")?, Angle::ZERO));
+//! }
+//!
+//! // One route for the group, from the first unit, and a spot for each.
+//! let goal = Point::new(26_000, 5_000);
+//! let first = crowd.agent(units[0]).ok_or("no such unit")?.at;
+//! let route = mesh.find_path_toward(first.point, goal, 500)?;
+//! let spots = mesh.spots_round(first, goal, units.len(), 1_200);
+//! assert_eq!(spots.len(), units.len());
+//!
+//! // Which unit takes which spot: the least walking, and no walks that cross.
+//! let here: Vec<Point> = units.iter().map(|&id| crowd.agent(id).unwrap().at.point).collect();
+//! let there: Vec<Point> = spots.iter().map(|spot| spot.point).collect();
+//! let mine: Vec<_> = assign(&here, &there).iter().map(|&k| spots[k]).collect();
+//!
+//! let group = crowd.move_group(&[&mesh], &units, route, &mine).ok_or("not a group")?;
+//! let mut events = Vec::new();
+//! let mut ticks = 0;
+//! while !events.contains(&Event::GroupArrived(group)) && ticks < 400 {
+//!     crowd.tick(&[&mesh], &mut events);
+//!     ticks += 1;
+//! }
+//! assert!(events.contains(&Event::GroupArrived(group)));
+//! // Every member reached its spot. Members steer round each other, and one
+//! // that is in place gives way, as a unit at rest does, to those that come
+//! // after it, so when the last one arrives some are off their spots, here
+//! // by up to 3.3 m. A unit at rest more than 300 mm from where it belongs
+//! // goes back once it is quiet, round the others, and says nothing; and a
+//! // member that cannot get to its spot, which a mate has closed in, swaps
+//! // with a mate next to it. By 200 ticks later (10 s) every spot has a
+//! // member within 200 mm of it, though not always the one it was given.
+//! for _ in 0..200 {
+//!     crowd.tick(&[&mesh], &mut events);
+//! }
+//! for spot in &mine {
+//!     let near = units
+//!         .iter()
+//!         .filter(|&&id| dist(crowd.agent(id).unwrap().at.point, spot.point) <= 200)
+//!         .count();
+//!     assert_eq!(near, 1);
+//! }
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
 //! The README carries the limits and the roadmap.
 
 pub mod angle;
@@ -139,6 +209,7 @@ pub mod crowd;
 pub mod follow;
 pub mod generate;
 pub mod geom;
+pub mod group;
 pub mod live;
 pub mod mesh;
 pub mod motion;
@@ -150,6 +221,7 @@ pub use crowd::{AgentId, AgentSpec, AgentView, Crowd, CrowdSettings, Event};
 pub use follow::{Follow, FollowSettings, Status};
 pub use generate::{GenerateError, Layer, Terrain};
 pub use geom::{Coord, Point};
+pub use group::{GroupId, assign};
 pub use live::{ObstacleEdit, ObstacleId, ObstacleKind};
 pub use mesh::{Location, MeshError, NavMesh, PolyId};
 pub use motion::{Hit, Kinematics, Mover, Velocity};

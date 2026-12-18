@@ -29,6 +29,13 @@ pub struct FollowSettings {
     /// point after it is in sight: a unit does not cut a corner that the
     /// route turns at a wall.
     pub corner_reach: Coord,
+    /// A unit is lost when the corner it steers for is out of sight and it is
+    /// further than this, in millimetres, from the stretch of the route it is
+    /// on: it [needs a route](Status::NeedsRoute). A unit nearer than that,
+    /// pushed aside by a crowd, say, goes on steering for the corner and
+    /// slides along walls, and is reported [`Stalled`](Status::Stalled) if it
+    /// gets nowhere. At least `corner_reach`.
+    pub lost_reach: Coord,
     /// The goal this near, in millimetres, counts as arrived at.
     pub arrive_reach: Coord,
     /// Ticks between checks for a corner that is already in sight. A route
@@ -44,12 +51,14 @@ pub struct FollowSettings {
 
 impl Default for FollowSettings {
     /// Corners within half a metre are passed, the goal within a tenth of a
-    /// metre is reached, sight is checked every 4 ticks, and a unit that
-    /// gets no half metre nearer in 40 ticks (2 s at 20 ticks a second) is
-    /// stalled.
+    /// metre is reached, a unit that cannot see where it is going and is
+    /// more than 6 m from its route is lost, sight is checked every 4 ticks,
+    /// and a unit that gets no half metre nearer in 40 ticks (2 s at 20
+    /// ticks a second) is stalled.
     fn default() -> Self {
         Self {
             corner_reach: 500,
+            lost_reach: 6000,
             arrive_reach: 100,
             sight_every: 4,
             stall_ticks: 40,
@@ -67,9 +76,10 @@ pub enum Status {
     Arrived,
     /// No progress for `stall_ticks`: a wall, a crowd or too little speed.
     Stalled,
-    /// The corner it is steering for is out of sight and the unit is not near
-    /// the stretch of the route it is on, so the unit has left its route,
-    /// perhaps pushed by the game: ask for a new one.
+    /// The corner it is steering for is out of sight and the unit is further
+    /// than `lost_reach` from the stretch of the route it is on, so the unit
+    /// has left its route, perhaps put elsewhere by the game: ask for a new
+    /// one.
     NeedsRoute,
 }
 
@@ -275,10 +285,11 @@ impl Follow {
     ///    route skips ahead while the point after the next is in
     ///    [`line_of_sight`](NavMesh::line_of_sight), up to four times. If
     ///    the next point is not in sight and the mover is further than
-    ///    `corner_reach` from the stretch of the route it is on, the route
-    ///    [`NeedsRoute`](Status::NeedsRoute). (A unit a few millimetres wide
-    ///    of a leg that grazes a wall cannot see past the wall, and slides
-    ///    along it instead.)
+    ///    `lost_reach` from the stretch of the route it is on, the route
+    ///    [`NeedsRoute`](Status::NeedsRoute). (A unit that is wide of a leg,
+    ///    where the leg grazes a wall, cannot see past the wall, and slides
+    ///    along it, as does one pushed aside by others; if it gets nowhere
+    ///    it is stalled.)
     /// 4. `stall_ticks` ticks without the distance left falling by
     ///    `stall_progress` are [`Stalled`](Status::Stalled).
     pub fn update(
@@ -375,12 +386,12 @@ impl Follow {
         status
     }
 
-    /// Whether the mover, at `here` in micrometres, is within `corner_reach`
+    /// Whether the mover, at `here` in micrometres, is within `lost_reach`
     /// of the stretch of the route it is on: the legs from the last corner it
     /// passed to the point it steers for, which are more than one if it has
     /// skipped corners.
     fn on_route(&self, here: (i64, i64), settings: &FollowSettings) -> bool {
-        let near = i128::from(settings.corner_reach) * 1000;
+        let near = i128::from(settings.lost_reach.max(settings.corner_reach)) * 1000;
         self.points[self.since..=self.next]
             .windows(2)
             .any(|leg| near_leg(here, leg[0], leg[1], near))
@@ -466,6 +477,32 @@ fn apart(here: (i64, i64), to: Point) -> i128 {
     let dx = i128::from(here.0) - i128::from(to.x) * 1000;
     let dy = i128::from(here.1) - i128::from(to.y) * 1000;
     dx * dx + dy * dy
+}
+
+/// What a unit asks for, in a straight line to `target` where it means to
+/// stop: the velocity, which is at top speed, or less where it could not stop
+/// on the point by braking, or more than the distance left in a tick; and how
+/// far there is to go, in millimetres, rounded up and no more than
+/// `u32::MAX`. The velocity is zero if the unit is on the point.
+pub(crate) fn toward(mover: &Mover, limits: &Kinematics, target: Point) -> (Velocity, u32) {
+    let (x, y) = mover.exact();
+    // The differences are below 2^42, so the squares fit.
+    let (dx, dy) = (
+        i64::from(target.x) * 1000 - x,
+        i64::from(target.y) * 1000 - y,
+    );
+    let ahead = (i128::from(dx) * i128::from(dx) + i128::from(dy) * i128::from(dy))
+        .unsigned_abs()
+        .isqrt();
+    let left = u32::try_from(ahead.div_ceil(1000)).unwrap_or(u32::MAX);
+    let Some(heading) = Angle::of(dx, dy) else {
+        return (Velocity::ZERO, left);
+    };
+    let mut speed = u128::from(limits.top_speed).min(ahead);
+    if limits.brake > 0 {
+        speed = speed.min(braking_speed(limits.brake, ahead, 0));
+    }
+    (Velocity::of(heading, speed as u32), left)
 }
 
 /// The greatest speed, in micrometres a tick, from which braking by `brake` a
