@@ -484,12 +484,12 @@ fn eight_units_file_through_a_gap_and_each_ends_on_its_own_spot() {
     }
     // Members steer round each other as they steer round anything, and a
     // member that has arrived gives way like any unit at rest: those that
-    // came after pushed some of the first off their spots, which nothing
-    // brings back. Measured at the tick the group arrived: 2767 mm the
-    // furthest (4.6 units' width), 438, 620, 2025 and 1296 mm the others
-    // that were moved, and the bar is a little above the worst. (With
-    // members left out of each other's avoidance they are 79 mm at the
-    // most, but they overlap, see below.)
+    // came after pushed some of the first off their spots. Measured at the
+    // tick the group arrived: 2767 mm the furthest (4.6 units' width), 438,
+    // 620, 2025 and 1296 mm the others that were moved, and the bar is a
+    // little above the worst. (With members left out of each other's
+    // avoidance they are 79 mm at the most, but they overlap, see below.)
+    // They go back, see the end of this test.
     for (k, &unit) in sent.members.iter().enumerate() {
         let off = dist(run.at(unit), sent.spots[k]);
         assert!(off <= 3000, "unit {unit} is {off} mm from its spot");
@@ -515,6 +515,56 @@ fn eight_units_file_through_a_gap_and_each_ends_on_its_own_spot() {
     assert!(fastest <= slowest, "{fastest}");
     assert!(fastest >= slowest - 1000, "{fastest}");
     assert!(run.units[0].limits.top_speed > slowest);
+
+    // A hundred ticks after the group arrived, with the group gone, the
+    // members that were pushed off their spots have gone back to them, but
+    // two: 3, 3, 0, 1, 102 and 0 mm from the nearest spot for six of the
+    // eight, and 759 and 347 mm for the others, which were held up behind
+    // the members that came before them (the spots are 200 mm apart, edge to
+    // edge, and the way to the two that are left is not wide enough for a
+    // unit). The bar of all eight within 300 mm at that time is missed: it is
+    // met 6 ticks later, and these two get on their spots by swapping homes
+    // with the members next to the empty spots, which are in the way: each
+    // waits a second to be quiet and another to be sure it is held up, and
+    // the unit that is let in and the unit that makes room do the same.
+    run.run(100);
+    let nearest = |run: &Scenario, unit: usize| {
+        sent.spots
+            .iter()
+            .map(|&spot| dist(run.at(unit), spot))
+            .min()
+            .unwrap()
+    };
+    let offs: Vec<i64> = sent
+        .members
+        .iter()
+        .map(|&unit| nearest(&run, unit))
+        .collect();
+    assert!(
+        offs.iter().filter(|&&off| off <= 200).count() >= 6,
+        "{offs:?}"
+    );
+    assert!(offs.iter().all(|&off| off <= 800), "{offs:?}");
+    // Fifty ticks later every member is within 200 mm of a spot (102 mm the
+    // furthest), and no two are on one: the spots are filled. They stay so.
+    run.run(50);
+    for _ in 0..2 {
+        let offs: Vec<i64> = sent
+            .members
+            .iter()
+            .map(|&unit| nearest(&run, unit))
+            .collect();
+        assert!(offs.iter().all(|&off| off <= 200), "{offs:?}");
+        for spot in &sent.spots {
+            let on = sent
+                .members
+                .iter()
+                .filter(|&&unit| dist(run.at(unit), *spot) <= 200)
+                .count();
+            assert_eq!(on, 1, "{on} members on the spot {spot:?}");
+        }
+        run.run(200);
+    }
 }
 
 #[test]
@@ -522,7 +572,8 @@ fn members_in_a_gap_do_not_stay_overlapped_and_are_not_held_up_for_long() {
     // Members steer round each other, so that none of them overlaps another
     // for more than ten ticks running, and the whole group is through and
     // in place by tick 149 (without avoidance among members, by tick 100,
-    // but with overlaps of 559 mm held). The bar on time is a little above.
+    // but with overlaps of 559 mm held). The bar on time is the time that it
+    // takes.
     let (mut run, id) = gap_run();
     run.run_until(400, |run| {
         run.events
@@ -536,7 +587,7 @@ fn members_in_a_gap_do_not_stay_overlapped_and_are_not_held_up_for_long() {
         }
     }
     assert!(worst <= 100.0, "{worst} mm");
-    assert!(run.tick <= 175, "{}", run.tick);
+    assert!(run.tick <= 150, "{}", run.tick);
 }
 
 #[test]
@@ -701,9 +752,12 @@ fn a_member_given_its_own_route_leaves_and_the_rest_still_arrive_as_a_group() {
         let off = dist(crowd.agent(unit).unwrap().at.point, spots[k]);
         if unit != ids[1] {
             // Members that were in place gave way a little to those that
-            // came after them. Measured: 0, 289 and 600 mm, and the bar is a
-            // little above the furthest.
-            assert!(off <= 700, "unit {k} is {off} mm from its spot");
+            // came after them, and those that were more than `home_reach`
+            // (300 mm) from their spots went back once it was quiet.
+            // Measured, 400 ticks after they set out: 0, 289 and 3 mm (the
+            // 289 is within `home_reach`, so it stays). Before units went
+            // home it was 0, 289 and 600 mm.
+            assert!(off <= 300, "unit {k} is {off} mm from its spot");
         } else {
             assert!(off > 5000, "unit 1 is {off} mm from its old spot");
         }
@@ -1047,14 +1101,24 @@ fn two_groups_cross_head_on_and_both_arrive() {
         for (k, &unit) in sent.members.iter().enumerate() {
             // Each was on its spot when it arrived, and the group arrived
             // when the last one did. Members that were in place gave way to
-            // those that came after, as units at rest do, and nothing brings
-            // them back: measured at the tick the second group arrived, 3977
-            // mm the furthest (6.6 units' width), 1697, 1636, 1561 and 1129
-            // mm the next, and the bar is a little above the furthest.
+            // those that came after, as units at rest do: measured at the
+            // tick the second group arrived, 3977 mm the furthest (6.6
+            // units' width), 1697, 1636, 1561 and 1129 mm the next, and the
+            // bar is a little above the furthest. They go back: see below.
             // (With members left out of each other's avoidance, 152 mm the
             // furthest, but they overlapped by up to 205 mm.)
             let off = dist(run.at(unit), sent.spots[k]);
-            assert!(off <= 4500, "unit {unit} is {off} mm from its spot");
+            assert!(off <= 4000, "unit {unit} is {off} mm from its spot");
+        }
+    }
+    // A hundred ticks later, with the groups gone, every one is within 200
+    // mm of its spot: 170 mm the furthest, and 3, 0, 3, 2, 1, 2, 0, 2, 0, 1
+    // and 3 mm the others.
+    run.run(100);
+    for sent in &run.groups.clone() {
+        for (k, &unit) in sent.members.iter().enumerate() {
+            let off = dist(run.at(unit), sent.spots[k]);
+            assert!(off <= 200, "unit {unit} is {off} mm from its spot");
         }
     }
 }

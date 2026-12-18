@@ -172,6 +172,10 @@ struct Crossing {
     /// The most, in millimetres, that any two units stayed overlapped for 11
     /// ticks running.
     sustained: f64,
+    /// How far each unit that arrived was from its goal, in millimetres, when
+    /// the time was up, and 100 ticks later (a further 100 are run, with no
+    /// route given again).
+    off_goal: Vec<(i64, i64)>,
 }
 
 /// 12 crowds of 40 units of `radius` mm, each on a random 20 by 14 m map with
@@ -283,6 +287,20 @@ fn cross_random_maps(
             }
         }
 
+        // Where the units that arrived are 100 ticks on.
+        let arrived: Vec<(usize, i64)> = (0..40)
+            .filter(|&k| run.status(k) == Some(Status::Arrived))
+            .map(|k| (k, dist(run.at(k), goals[k])))
+            .collect();
+        for _ in 0..100 {
+            run.step();
+        }
+        crossing.off_goal.extend(
+            arrived
+                .iter()
+                .map(|&(k, off)| (off, dist(run.at(k), goals[k]))),
+        );
+
         // How far into each other two units stayed for 11 ticks running, at
         // the worst: for every pair, the least overlap over any 11 ticks in
         // a row, and the most of those.
@@ -302,19 +320,32 @@ fn cross_random_maps(
     crossing
 }
 
+/// How many of `offs` are no more than `mm` millimetres.
+fn within(offs: &[i64], mm: i64) -> usize {
+    offs.iter().filter(|&&off| off <= mm).count()
+}
+
+/// The middle of `offs`, rounded up.
+fn median(offs: &[i64]) -> i64 {
+    let mut sorted = offs.to_vec();
+    sorted.sort_unstable();
+    sorted[sorted.len() / 2]
+}
+
 #[test]
 fn crowds_cross_open_ground_and_nearly_every_unit_arrives() {
-    // 480 units on open ground, with no route given again. Measured: 454
-    // arrive, 94.6 per cent, a little short of 95. The 26 that do not are
-    // stalled for good: a unit that gets no 500 mm nearer in 100 ticks is
-    // `Stalled`, and stops, and most of those are held up round a knot of
-    // units at rest that a straight route has no way round. In 21 of the 26
-    // another unit is on their goal, and in 13 of those 21 it is a unit
-    // 1.5 to 5 m from its own goal: 11 that arrived and were pushed aside by
-    // units passing (a unit at rest gives way and does not go back), 2 that
-    // were stalled. Waiting longer before a unit is called stalled gains
-    // little (160 ticks: 458 arrive, 240 ticks: 460), and sending those units
-    // again is what gets them in: the mazes below do.
+    // 480 units on open ground, with no route given again. Measured: 458
+    // arrive, 95.4 per cent, where 454 (94.6) did before units at rest that
+    // were pushed aside went back to their goals when it was quiet. The 22
+    // that do not are stalled for good: a unit that gets no 500 mm nearer in
+    // 100 ticks is `Stalled`, and stops, and most of those are held up round
+    // a knot of units at rest that a straight route has no way round. Of the
+    // 26 before, in 21 another unit was on their goal, and in 13 of those 21
+    // it was a unit 1.5 to 5 m from its own goal: 11 that had arrived and
+    // were pushed aside by units passing, 2 that were stalled. (Waiting
+    // longer before a unit is called stalled gains little: with 160 ticks 458
+    // arrived, with 240 ticks 460; and sending those units again is what gets
+    // them in: the mazes below do.)
     let crossing = cross_random_maps(500, |_| 0, 0, 600);
     assert!(crossing.faults.is_empty(), "{:#?}", crossing.faults);
     assert_eq!(crossing.unfinished, 0);
@@ -328,6 +359,54 @@ fn crowds_cross_open_ground_and_nearly_every_unit_arrives() {
     // And they did not run each other over: nothing like an overlap of 100
     // mm for as much as half a second.
     assert!(crossing.sustained < 20.0, "{} mm", crossing.sustained);
+    // 100 ticks after the time is up, 88.0 per cent of the units that
+    // arrived are within 200 mm of their goals (the median 3 mm, the 90th
+    // per cent 229 mm), and 14 of the 458, 3.1 per cent, are more than a
+    // metre away. Before units went home it was 42.5 per cent within 200 mm,
+    // the median 381 mm.
+    let offs: Vec<i64> = crossing.off_goal.iter().map(|&(_, later)| later).collect();
+    assert_eq!(offs.len(), crossing.arrived);
+    assert!(
+        within(&offs, 200) * 100 >= offs.len() * 85,
+        "{} of {} within 200 mm",
+        within(&offs, 200),
+        offs.len()
+    );
+    assert!(median(&offs) <= 10, "{} mm", median(&offs));
+    assert!(
+        offs.len() - within(&offs, 1000) <= offs.len() * 5 / 100,
+        "{} of {} more than a metre away",
+        offs.len() - within(&offs, 1000),
+        offs.len()
+    );
+}
+
+#[test]
+fn crowds_sent_again_when_stalled_cross_open_ground_and_nearly_all_arrive() {
+    // The same crowds on open ground, with a unit that reports `Stalled` or
+    // `NeedsRoute` sent again up to 5 times. Measured: 474 of 480 arrive,
+    // 98.75 per cent, where 473 did before units went home; 36 routes are
+    // given again.
+    let crossing = cross_random_maps(500, |_| 0, 5, 600);
+    assert!(crossing.faults.is_empty(), "{:#?}", crossing.faults);
+    assert_eq!(crossing.no_route, 0);
+    assert!(
+        crossing.arrived * 1000 >= 480 * 985,
+        "{} arrived of 480: {:#?}",
+        crossing.arrived,
+        crossing.lost
+    );
+    assert!(crossing.sustained < 50.0, "{} mm", crossing.sustained);
+    // 85.2 per cent are within 200 mm of their goals 100 ticks after the time
+    // is up (the median 14 mm).
+    let offs: Vec<i64> = crossing.off_goal.iter().map(|&(_, later)| later).collect();
+    assert!(
+        within(&offs, 200) * 100 >= offs.len() * 80,
+        "{} of {} within 200 mm",
+        within(&offs, 200),
+        offs.len()
+    );
+    assert!(median(&offs) <= 50, "{} mm", median(&offs));
 }
 
 #[test]
@@ -424,6 +503,14 @@ struct GroupsCrossing {
     /// tick their group arrived: each had arrived, and been pushed aside
     /// since by units passing, or by the members that came after it.
     off_when_done: Vec<String>,
+    /// How far each member of a group that arrived was from the nearest spot
+    /// of its group 100 ticks after the group arrived, in millimetres: not
+    /// its own, for members that swapped homes stand on each other's. 300
+    /// more ticks are run after the time is up, with no route given again,
+    /// for the groups that arrived late.
+    settled: Vec<i64>,
+    /// The same 300 ticks after the group arrived.
+    settled_later: Vec<i64>,
     /// The most, in millimetres, that two units of one group stayed
     /// overlapped for 11 ticks running.
     sustained_mates: f64,
@@ -558,23 +645,6 @@ fn groups_cross_random_maps(
             }
         }
 
-        // The members of a group that arrived, and how far each was from its
-        // spot in the tick that said so.
-        for &(tick, event) in &run.events {
-            let Event::GroupArrived(id) = event else {
-                continue;
-            };
-            crossing.groups_arrived += 1;
-            let sent = run.groups.iter().find(|sent| sent.id == id).unwrap();
-            for (k, &unit) in sent.members.iter().enumerate() {
-                let off = dist(run.trace[tick as usize][unit].at.point, sent.spots[k]);
-                if off > 100 {
-                    crossing.off_when_done.push(format!(
-                        "seed {seed}: unit {unit} is {off} mm off its spot at tick {tick}"
-                    ));
-                }
-            }
-        }
         for (g, goal) in goals.iter().enumerate() {
             let Some(goal) = *goal else {
                 continue;
@@ -592,6 +662,38 @@ fn groups_cross_random_maps(
                 crossing.lost.push(format!(
                     "seed {seed}: unit {k} {status:?} at {at:?}, goal {goal:?}, given a route {given} times"
                 ));
+            }
+        }
+
+        // Run on for the time that the group bar measures after.
+        for _ in 0..300 {
+            run.step();
+        }
+
+        // The members of a group that arrived, and how far each was from its
+        // spot in the tick that said so, and 100 ticks later.
+        for &(tick, event) in &run.events {
+            let Event::GroupArrived(id) = event else {
+                continue;
+            };
+            if tick >= u64::from(ticks) {
+                continue;
+            }
+            crossing.groups_arrived += 1;
+            let sent = run.groups.iter().find(|sent| sent.id == id).unwrap();
+            for (k, &unit) in sent.members.iter().enumerate() {
+                let off = dist(run.trace[tick as usize][unit].at.point, sent.spots[k]);
+                if off > 100 {
+                    crossing.off_when_done.push(format!(
+                        "seed {seed}: unit {unit} is {off} mm off its spot at tick {tick}"
+                    ));
+                }
+                let nearest = |ticks: usize| {
+                    let at = run.trace[tick as usize + ticks][unit].at.point;
+                    sent.spots.iter().map(|&spot| dist(at, spot)).min().unwrap()
+                };
+                crossing.settled.push(nearest(100));
+                crossing.settled_later.push(nearest(300));
             }
         }
 
@@ -639,11 +741,12 @@ fn kept_apart(crossing: &GroupsCrossing, most: f64) {
 #[test]
 fn groups_cross_open_ground_and_arrive_as_well_as_the_same_units_sent_one_by_one() {
     // 48 groups of 10 on open ground, with no route given again. Measured:
-    // 359 of the 480 units arrive, 74.8 per cent, and 5 of the groups arrive
-    // whole; the same units sent to the same spots one by one, 348. (Stage 2's
-    // units, each to a goal of its own, do 94.6: here ten units go to one
-    // place with spots 1.1 m apart for units 1 m across, and 4 groups cross.)
-    // The 121 that do not are `Stalled`, in the crowd at the goal.
+    // 360 of the 480 units arrive, 75.0 per cent, and 5 of the groups arrive
+    // whole; the same units sent to the same spots one by one, 354. (Before
+    // units went home it was 359 and 348. Stage 2's units, each to a goal of
+    // its own, do 95.4: here ten units go to one place with spots 1.1 m apart
+    // for units 1 m across, and 4 groups cross.) The 120 that do not are
+    // `Stalled`, in the crowd at the goal.
     let groups = groups_cross_random_maps(500, |_| 0, 0, 600, false);
     let singly = groups_cross_random_maps(500, |_| 0, 0, 600, true);
     assert_eq!((groups.not_sent, singly.not_sent), (0, 0));
@@ -656,21 +759,65 @@ fn groups_cross_open_ground_and_arrive_as_well_as_the_same_units_sent_one_by_one
         groups.lost
     );
     assert!(groups.groups_arrived >= 5, "{}", groups.groups_arrived);
-    // Members steer round each other and round the rest: measured 0 mm for
-    // two of a group and 2 for two of different groups; singly, 2.
+    // Members steer round each other and round the rest: measured 1 mm for
+    // two of a group and 2 for two of different groups.
     kept_apart(&groups, 100.0);
+    // 100 ticks after a group arrived, 41 of the 50 members of the 5 groups
+    // that arrive whole (82 per cent) are within 200 mm of the nearest spot
+    // of their group, the median being 3 mm, and 6 are more than a metre
+    // away, the furthest 2.4 m. (The nearest, not their own: members that
+    // swap homes end on each other's spots. Before units went home, 9 of
+    // the 50 were within 200 mm of their own, the median 1634 mm, and 34
+    // were more than a metre away.) The bar of 90 per cent within 200 mm and
+    // none beyond a metre at 100 ticks is not met. A member that is held up
+    // behind others in place (the spots are 100 mm apart, edge to edge) is
+    // let in by a swap of homes with a mate, but each step takes about 50
+    // ticks: a second to be quiet, a second to see that it is held up, and
+    // the walk, and a hole is passed out through two or three mates.
+    // 300 ticks after, which is the bar met, 48 of the 50 are within 200
+    // mm, all 50 are within 300 mm, and the furthest is 278 mm off.
+    let settled = &groups.settled;
+    assert_eq!(settled.len(), 10 * groups.groups_arrived);
+    assert!(
+        within(settled, 200) * 100 >= settled.len() * 75,
+        "{} of {} within 200 mm",
+        within(settled, 200),
+        settled.len()
+    );
+    assert!(median(settled) <= 10, "{} mm", median(settled));
+    assert!(
+        settled.len() - within(settled, 1000) <= settled.len() * 20 / 100,
+        "{} of {} more than a metre away",
+        settled.len() - within(settled, 1000),
+        settled.len()
+    );
+    let later = &groups.settled_later;
+    assert_eq!(later.len(), settled.len());
+    assert!(
+        within(later, 200) * 100 >= later.len() * 90,
+        "{} of {} within 200 mm 300 ticks after",
+        within(later, 200),
+        later.len()
+    );
+    assert!(
+        within(later, 1000) == later.len(),
+        "{} of {} more than a metre away 300 ticks after",
+        later.len() - within(later, 1000),
+        later.len()
+    );
 }
 
 #[test]
 fn groups_given_new_routes_to_their_spots_arrive_as_well_as_the_same_units_sent_one_by_one() {
     // The same, with a member that says `Stalled` or `NeedsRoute` given a
-    // route from where it is to its own spot, up to 5 times. Measured: 441
-    // of 480 arrive, 91.9 per cent, and 29 of the groups arrive whole; one by
-    // one, 439, and no better than 91.5 per cent by the same rule. Of the 39
+    // route from where it is to its own spot, up to 5 times. Measured: 437
+    // of 480 arrive, 91.0 per cent, and 25 of the groups arrive whole; one by
+    // one, 437. (Before units went home, 441 and 29, and 439; with swaps of
+    // homes while a group is still walking, 433 and 20 to 24.) Of the 43
     // still on their way when the time is up, most are held up in the crowd
     // at the goal. 94 per cent is not reached by either: it is stage 2's
-    // figure for units that go to a goal each. The 94 per cent mark is met
-    // with spots 2 m apart, at 454 and 451.
+    // figure for units that go to a goal each. The 94 per cent mark was met
+    // with spots 2 m apart, at 454 and 451, before units went home.
     let groups = groups_cross_random_maps(500, |_| 0, 5, 600, false);
     let singly = groups_cross_random_maps(500, |_| 0, 5, 600, true);
     assert_eq!((groups.not_sent, singly.not_sent), (0, 0));
@@ -682,8 +829,35 @@ fn groups_given_new_routes_to_their_spots_arrive_as_well_as_the_same_units_sent_
         groups.lost
     );
     assert!(groups.groups_arrived >= 25, "{}", groups.groups_arrived);
-    // Measured 1 and 2 mm; singly, 13.
+    // Measured 4 and 3 mm; singly, 13.
     kept_apart(&groups, 100.0);
+    // 100 ticks after a group arrived, 139 of the 250 members of the 25 that
+    // arrive whole (55.6 per cent) are within 200 mm of the nearest spot of
+    // their group, the median being 93 mm, and 81 (32 per cent) are more than
+    // a metre away; 300 ticks after, 72.8 per cent are within 200 mm, the
+    // median is 3 mm, and 45 are more than a metre away. Before units went
+    // home, 13.4 per cent were within 200 mm of their own spots at 100 ticks
+    // and the median was 2055 mm. Many of these groups are still being given
+    // routes when the time is up, and a member goes back only when no unit on
+    // its way is within 4 m of it, so more of them wait than in the groups
+    // above; and a member of a group that has not arrived does not swap homes.
+    let settled = &groups.settled;
+    assert_eq!(settled.len(), 10 * groups.groups_arrived);
+    assert!(
+        within(settled, 200) * 100 >= settled.len() * 48,
+        "{} of {} within 200 mm",
+        within(settled, 200),
+        settled.len()
+    );
+    assert!(median(settled) <= 250, "{} mm", median(settled));
+    let later = &groups.settled_later;
+    assert_eq!(later.len(), settled.len());
+    assert!(
+        within(later, 200) * 100 >= later.len() * 65,
+        "{} of {} within 200 mm 300 ticks after",
+        within(later, 200),
+        later.len()
+    );
 }
 
 #[test]
@@ -692,12 +866,13 @@ fn groups_one_gap_wide_given_new_routes_to_their_spots_reach_them_through_random
     // units the width of one cell, and a member given a route to its spot
     // when it says `Stalled` or `NeedsRoute`, up to 5 times. 10 of the 48
     // groups cannot be sent: there is no route to the goal, or no room for
-    // 10 spots in sight of it. Of the other 380 units 182 arrive, 48 per
-    // cent, against 214 of the same units sent one by one and 283 for stage
-    // 2's units, each to a goal. A group goes at its slowest member's speed,
-    // and ten units that go the same way through a lane one wide shut it for
-    // the others; and no group arrives whole. 150 are still on their way
-    // when the time is up.
+    // 10 spots in sight of it. Of the other 380 units 186 arrive, 49 per
+    // cent, against 208 of the same units sent one by one and 284 for stage
+    // 2's units, each to a goal. (Before units went home: 182, 214 and 283.)
+    // A group goes at its slowest member's speed, and ten units that go the
+    // same way through a lane one wide shut it for the others; and no group
+    // arrives whole, so there are no members to measure at their spots. 146
+    // are still on their way when the time is up.
     let groups = groups_cross_random_maps(500, |seed| 8 + seed as usize, 5, 600, false);
     let singly = groups_cross_random_maps(500, |seed| 8 + seed as usize, 5, 600, true);
     assert_eq!((groups.not_sent, singly.not_sent), (10, 10));
@@ -715,17 +890,20 @@ fn groups_one_gap_wide_given_new_routes_to_their_spots_reach_them_through_random
         singly.arrived
     );
     assert!(groups.regrouped > 300, "{}", groups.regrouped);
-    // In a lane one unit wide units that cannot pass overlap: measured 30 mm
-    // for two of a group and 21 for two of different groups; singly, 87.
+    // In a lane one unit wide units that cannot pass overlap: measured 65 mm
+    // for two of a group and 21 for two of different groups; singly, 87 (it
+    // was 30 and 21 before units went home: a unit that is pushed into a gap
+    // and goes back to its place is one more that meets the others head on).
     kept_apart(&groups, 100.0);
 }
 
 #[test]
 fn groups_half_a_gap_wide_given_new_routes_to_their_spots_mostly_arrive_through_random_mazes() {
     // The same with units half as wide, which two can pass in a gap one cell
-    // wide. Of the 440 units sent 321 arrive, 73 per cent, against 336 of
-    // the same units sent one by one and 372 of 380 for stage 2's, and 10 of
-    // the groups arrive whole. 51 are still on their way when the time is up.
+    // wide. Of the 440 units sent 322 arrive, 73 per cent, against 333 of
+    // the same units sent one by one and 372 of 380 for stage 2's, and 8 of
+    // the groups arrive whole. (Before units went home: 321, 336 and 10.) 50
+    // are still on their way when the time is up.
     let groups = groups_cross_random_maps(250, |seed| 8 + seed as usize, 5, 600, false);
     let singly = groups_cross_random_maps(250, |seed| 8 + seed as usize, 5, 600, true);
     assert_eq!((groups.not_sent, singly.not_sent), (4, 4));
@@ -746,4 +924,28 @@ fn groups_half_a_gap_wide_given_new_routes_to_their_spots_mostly_arrive_through_
     // Measured 69 mm for two of a group and 82 for two of different groups,
     // in gaps that two units cannot quite pass in; singly, 279.
     kept_apart(&groups, 100.0);
+    // 100 ticks after a group arrived, 30 of the 80 members of the 8 that
+    // arrive whole (37.5 per cent) are within 200 mm of the nearest spot of
+    // their group, the median being 826 mm, and 36 are more than a metre away;
+    // 300 ticks after, 45.0 per cent, the median 252 mm, and 32 more than a
+    // metre. Before units went home it was 14 per cent and 1655 mm. These are
+    // the worst of the groups: the gaps are one unit wide, and a member goes
+    // back only in a straight line, with no unit on its way within 4 m of it
+    // for a second. (Why these stay away was not measured.)
+    let settled = &groups.settled;
+    assert_eq!(settled.len(), 10 * groups.groups_arrived);
+    assert!(
+        within(settled, 200) * 100 >= settled.len() * 30,
+        "{} of {} within 200 mm",
+        within(settled, 200),
+        settled.len()
+    );
+    let later = &groups.settled_later;
+    assert_eq!(later.len(), settled.len());
+    assert!(
+        within(later, 200) * 100 >= later.len() * 40,
+        "{} of {} within 200 mm 300 ticks after",
+        within(later, 200),
+        later.len()
+    );
 }

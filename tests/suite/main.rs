@@ -13,6 +13,7 @@ mod determinism;
 mod following;
 mod generation;
 mod groups;
+mod homing;
 mod lookup;
 mod motion;
 mod obstacles;

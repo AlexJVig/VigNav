@@ -182,10 +182,21 @@
 //! assert!(events.contains(&Event::GroupArrived(group)));
 //! // Every member reached its spot. Members steer round each other, and one
 //! // that is in place gives way, as a unit at rest does, to those that come
-//! // after it: when the last one arrives the others are near their spots,
-//! // here within 3.4 m, and not always on them.
-//! for (&id, spot) in units.iter().zip(&mine) {
-//!     assert!(dist(crowd.agent(id).unwrap().at.point, spot.point) <= 3_500);
+//! // after it, so when the last one arrives some are off their spots, here
+//! // by up to 3.3 m. A unit at rest more than 300 mm from where it belongs
+//! // goes back once it is quiet, round the others, and says nothing; and a
+//! // member that cannot get to its spot, which a mate has closed in, swaps
+//! // with a mate next to it. By 200 ticks later (10 s) every spot has a
+//! // member within 200 mm of it, though not always the one it was given.
+//! for _ in 0..200 {
+//!     crowd.tick(&[&mesh], &mut events);
+//! }
+//! for spot in &mine {
+//!     let near = units
+//!         .iter()
+//!         .filter(|&&id| dist(crowd.agent(id).unwrap().at.point, spot.point) <= 200)
+//!         .count();
+//!     assert_eq!(near, 1);
 //! }
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```

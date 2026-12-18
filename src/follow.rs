@@ -479,6 +479,32 @@ fn apart(here: (i64, i64), to: Point) -> i128 {
     dx * dx + dy * dy
 }
 
+/// What a unit asks for, in a straight line to `target` where it means to
+/// stop: the velocity, which is at top speed, or less where it could not stop
+/// on the point by braking, or more than the distance left in a tick; and how
+/// far there is to go, in millimetres, rounded up and no more than
+/// `u32::MAX`. The velocity is zero if the unit is on the point.
+pub(crate) fn toward(mover: &Mover, limits: &Kinematics, target: Point) -> (Velocity, u32) {
+    let (x, y) = mover.exact();
+    // The differences are below 2^42, so the squares fit.
+    let (dx, dy) = (
+        i64::from(target.x) * 1000 - x,
+        i64::from(target.y) * 1000 - y,
+    );
+    let ahead = (i128::from(dx) * i128::from(dx) + i128::from(dy) * i128::from(dy))
+        .unsigned_abs()
+        .isqrt();
+    let left = u32::try_from(ahead.div_ceil(1000)).unwrap_or(u32::MAX);
+    let Some(heading) = Angle::of(dx, dy) else {
+        return (Velocity::ZERO, left);
+    };
+    let mut speed = u128::from(limits.top_speed).min(ahead);
+    if limits.brake > 0 {
+        speed = speed.min(braking_speed(limits.brake, ahead, 0));
+    }
+    (Velocity::of(heading, speed as u32), left)
+}
+
 /// The greatest speed, in micrometres a tick, from which braking by `brake` a
 /// tick slows to `then` within `left` micrometres.
 ///

@@ -377,8 +377,11 @@ fn record_crowd(answers: &mut Answers, crowd: &Crowd, events: &[Event]) {
 
 /// The fingerprint of the steering answers above, with the maps at the
 /// origin. Like the others, it must come out the same on every platform and
-/// changes only when the crowd is meant to behave differently.
-const RECORDED_STEERING: u64 = 0x667b_2822_08ea_a7bd;
+/// changes only when the crowd is meant to behave differently. It changed
+/// when units at rest went back home (0x667b_2822_08ea_a7bd before): a unit
+/// that is pushed more than 300 mm from where it was added or arrived walks
+/// back once no unit on its way has been within 4 m of it for a second.
+const RECORDED_STEERING: u64 = 0xd6d7_506c_2dc7_899d;
 
 #[test]
 fn steering_matches_the_recorded_fingerprint() {
@@ -563,8 +566,16 @@ fn group_answers(origin: Point) -> (Answers, [usize; 5]) {
 
 /// The fingerprint of the group answers above, with the maps at the origin.
 /// Like the others, it must come out the same on every platform and changes
-/// only when spots, assignments or groups are meant to behave differently.
-const RECORDED_GROUPS: u64 = 0x364f_07b2_72ea_e27b;
+/// only when spots, assignments or groups are meant to behave differently. It
+/// changed when units at rest went back home (0x364f_07b2_72ea_e27b before):
+/// members that arrived and were pushed off their spots go back to them, and a
+/// member that is going back does not take the push of one that is in place.
+/// It changed again when members of a group, once it was gone, began to swap
+/// homes with mates that were in the way (0x0703_ee7a_5133_b41d before): a
+/// member that cannot get to its spot takes the spot of a mate nearer to it,
+/// and the mate goes to its spot, so the spots are filled. The steering
+/// fingerprint did not change, for nothing there is sent as a group.
+const RECORDED_GROUPS: u64 = 0x7fc3_994e_793d_3da1;
 
 #[test]
 fn groups_match_the_recorded_fingerprint() {
