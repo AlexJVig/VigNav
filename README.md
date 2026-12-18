@@ -504,11 +504,14 @@ let group = crowd.move_group(&[&mesh], &units, route, &mine).unwrap();
   `Stalled`. Plan a unit's route from its own `Location` with
   `find_path_between`, and for a goal it may not reach, find the point with
   `nearest_reachable` first. A `Location` does not tell two sides apart inside
-  one polygon. Where two obstacles on one polygon meet at a point, a unit on
-  that point is taken to be on one side of them, the same one wherever it
-  came from. `line_of_sight` does not pass between the two obstacles, but
-  `move_along` does in one direction: a unit that comes to the point from the
-  other side slides on along the wall beyond it.
+  one polygon. Where two obstacles on one polygon meet at a point, the point
+  reads as one side of them only: a unit that a game places exactly on it is
+  taken to be on that side, whichever side the game meant. Nothing passes
+  between the two obstacles: `line_of_sight` does not, and a move
+  (`move_along`, or a step or a push of a `Mover`) never ends on a point that
+  reads as another side. A unit that comes to the point from the other side
+  ends beside it, on the nearest whole millimetre of its own ground within
+  2 mm, or stays where the move began if there is none.
 - **Shortest paths.** A route is straight whenever a straight walk is clear.
   Otherwise it is the shortest one through the ground A* picked, with any
   corner dropped that the corner before it can see past. That is good, but
@@ -697,7 +700,7 @@ The suite lives in `tests/suite/`, one module per flow:
 | `obstacles` | Laying, lifting and routing round obstacles of both kinds |
 | `sight` | Straight-line tests, and ground that overlaps |
 | `corners` | The walls at each corner of a route: worked out by hand on an L, a building passed on each hand, ground to be avoided and a winding corridor; ground that overlaps; routes that are stale or nonsense; and on random maps, the walls against `walls_near`, the hand of each wall worked out again, and the same answers when a map is built twice or moved |
-| `motion` | Angles, limits, `cast`, `move_along`, `walls_near` and `Mover`, with known answers and on random maps |
+| `motion` | Angles, limits, `cast`, `move_along`, `walls_near` and `Mover`, with known answers and on random maps; and two obstacles that meet at a point, which no move passes: a move through the point, a move to it and a slide along a wall into it, a `Mover` driven at it and one pushed at it, obstacles at an angle, a point in the middle of an edge of the ground, two polygons that touch at a corner, and random grids of blocks laid corner to corner, where no move ends further off by route than it is long |
 | `following` | One unit on a route: a run worked out by hand, corners, a unit put off its route, a stuck unit, a heavy one, units on overlapping surfaces, and a route that is cut: a unit put behind a wall that goes on as it did, a first leg that cannot be walked, a wall laid across the leg in front of a unit, across a later leg, between its anchor and the goal, behind it and while it is out of sight, an obstacle laid elsewhere, and the same run when a map is moved or a unit copied; and a unit on the corner where two walls meet, which a route planned by its point leaves stalled and one planned from its own place takes round |
 | `avoidance` | Crowds: units passing head on, a gap one unit wide, eight swapping places, heavy against light, a unit at rest that gives way and one that holds its place, a goal that touches a unit at rest, separation, a wall laid in front of a unit, and routes given in a different order |
 | `random` | Random maps, checked against independent searches, units that follow routes across them, units put out of sight of their corner, and crowds and groups that cross open ground and mazes, with and without sending a stalled unit again |

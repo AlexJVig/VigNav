@@ -29,6 +29,28 @@ use crate::mesh::{CONVEX_SLACK, Location, NavMesh, PolyId};
 /// The most pieces [`NavMesh::walls_near`] looks at.
 const WALL_PIECES: usize = 256;
 
+/// The most pieces a unit's piece is joined to, near a point, that the check
+/// for its own side looks at.
+const SIDE_PIECES: usize = 32;
+
+/// The offsets, in millimetres, within 2 mm of a point, nearest first, then
+/// the lower y, then the lower x: where a move ends instead of on a point that
+/// reads as another side.
+const BESIDE: [(Coord, Coord); 12] = [
+    (0, -1),
+    (-1, 0),
+    (1, 0),
+    (0, 1),
+    (-1, -1),
+    (1, -1),
+    (-1, 1),
+    (1, 1),
+    (0, -2),
+    (-2, 0),
+    (2, 0),
+    (0, 2),
+];
+
 /// The lists [`NavMesh::walls_near_into`] works in, kept between calls so that
 /// a call allocates nothing once they have grown to the size it needs.
 #[derive(Default)]
@@ -152,6 +174,9 @@ pub struct Hit {
 /// Where a walk stopped, before the point is rounded to a millimetre.
 struct Blocked {
     poly: PolyId,
+    /// The piece the walk stopped on, which `poly` is the polygon of. `None`
+    /// if the walk could not start.
+    node: Option<Node>,
     /// The line the walk was along.
     line: (Point, Point),
     /// How far along it the walk got, as the fraction `along / whole`, from 0
@@ -166,6 +191,7 @@ impl Blocked {
     fn stay(from: Location) -> Self {
         Self {
             poly: from.poly,
+            node: None,
             line: (from.point, from.point),
             along: 0,
             whole: 1,
@@ -203,7 +229,9 @@ enum Ended {
     Free,
     /// A wall stopped it and it slid along the wall to the end of the slide.
     Slid { wall: (Point, Point) },
-    /// A wall stopped it and it got no further, or the slide was stopped too.
+    /// A wall stopped it and it got no further, or the slide was stopped too,
+    /// or its end was a point that reads as another side and it ended beside
+    /// that point instead, or stayed where it started.
     Held,
 }
 
@@ -227,7 +255,9 @@ impl NavMesh {
     /// given up as it is for [`line_of_sight`](NavMesh::line_of_sight), and
     /// stops where those pieces end.
     pub fn cast(&self, from: Location, to: Point) -> Result<Location, Hit> {
-        self.walk_to(from, to).map_err(Blocked::into_hit)
+        self.walk_to(from, to)
+            .map(|(at, _)| at)
+            .map_err(Blocked::into_hit)
     }
 
     /// Moves a unit from `from` toward `to`, sliding along a wall in the way.
@@ -236,13 +266,28 @@ impl NavMesh {
     /// `to`. If a wall stops it, what is left of the move is projected onto
     /// the wall and the unit casts along the wall from where it stopped; the
     /// place that ends is the result. A unit that walks straight into a wall
-    /// stops at it, and one that meets a corner stops in the corner. A unit
-    /// that is not on the ground stays where it is.
+    /// stops at it, and one that meets a corner stops in the corner, except at
+    /// a point where two obstacles meet (below). A unit that is not on the
+    /// ground stays where it is.
     ///
     /// The stop and the slide are each rounded to the millimetre, on the
     /// ground side of the wall, so the unit is never further from `from` than
     /// `to` is, by more than 2 mm of rounding, and is always on the ground to
-    /// within 2 mm.
+    /// within 2 mm. A move that ends beside a point, as below, can be 2 mm
+    /// further again.
+    ///
+    /// A move never ends on a point that reads as another side. Two obstacles
+    /// that meet at a point leave two pieces of ground that touch only there,
+    /// and a [`Location`] does not say which of them a unit is on: the point
+    /// reads as the first piece that holds it. A unit that comes to the point
+    /// on that piece stops on it, as in any corner. A unit that comes to it
+    /// on the other piece ends beside it instead: on the nearest whole
+    /// millimetre within 2 mm that is on its own piece and reads as that
+    /// piece (of two as near, the one with the lower y, then the lower x), or
+    /// where the move started if there is none. Such a move counts as one
+    /// that a wall stopped. A unit that a game places exactly on the point
+    /// reads as the first piece too, whichever side the game meant (see
+    /// [`Mover::place`]).
     ///
     /// [`cast`]: NavMesh::cast
     pub fn move_along(&self, from: Location, to: Point) -> Location {
@@ -252,13 +297,15 @@ impl NavMesh {
     /// [`move_along`](NavMesh::move_along), and how the move ended.
     fn move_core(&self, from: Location, to: Point) -> (Location, Ended) {
         let blocked = match self.walk_to(from, to) {
-            Ok(there) => return (there, Ended::Free),
+            // A unit that did not move is not looked at again.
+            Ok((there, _)) if from.point == to => return (there, Ended::Free),
+            Ok((there, node)) => return self.ended(from, there, node, Ended::Free),
             Err(blocked) => blocked,
         };
         let (a, b) = blocked.wall;
-        if a == b {
+        let Some(stop_node) = blocked.node.filter(|_| a != b) else {
             return (blocked.into_hit().at, Ended::Held);
-        }
+        };
 
         // Stop at the wall, on the ground side of it: the pieces on its far
         // stretches are only reachable by a line that starts and ends there.
@@ -281,6 +328,12 @@ impl NavMesh {
             point: stopped,
         };
 
+        // The piece the stop reads as, and whether that is the side the walk
+        // stopped on: at a point where two obstacles meet it may not be.
+        let read = self.piece_in(here.poly.index(), stopped);
+        let own =
+            read.is_none_or(|read| read == stop_node || self.joined_near(read, stop_node, stopped));
+
         // Slide: the rest of the move, projected onto the wall.
         let (wx, wy) = (
             i128::from(b.x) - i128::from(a.x),
@@ -297,12 +350,101 @@ impl NavMesh {
             length_squared,
             on_ground,
         ) else {
-            return (here, Ended::Held);
+            if own {
+                return (here, Ended::Held);
+            }
+            return self.held_beside(from, here, stop_node);
         };
-        match self.walk_to(here, slide) {
-            Ok(there) => (there, Ended::Slid { wall: (a, b) }),
-            Err(second) => (second.into_hit().at, Ended::Held),
+        // From the piece the stop reads as, unless that is another side: then
+        // from the piece the first walk stopped on.
+        let walked = match read {
+            None => Err(Blocked::stay(here)),
+            Some(read) => self.walk_from(if own { read } else { stop_node }, here, slide),
+        };
+        match walked {
+            Ok((there, node)) => self.ended(from, there, node, Ended::Slid { wall: (a, b) }),
+            Err(second) => {
+                let node = second.node.unwrap_or(stop_node);
+                self.ended(from, second.into_hit().at, node, Ended::Held)
+            }
         }
+    }
+
+    /// `end`, a place on the piece `node`, if it reads as `node`'s own side
+    /// (see [`own_side`](NavMesh::own_side)); if not, the place beside it
+    /// that [`held_beside`](NavMesh::held_beside) gives.
+    fn ended(&self, from: Location, end: Location, node: Node, how: Ended) -> (Location, Ended) {
+        if self.own_side(node, end.point) {
+            (end, how)
+        } else {
+            self.held_beside(from, end, node)
+        }
+    }
+
+    /// Where a move ends instead of on `end`, a place on the piece `node`
+    /// that reads as another side: the first place within 2 mm of it, in the
+    /// order of [`BESIDE`], that is on `node` and reads as its own side, or
+    /// `from` if there is none. Either way the move is held.
+    fn held_beside(&self, from: Location, end: Location, node: Node) -> (Location, Ended) {
+        let piece = self.live.piece(node);
+        let beside = BESIDE.iter().find_map(|&(dx, dy)| {
+            let point = Point::new(end.point.x + dx, end.point.y + dy);
+            (piece.contains(point) && self.own_side(node, point)).then_some(point)
+        });
+        match beside {
+            Some(point) => (
+                Location {
+                    poly: PolyId(node.0),
+                    point,
+                },
+                Ended::Held,
+            ),
+            None => (from, Ended::Held),
+        }
+    }
+
+    /// Whether a unit on the piece `node` that is at `p` is read as on `node`'s
+    /// own side. A [`Location`] is a polygon and a point, so `p` is read as
+    /// the first piece of the polygon that holds it. That is `node`'s own
+    /// side if it is `node`, or a piece joined to `node` by openings that
+    /// each pass within [`CONVEX_SLACK`] of `p`; and if no piece holds `p`
+    /// the move is taken as it is. A polygon in one piece has no other side,
+    /// so it is answered without a lookup.
+    fn own_side(&self, node: Node, p: Point) -> bool {
+        // A polygon in one piece has no other side to read.
+        if self.live.pieces[node.0 as usize].len() == 1 {
+            return true;
+        }
+        match self.piece_in(node.0 as usize, p) {
+            None => true,
+            Some(read) => read == node || self.joined_near(read, node, p),
+        }
+    }
+
+    /// Whether `to` can be reached from `from` through openings that each
+    /// pass within [`CONVEX_SLACK`] of `p`, over pieces of any polygon. The
+    /// search is breadth first, in link order, and looks at no more than
+    /// `SIDE_PIECES` pieces: beyond that, none are added.
+    fn joined_near(&self, from: Node, to: Node, p: Point) -> bool {
+        let mut seen = [from; SIDE_PIECES];
+        let (mut head, mut len) = (0, 1);
+        while head < len {
+            let piece = self.live.piece(seen[head]);
+            head += 1;
+            for link in &piece.links {
+                if !near_segment(link.from, link.until, p, i128::from(CONVEX_SLACK)) {
+                    continue;
+                }
+                if link.to == to {
+                    return true;
+                }
+                if len < SIDE_PIECES && !seen[..len].contains(&link.to) {
+                    seen[len] = link.to;
+                    len += 1;
+                }
+            }
+        }
+        false
     }
 
     /// The stretches of wall within `reach` millimetres of `at`, each from
@@ -359,25 +501,41 @@ impl NavMesh {
     }
 
     /// The straight walk of [`cast`](NavMesh::cast), with the stop not yet
-    /// rounded.
-    fn walk_to(&self, from: Location, to: Point) -> Result<Location, Blocked> {
+    /// rounded, and the piece it arrived or stopped on.
+    fn walk_to(&self, from: Location, to: Point) -> Result<(Location, Node), Blocked> {
         let Some(root) = self.piece_in(from.poly.index(), from.point) else {
             return Err(Blocked::stay(from));
         };
+        self.walk_from(root, from, to)
+    }
+
+    /// [`walk_to`](NavMesh::walk_to), starting on the piece `root` instead of
+    /// the piece `from` reads as. `from` is on `root` or within rounding of
+    /// it.
+    fn walk_from(
+        &self,
+        root: Node,
+        from: Location,
+        to: Point,
+    ) -> Result<(Location, Node), Blocked> {
         if !to.in_range() {
             return Err(Blocked::stay(from));
         }
         if from.point == to {
-            return Ok(Location {
+            let at = Location {
                 poly: from.poly,
                 point: to,
-            });
+            };
+            return Ok((at, root));
         }
         self.straight_walk(root, from.point, to, |end, trail| match end {
-            Some(node) => Ok(Location {
-                poly: PolyId(node.0),
-                point: to,
-            }),
+            Some(node) => {
+                let at = Location {
+                    poly: PolyId(node.0),
+                    point: to,
+                };
+                Ok((at, node))
+            }
             None => self.furthest(trail, from, to),
         })
     }
@@ -399,7 +557,7 @@ impl NavMesh {
         trail: &[(Node, u32)],
         from: Location,
         to: Point,
-    ) -> Result<Location, Blocked> {
+    ) -> Result<(Location, Node), Blocked> {
         // The best so far: the piece, the fraction and the edge.
         let mut best: Option<(Node, i128, i128, usize)> = None;
         for &(node, _) in trail {
@@ -437,11 +595,12 @@ impl NavMesh {
         };
         let poly = PolyId(node.0);
         if along == whole {
-            return Ok(Location { poly, point: to });
+            return Ok((Location { poly, point: to }, node));
         }
         let corners = &self.live.piece(node).corners;
         Err(Blocked {
             poly,
+            node: Some(node),
             line: (from.point, to),
             along,
             whole,
@@ -638,6 +797,10 @@ impl Mover {
 
     /// Puts the mover somewhere else: the game moved it by its own rules.
     /// The remainder is dropped; speed, heading and velocity stay.
+    ///
+    /// A unit placed exactly on a point where two obstacles meet is read as
+    /// the first piece of ground that holds the point, whichever side the
+    /// game meant (see [`NavMesh::move_along`]).
     pub fn place(&mut self, at: Location) {
         self.at = at;
         self.rest = (0, 0);
@@ -659,7 +822,10 @@ impl Mover {
     /// is kept. If a wall stops it and it slides, the part of the remainder
     /// along the wall is kept, so that a unit that meets a wall nearly head
     /// on still creeps along it, a fraction of a millimetre a tick. If a
-    /// wall stops it and it gets no further, the remainder is dropped.
+    /// wall stops it and it gets no further, the remainder is dropped. It is
+    /// dropped too where the move ends beside a point where two obstacles
+    /// meet, which the unit came to from the side the point does not read as
+    /// (see [`NavMesh::move_along`]).
     ///
     /// A mover that is not on the ground does not move, and its velocity
     /// becomes zero.
@@ -713,9 +879,10 @@ impl Mover {
     /// what is left of it along the wall. The remainder below a millimetre is
     /// kept as [`step`](Mover::step) keeps it, so that a push of a few
     /// micrometres a tick still adds up, and is dropped only where a wall
-    /// stops the unit dead. A mover that is not on the ground does not
-    /// move. Each part of the push counts as at most 2^40 micrometres, about
-    /// a thousand kilometres.
+    /// stops the unit dead, or where the push ends beside a point where two
+    /// obstacles meet (see [`NavMesh::move_along`]). A mover that is not on
+    /// the ground does not move. Each part of the push counts as at most 2^40
+    /// micrometres, about a thousand kilometres.
     pub fn push(&mut self, mesh: &NavMesh, by: (i64, i64)) {
         if mesh.piece_in(self.at.poly.index(), self.at.point).is_none() {
             return;
