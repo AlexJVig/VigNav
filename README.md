@@ -587,7 +587,7 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-CI runs all three on every pull request, with the tests on Linux, macOS and
+CI runs all three on every push to `main`, with the tests on Linux, macOS and
 Windows.
 
 The suite lives in `tests/suite/`, one module per flow:
