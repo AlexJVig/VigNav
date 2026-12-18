@@ -9,6 +9,7 @@
 
 mod avoidance;
 mod build;
+mod corners;
 mod determinism;
 mod following;
 mod generation;

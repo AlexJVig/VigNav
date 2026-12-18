@@ -29,6 +29,11 @@ file formats with it.
   goal as the start can get when the goal itself is out of reach.
 - **See.** `line_of_sight` tells whether a unit can walk straight from one
   point to another.
+- **Corners.** `wall_corners` takes a route and says, for each of its points
+  between the first and the last, which two stretches of wall meet there and
+  on which hand of the route they lie. A point with no wall, such as one in
+  open ground, gets `None`. A stretch that is the edge of ground to be avoided
+  is marked.
 - **Obstruct.** `add_obstacle` and `remove_obstacle` lay a convex shape over
   the mesh and lift it again. `edit_obstacles` changes many at once.
   `geom::grow_convex` grows a shape by a unit's clearance.
@@ -462,6 +467,13 @@ let group = crowd.move_group(&[&mesh], &units, route, &mine).unwrap();
   cost per area.
 - **Line of sight.** `line_of_sight` answers yes or no. `cast` gives the point
   of impact, rounded to the millimetre, which is on the ground to within 2 mm.
+- **Corners of wall.** A stretch of wall is the part along one piece of
+  ground, so the wall may go on past its far end. A point with ground all round
+  it has no corner, even if a corner of wall is a few millimetres away: that
+  happens where an obstacle is cut. A route is good, not provably the
+  shortest, so it can touch a corner and turn away from it. The wall is then
+  on the other hand from the turn. On the random maps of the tests, 22 of 8228
+  corners did.
 - **Moving.** A unit can turn on the spot: there is no minimum turning
   radius. It slides along one wall at a time, so a unit that is pushed into a
   corner stops in it. `walls_near` looks at no more than 256 pieces of ground,
@@ -570,14 +582,14 @@ Rust 1.98 or newer, edition 2024; the toolchain is pinned in
 2. **Generation.** Done for grids of cells, within the limits above.
 3. **Obstacles.** Done, within the limits above.
 4. **Steering.** Done, within the limits above.
-5. **Later.** Heights; a minimum turning radius; the walls at each corner of a
-   route; a cost per area; provably shortest routes; links along
-   part of an edge; tiles, streaming and serialisation; jump and
-   point-to-point links; generation from arbitrary 3D geometry; flying and
-   swimming volumes; debug tooling; ORCA as a second avoider; following a
-   corridor of polygons, repaired as a unit is pushed; formations
-   that hold a shape on the way; flow fields for very large groups; saving a
-   crowd to bytes.
+5. **Corridors.** In progress. The walls at each corner of a route are done;
+   following a corridor of polygons, repaired as a unit is pushed, is not.
+6. **Later.** Heights; a minimum turning radius; a cost per area; provably
+   shortest routes; links along part of an edge; tiles, streaming and
+   serialisation; jump and point-to-point links; generation from arbitrary 3D
+   geometry; flying and swimming volumes; debug tooling; ORCA as a second
+   avoider; formations that hold a shape on the way; flow fields for very large
+   groups; saving a crowd to bytes.
 
 ## Tests
 
@@ -600,6 +612,7 @@ The suite lives in `tests/suite/`, one module per flow:
 | `paths` | Routes with known answers, on hand-made meshes and maps drawn as text |
 | `obstacles` | Laying, lifting and routing round obstacles of both kinds |
 | `sight` | Straight-line tests, and ground that overlaps |
+| `corners` | The walls at each corner of a route: worked out by hand on an L, a building passed on each hand, ground to be avoided and a winding corridor; ground that overlaps; routes that are stale or nonsense; and on random maps, the walls against `walls_near`, the hand of each wall worked out again, and the same answers when a map is built twice or moved |
 | `motion` | Angles, limits, `cast`, `move_along`, `walls_near` and `Mover`, with known answers and on random maps |
 | `following` | One unit on a route: a run worked out by hand, corners, a unit put off its route, a stuck unit, a heavy one, and units on overlapping surfaces |
 | `avoidance` | Crowds: units passing head on, a gap one unit wide, eight swapping places, heavy against light, a unit at rest that gives way and one that holds its place, a goal that touches a unit at rest, separation, a wall laid in front of a unit, and routes given in a different order |

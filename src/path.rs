@@ -269,8 +269,44 @@ impl NavMesh {
         t: Point,
         then: impl FnOnce(Option<Node>, &[(Node, u32)]) -> R,
     ) -> R {
+        self.walk_around(root, s, t, Ground::Any, then)
+    }
+
+    /// Walks one leg of a route as [`shorten`](NavMesh::shorten) walks it: from
+    /// `s`, on the piece `root`, to `t`, over ordinary ground, never stepping
+    /// onto ground to be avoided unless the walk already stands on some. As
+    /// [`straight_walk`](NavMesh::straight_walk) does, it hands what it found
+    /// to `then`: the piece the walk arrived on, if it did, and every piece it
+    /// reached, each with the place in the list of the piece it was reached
+    /// from.
+    ///
+    /// The piece arrived on has `t` in it or on it. A point on a corner of the
+    /// mesh is on several pieces, and the walk of the next leg, which starts
+    /// there, may have to start on another of them. `then` must not start
+    /// another walk.
+    pub(crate) fn leg_walk<R>(
+        &self,
+        root: Node,
+        s: Point,
+        t: Point,
+        then: impl FnOnce(Option<Node>, &[(Node, u32)]) -> R,
+    ) -> R {
+        self.walk_around(root, s, t, Ground::Ordinary, then)
+    }
+
+    /// The walk behind [`straight_walk`](NavMesh::straight_walk) and
+    /// [`leg_walk`](NavMesh::leg_walk): to any piece with `t` in or on it,
+    /// over the ground `ground` allows.
+    fn walk_around<R>(
+        &self,
+        root: Node,
+        s: Point,
+        t: Point,
+        ground: Ground,
+        then: impl FnOnce(Option<Node>, &[(Node, u32)]) -> R,
+    ) -> R {
         SCRATCH.with_borrow_mut(|scratch| {
-            let end = self.walk(scratch, root, s, t, Arrive::Around(t), Ground::Any);
+            let end = self.walk(scratch, root, s, t, Arrive::Around(t), ground);
             then(end.map(|at| scratch.trail[at].0), &scratch.trail)
         })
     }

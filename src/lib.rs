@@ -45,6 +45,9 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
+//! A route bends round walls. [`NavMesh::wall_corners`] says which two
+//! stretches of wall meet at each bend, and on which hand of the route they lie.
+//!
 //! Where a map has no mesh of its own, [`Terrain::generate`] builds one from a
 //! grid of passable and blocked cells.
 //!
@@ -205,6 +208,7 @@
 
 pub mod angle;
 pub mod avoid;
+pub mod corners;
 pub mod crowd;
 pub mod follow;
 pub mod generate;
@@ -217,6 +221,7 @@ pub mod path;
 
 pub use angle::Angle;
 pub use avoid::{AvoidSettings, Neighbour, Weights, Wish};
+pub use corners::{Side, WallCorner};
 pub use crowd::{AgentId, AgentSpec, AgentView, Crowd, CrowdSettings, Event};
 pub use follow::{Follow, FollowSettings, Status};
 pub use generate::{GenerateError, Layer, Terrain};
