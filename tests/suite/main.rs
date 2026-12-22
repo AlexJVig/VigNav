@@ -4,7 +4,8 @@
 //! module it belongs to, or add a module here.
 //!
 //! `support` holds what the tests share: the L-shaped mesh, maps drawn as
-//! text ([`support::Map::drawn`]), random maps, and `check_path`, which
+//! text ([`support::Map::drawn`]), random maps, meshes with heights (a flyover,
+//! a platform, and block maps of two storeys), and `check_path`, which
 //! every route should be put through whatever else a test asserts.
 //!
 //! `town_map` makes a town from a seed and an order of 60 units across it. It
@@ -19,6 +20,7 @@ mod determinism;
 mod following;
 mod generation;
 mod groups;
+mod heights;
 mod homing;
 mod lookup;
 mod motion;

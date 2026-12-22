@@ -18,7 +18,9 @@ file formats with it.
 
 - **Build.** `NavMesh::from_polygons` links convex polygons wherever two share
   an edge. `NavMesh::from_linked_polygons` takes links that are already known,
-  as in a mesh exported from another tool.
+  as in a mesh exported from another tool. Both have a `_with_heights` form
+  that takes one height for each vertex, and `height_at` reads the height of
+  the ground at a place.
 - **Generate.** `Terrain::generate` builds a mesh from a grid of passable and
   blocked cells, keeping a unit's radius clear of blocked ground.
 - **Look up.** `locate` finds the polygon a point is on, and `locate_all` every
@@ -119,6 +121,10 @@ with several unit classes keeps one mesh per class.
 3. If the data records which polygon lies across each edge, pass that to
    `from_linked_polygons`. Edge `i` of a polygon runs from its corner `i` to
    its corner `i + 1`. Otherwise use `from_polygons`.
+4. If the data has heights, pass one for each vertex, in millimetres, to the
+   `_with_heights` form of either. `from_polygons_with_heights` joins two
+   edges only when their ends agree in height as well as in position, so a
+   deck that lies exactly over a road is not joined to it.
 
 A corner may dent inwards by up to 2 mm (`CONVEX_SLACK`), which absorbs the
 rounding of a mesh that was built in floating point. Anything else that is
@@ -773,7 +779,9 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
 
 - **Unit size.** Routes touch the corners of the mesh and of obstacles, so the
   mesh must already be shrunk, and each obstacle grown, by the unit's radius.
-- **Height.** Nothing has a height. Where one surface passes over another,
+- **Height.** A mesh may carry heights, and `height_at` reads them, but
+  nothing else does yet: lookups, obstacles, the followers of routes and
+  crowds still judge by the plan. Where one surface passes over another,
   `locate` returns the polygon with the lowest id: use `locate_all` and pick,
   then route with `find_path_between`. An obstacle cuts every surface it lies
   over.
@@ -1178,6 +1186,7 @@ The suite lives in `tests/suite/`, one module per flow:
 | `build` | Both ways of building a mesh, and every way they refuse bad input |
 | `generation` | Meshes built from terrain: clearance, cut corners, gaps, steep ground, footprints, pockets |
 | `lookup` | `locate`, `nearest` and `contains` |
+| `heights` | Heights on a mesh: `height_at` at corners, along shared edges and inside flat polygons, checked against a plane; no change when obstacles are laid or lifted; linking by height; and block maps of two storeys that join only at ramps |
 | `paths` | Routes with known answers, on hand-made meshes and maps drawn as text |
 | `obstacles` | Laying, lifting and routing round obstacles of both kinds |
 | `costs` | Cost areas: read back with `cost_at`; the largest cost where they overlap, in either order; `Avoid` and `Blocked` laid over them; lifting and changing them; an area that sticks out past the walls; costs below 1000 refused; a corridor they do not cut; random maps and which places connect. Routes that pay the cost: round a dear area and straight over a cheap one, and where the two cost the same; a goal or a start inside an area, and a start that leaves it by a corner; a strip with no way round; the largest cost where areas overlap; `Avoid` laid over an area; the same routes from a mesh built twice and from one moved; random maps with all three kinds of obstacle; and the price of routes on random cell maps against the cheapest route over the cells of a grid |

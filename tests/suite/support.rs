@@ -1,6 +1,7 @@
 //! Shared fixtures: the L-shaped mesh, maps drawn as text, random maps, the
 //! checks every route must pass, a driver that runs a unit along a route and
-//! checks every tick, and a scenario that does the same for a crowd.
+//! checks every tick, and a scenario that does the same for a crowd. Also
+//! meshes with heights: a flyover, a platform, and block maps of two storeys.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -1342,5 +1343,319 @@ fn event_agent(event: Event) -> Option<AgentId> {
         Event::Corner { agent, .. } => Some(agent),
         Event::Arrived(id) | Event::Stalled(id) | Event::NeedsRoute(id) => Some(id),
         Event::GroupArrived(_) => None,
+    }
+}
+
+/// How high the deck of [`flyover`] is over its road.
+pub const FLYOVER_DECK: Coord = 20 * M;
+
+/// How high the platform of [`platform`] is over its plaza.
+pub const PLATFORM_TOP: Coord = 6 * M;
+
+/// A mesh of polygons that each have their own vertices, from corners given
+/// in metres as `(x, y, height)`, counter-clockwise.
+fn mesh_in_metres(polygons: &[&[(i32, i32, i32)]]) -> NavMesh {
+    let mut vertices = Vec::new();
+    let mut heights = Vec::new();
+    let mut lists: Vec<Vec<u32>> = Vec::new();
+    for corners in polygons {
+        let first = vertices.len() as u32;
+        for &(x, y, height) in *corners {
+            vertices.push(p(x * M, y * M));
+            heights.push(height * M);
+        }
+        lists.push((first..vertices.len() as u32).collect());
+    }
+    NavMesh::from_polygons_with_heights(&vertices, &heights, &lists).expect("a mesh")
+}
+
+/// A road along x with a deck that crosses over it along y, joined by a loop.
+/// The road is at height 0, the deck at [`FLYOVER_DECK`], and polygon 4 is the
+/// ramp between them. Polygon 1 is the road under the deck and polygon 8 the
+/// deck's span.
+pub fn flyover() -> NavMesh {
+    const D: i32 = FLYOVER_DECK / M;
+    mesh_in_metres(&[
+        &[(0, 0, 0), (27, 0, 0), (27, 6, 0), (0, 6, 0)],
+        &[(27, 0, 0), (33, 0, 0), (33, 6, 0), (27, 6, 0)],
+        &[(33, 0, 0), (54, 0, 0), (54, 6, 0), (33, 6, 0)],
+        &[(54, 0, 0), (60, 0, 0), (60, 6, 0), (54, 6, 0)],
+        &[(54, 6, 0), (60, 6, 0), (60, 30, D), (54, 30, D)],
+        &[(54, 30, D), (60, 30, D), (60, 36, D), (54, 36, D)],
+        &[(33, 30, D), (54, 30, D), (54, 36, D), (33, 36, D)],
+        &[(27, 30, D), (33, 30, D), (33, 36, D), (27, 36, D)],
+        &[(27, -30, D), (33, -30, D), (33, 30, D), (27, 30, D)],
+    ])
+}
+
+/// A plaza with a platform over part of it, reached by a ramp whose foot is on
+/// the plaza's west side. The plaza is at height 0 and the platform at
+/// [`PLATFORM_TOP`]. Polygon 3 is the plaza under the platform, 4 the ramp and
+/// 5 the platform.
+pub fn platform() -> NavMesh {
+    const TOP: i32 = PLATFORM_TOP / M;
+    mesh_in_metres(&[
+        &[
+            (0, 0, 0),
+            (10, 0, 0),
+            (10, 8, 0),
+            (10, 12, 0),
+            (10, 20, 0),
+            (0, 20, 0),
+        ],
+        &[(10, 0, 0), (40, 0, 0), (40, 8, 0), (16, 8, 0), (10, 8, 0)],
+        &[
+            (10, 12, 0),
+            (16, 12, 0),
+            (40, 12, 0),
+            (40, 20, 0),
+            (10, 20, 0),
+        ],
+        &[(16, 8, 0), (40, 8, 0), (40, 12, 0), (16, 12, 0)],
+        &[(10, 8, 0), (20, 8, TOP), (20, 12, TOP), (10, 12, 0)],
+        &[(20, 8, TOP), (38, 8, TOP), (38, 12, TOP), (20, 12, TOP)],
+    ])
+}
+
+/// What one cell of a [`BlockMap`] holds.
+#[derive(Clone, Copy, Default)]
+struct BlockCell {
+    ground: bool,
+    deck: bool,
+    /// The way a ramp climbs, as a step in cells, if the cell is a ramp.
+    ramp: Option<(i32, i32)>,
+}
+
+/// A map of two storeys on a grid of square cells, made from a seed.
+///
+/// Each cell holds ground at height 0, a deck at [`BlockMap::RISE`], both
+/// (the deck passes over the ground), a ramp, or nothing. Every polygon is one
+/// cell with its own four vertices, so every shared edge is a whole edge. A
+/// ramp has one edge at 0 and the opposite edge at the rise, with ground
+/// across the low one and a deck across the high one, and holds nothing else.
+/// The storeys are joined only by ramps, because the mesh links edges by
+/// position and height.
+///
+/// A seed makes ground on most cells and two or three straight decks, each a
+/// run of cells that passes over the ground, with a ramp at each end down to
+/// ground.
+pub struct BlockMap {
+    pub mesh: NavMesh,
+    ground: Vec<Option<PolyId>>,
+    deck: Vec<Option<PolyId>>,
+    ramp: Vec<Option<PolyId>>,
+    ramps: Vec<PolyId>,
+    landings: Vec<(usize, usize)>,
+}
+
+impl BlockMap {
+    /// Cells across.
+    pub const COLS: usize = 12;
+    /// Cells up.
+    pub const ROWS: usize = 10;
+    /// The side of a cell, in millimetres.
+    pub const CELL: Coord = 4 * M;
+    /// How much higher storey 1 is than storey 0, in millimetres.
+    pub const RISE: Coord = 6 * M;
+
+    /// How many layouts a seed may try before it is given up.
+    const DRAWS: usize = 200;
+    /// How many places one deck may try before the layout is given up.
+    const PLACES: usize = 40;
+
+    /// The map of a seed. A layout that breaks a rule is drawn again from the
+    /// generator, a bounded number of times.
+    pub fn new(seed: u64) -> Self {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        for _ in 0..Self::DRAWS {
+            if let Some(map) = Self::draw(&mut rng) {
+                return map;
+            }
+        }
+        panic!("no block map for seed {seed} in {} draws", Self::DRAWS);
+    }
+
+    /// One try at a layout. `None` if a rule is broken.
+    fn draw(rng: &mut Rng) -> Option<Self> {
+        let mut cells = vec![BlockCell::default(); Self::COLS * Self::ROWS];
+        for cell in &mut cells {
+            cell.ground = rng.below(100) < 85;
+        }
+        for _ in 0..2 + rng.below(2) {
+            Self::lay_deck(rng, &mut cells)?;
+        }
+        Self::build(&cells)
+    }
+
+    fn index(col: usize, row: usize) -> usize {
+        row * Self::COLS + col
+    }
+
+    /// Lays one straight deck of 4 to 7 cells, the first and the last of them
+    /// ramps, with a cell of ground beyond each end. `None` if it finds no
+    /// place for it.
+    fn lay_deck(rng: &mut Rng, cells: &mut [BlockCell]) -> Option<()> {
+        for _ in 0..Self::PLACES {
+            let along: (i32, i32) = if rng.below(2) == 0 { (1, 0) } else { (0, 1) };
+            let length = 4 + rng.below(4);
+            // Cell `k` of the run is `start + k * along`, from -1 (the ground
+            // before the first ramp) to `length` (the ground after the last).
+            let start = (
+                along.0 as usize + rng.below(Self::COLS - along.0 as usize * (length + 1)),
+                along.1 as usize + rng.below(Self::ROWS - along.1 as usize * (length + 1)),
+            );
+            let at = |k: i32| {
+                let (col, row) = (start.0 as i32 + k * along.0, start.1 as i32 + k * along.1);
+                Self::index(col as usize, row as usize)
+            };
+            let last = length as i32 - 1;
+            let landings = [at(-1), at(last + 1)];
+            let ramps = [at(0), at(last)];
+            let free = landings.iter().all(|&i| cells[i].ground)
+                && ramps
+                    .iter()
+                    .all(|&i| cells[i].ramp.is_none() && !cells[i].deck)
+                && (1..last).all(|k| cells[at(k)].ramp.is_none());
+            if free {
+                cells[at(0)].ramp = Some(along);
+                cells[at(last)].ramp = Some((-along.0, -along.1));
+                for i in ramps {
+                    cells[i].ground = false;
+                }
+                for k in 1..last {
+                    cells[at(k)].deck = true;
+                }
+                return Some(());
+            }
+        }
+        None
+    }
+
+    /// Turns a layout into a mesh. `None` if a rule is broken: a ramp that
+    /// has no ground below it or no deck above it, a deck that cannot be
+    /// reached from the ground, or no cell with both storeys.
+    fn build(cells: &[BlockCell]) -> Option<Self> {
+        let mut vertices = Vec::new();
+        let mut heights = Vec::new();
+        let mut polygons: Vec<[u32; 4]> = Vec::new();
+        let mut square = |col: usize, row: usize, corners: [Coord; 4]| {
+            let first = vertices.len() as u32;
+            for ((dx, dy), height) in [(0, 0), (1, 0), (1, 1), (0, 1)].into_iter().zip(corners) {
+                let (x, y) = (
+                    (col + dx) as i32 * Self::CELL,
+                    (row + dy) as i32 * Self::CELL,
+                );
+                vertices.push(p(x, y));
+                heights.push(height);
+            }
+            polygons.push([first, first + 1, first + 2, first + 3]);
+            PolyId(polygons.len() as u32 - 1)
+        };
+        let none = vec![None; cells.len()];
+        let (mut ground, mut deck, mut ramp) = (none.clone(), none.clone(), none);
+        let (mut ramps, mut landings) = (Vec::new(), Vec::new());
+        for row in 0..Self::ROWS {
+            for col in 0..Self::COLS {
+                let (i, cell) = (Self::index(col, row), cells[Self::index(col, row)]);
+                if cell.ground {
+                    ground[i] = Some(square(col, row, [0; 4]));
+                }
+                if cell.deck {
+                    deck[i] = Some(square(col, row, [Self::RISE; 4]));
+                }
+                let Some(step) = cell.ramp else { continue };
+                // A corner is on the high edge when it is on the side the
+                // ramp climbs towards.
+                let corners = [(0, 0), (1, 0), (1, 1), (0, 1)].map(|(x, y)| {
+                    let high = (step.0 == 1 && x == 1)
+                        || (step.0 == -1 && x == 0)
+                        || (step.1 == 1 && y == 1)
+                        || (step.1 == -1 && y == 0);
+                    if high { Self::RISE } else { 0 }
+                });
+                let poly = square(col, row, corners);
+                ramp[i] = Some(poly);
+                ramps.push(poly);
+                // The ground below the ramp must exist, and so must the deck
+                // above it.
+                let cell_at = |(c, r): (i32, i32)| {
+                    let inside =
+                        (0..Self::COLS as i32).contains(&c) && (0..Self::ROWS as i32).contains(&r);
+                    inside.then_some((c as usize, r as usize))
+                };
+                let below = cell_at((col as i32 - step.0, row as i32 - step.1))?;
+                let above = cell_at((col as i32 + step.0, row as i32 + step.1))?;
+                if !cells[Self::index(below.0, below.1)].ground
+                    || !cells[Self::index(above.0, above.1)].deck
+                {
+                    return None;
+                }
+                landings.push(below);
+            }
+        }
+        let mesh = NavMesh::from_polygons_with_heights(&vertices, &heights, &polygons).ok()?;
+        let both = cells.iter().any(|cell| cell.ground && cell.deck);
+
+        // Each ramp joins the ground it lands on to its deck, and every deck
+        // cell is on an island with such a ramp.
+        let on_ground = |ramp: PolyId, &(col, row): &(usize, usize)| {
+            ground[Self::index(col, row)].map(|poly| mesh.island(poly)) == Some(mesh.island(ramp))
+        };
+        let landed = ramps.iter().zip(&landings).all(|(&r, l)| on_ground(r, l));
+        let reached = deck.iter().flatten().all(|&poly| {
+            let joins = |(&r, l): (&PolyId, &(usize, usize))| {
+                mesh.island(r) == mesh.island(poly) && on_ground(r, l)
+            };
+            ramps.iter().zip(&landings).any(joins)
+        });
+        (both && landed && reached).then_some(Self {
+            mesh,
+            ground,
+            deck,
+            ramp,
+            ramps,
+            landings,
+        })
+    }
+
+    /// The ground polygon of a cell, if it has ground.
+    pub fn ground(&self, col: usize, row: usize) -> Option<PolyId> {
+        self.ground[Self::index(col, row)]
+    }
+
+    /// The deck polygon of a cell, if it has a deck.
+    pub fn deck(&self, col: usize, row: usize) -> Option<PolyId> {
+        self.deck[Self::index(col, row)]
+    }
+
+    /// The ramp polygon of a cell, if it is a ramp.
+    pub fn ramp(&self, col: usize, row: usize) -> Option<PolyId> {
+        self.ramp[Self::index(col, row)]
+    }
+
+    /// Every ramp, in the order of the cells: bottom row first, and along each
+    /// row.
+    pub fn ramps(&self) -> &[PolyId] {
+        &self.ramps
+    }
+
+    /// The cell of the ground at the foot of each ramp, as `(col, row)`, in
+    /// the order of [`BlockMap::ramps`].
+    pub fn landings(&self) -> &[(usize, usize)] {
+        &self.landings
+    }
+
+    /// Every cell that holds both ground and a deck over it.
+    pub fn both_storeys(&self) -> Vec<(usize, usize)> {
+        let cells = (0..Self::ROWS).flat_map(|row| (0..Self::COLS).map(move |col| (col, row)));
+        cells
+            .filter(|&(col, row)| self.ground(col, row).is_some() && self.deck(col, row).is_some())
+            .collect()
+    }
+
+    /// The centre of a cell.
+    pub fn centre(&self, col: usize, row: usize) -> Point {
+        let middle = |cell: usize| cell as i32 * Self::CELL + Self::CELL / 2;
+        p(middle(col), middle(row))
     }
 }

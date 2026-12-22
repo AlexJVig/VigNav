@@ -2,12 +2,13 @@
 //!
 //! One [`NavMesh`] is one walkable layer, typically the ground as one class
 //! of unit sees it. A game with several unit classes keeps one mesh per
-//! class.
+//! class. A mesh may also carry a height for each vertex, so that it can say
+//! how high its ground is at a place; nothing else reads heights yet.
 
 use std::fmt;
 use std::ops::{Range, RangeInclusive};
 
-use crate::geom::{Coord, Point, cross, dist_sq};
+use crate::geom::{COORD_LIMIT, Coord, Point, cross, dist_sq, dot};
 use crate::live::{Live, ORDINARY_COST};
 
 /// How far, in millimetres, a corner may dent inwards and still count as
@@ -46,7 +47,7 @@ pub struct Location {
 pub enum MeshError {
     /// More vertices, polygons or edges than a `u32` can index.
     TooLarge,
-    /// A vertex lies beyond [`COORD_LIMIT`](crate::geom::COORD_LIMIT).
+    /// A vertex lies beyond [`COORD_LIMIT`].
     CoordinateOutOfRange {
         /// Index of the vertex.
         vertex: usize,
@@ -109,6 +110,18 @@ pub enum MeshError {
         /// The cost that was given.
         cost: u16,
     },
+    /// There is not one height for each vertex.
+    HeightCount {
+        /// How many vertices there are.
+        expected: usize,
+        /// How many heights were given.
+        given: usize,
+    },
+    /// A height lies beyond [`COORD_LIMIT`] in either direction.
+    HeightOutOfRange {
+        /// Index of the vertex.
+        vertex: usize,
+    },
 }
 
 impl fmt::Display for MeshError {
@@ -154,6 +167,12 @@ impl fmt::Display for MeshError {
             Self::CostBelowOrdinary { cost } => {
                 write!(f, "cost {cost} is below the ordinary cost {ORDINARY_COST}")
             }
+            Self::HeightCount { expected, given } => {
+                write!(f, "{given} heights given for {expected} vertices")
+            }
+            Self::HeightOutOfRange { vertex } => {
+                write!(f, "the height of vertex {vertex} is beyond the limit")
+            }
         }
     }
 }
@@ -169,9 +188,16 @@ impl std::error::Error for MeshError {}
 /// The polygons never change once the mesh is built. Obstacles are laid over
 /// them (see [`NavMesh::add_obstacle`]); lookups and path queries see the
 /// ground the obstacles leave.
+///
+/// A mesh may carry a height for each vertex (see
+/// [`from_polygons_with_heights`](NavMesh::from_polygons_with_heights)) and
+/// say how high its ground is at a place with [`height_at`](NavMesh::height_at).
 #[derive(Clone, Debug)]
 pub struct NavMesh {
     vertices: Vec<Point>,
+    /// Height of each vertex, in millimetres, or empty for a mesh with no
+    /// heights.
+    heights: Vec<Coord>,
     /// Vertex each edge starts at. It ends where the polygon's next edge starts.
     edge_origin: Vec<u32>,
     /// Polygon across each edge, or `NONE` on the outside of the mesh.
@@ -201,9 +227,30 @@ impl NavMesh {
         vertices: &[Point],
         polygons: &[P],
     ) -> Result<Self, MeshError> {
-        let mut mesh = Self::unlinked(vertices, polygons)?;
-        mesh.link_shared_edges()?;
-        Ok(mesh.finished())
+        Self::linking_shared_edges(vertices, None, polygons)
+    }
+
+    /// Builds a mesh like [`from_polygons`](NavMesh::from_polygons), with a
+    /// height in millimetres for each vertex. `heights[v]` is the height of
+    /// `vertices[v]`.
+    ///
+    /// Two edges are shared only when they join the same two positions in
+    /// opposite directions and have the same height at each of the two ends.
+    /// Two edges at the same positions with different heights are two
+    /// separate edges: they are not linked, and they are not a conflict. So a
+    /// deck can run exactly over a road, and the two join only where an edge
+    /// meets an edge of its own height, as at a ramp.
+    ///
+    /// Besides the errors of `from_polygons`, this returns
+    /// [`MeshError::HeightCount`] when there is not one height for each
+    /// vertex, and [`MeshError::HeightOutOfRange`] for a height beyond
+    /// [`COORD_LIMIT`]. Both are reported before anything else.
+    pub fn from_polygons_with_heights<P: AsRef<[u32]>>(
+        vertices: &[Point],
+        heights: &[Coord],
+        polygons: &[P],
+    ) -> Result<Self, MeshError> {
+        Self::linking_shared_edges(vertices, Some(heights), polygons)
     }
 
     /// Builds a mesh whose links are already known, as in a mesh exported
@@ -221,9 +268,27 @@ impl NavMesh {
         P: AsRef<[u32]>,
         N: AsRef<[Option<u32>]>,
     {
-        let mut mesh = Self::unlinked(vertices, polygons)?;
-        mesh.link_as_given(neighbors)?;
-        Ok(mesh.finished())
+        Self::linking_as_given(vertices, None, polygons, neighbors)
+    }
+
+    /// Builds a mesh like [`from_linked_polygons`](NavMesh::from_linked_polygons),
+    /// with a height in millimetres for each vertex, as
+    /// [`from_polygons_with_heights`](NavMesh::from_polygons_with_heights)
+    /// takes them.
+    ///
+    /// The links are kept as given. Heights are not compared across them, so
+    /// a link may join two edges whose heights differ.
+    pub fn from_linked_polygons_with_heights<P, N>(
+        vertices: &[Point],
+        heights: &[Coord],
+        polygons: &[P],
+        neighbors: &[N],
+    ) -> Result<Self, MeshError>
+    where
+        P: AsRef<[u32]>,
+        N: AsRef<[Option<u32>]>,
+    {
+        Self::linking_as_given(vertices, Some(heights), polygons, neighbors)
     }
 
     /// How many polygons the mesh has. Their ids run from zero.
@@ -237,6 +302,46 @@ impl NavMesh {
     pub fn corners(&self, poly: PolyId) -> impl ExactSizeIterator<Item = Point> {
         self.edges_of(poly.index())
             .map(|edge| self.vertices[self.edge_origin[edge] as usize])
+    }
+
+    /// Whether the mesh carries a height for each vertex. A mesh built with
+    /// [`from_polygons`](NavMesh::from_polygons) or
+    /// [`from_linked_polygons`](NavMesh::from_linked_polygons) has none.
+    pub fn has_heights(&self) -> bool {
+        !self.heights.is_empty()
+    }
+
+    /// The heights of a polygon's corners, in millimetres, in the order of
+    /// [`corners`](NavMesh::corners). All 0 for a mesh with no heights.
+    ///
+    /// Panics if `poly` is not a polygon of this mesh.
+    pub fn corner_heights(&self, poly: PolyId) -> impl ExactSizeIterator<Item = Coord> {
+        self.edges_of(poly.index())
+            .map(|edge| self.height_of_vertex(self.edge_origin[edge]))
+    }
+
+    /// The height of the ground of polygon `at.poly` at `at.point`, in
+    /// millimetres. It is 0 for a mesh with no heights.
+    ///
+    /// The height is exact at every corner. On an edge it comes from the two
+    /// ends of that edge alone: it runs in a straight line from the height at
+    /// one end to the height at the other. Two polygons that share an edge
+    /// give the same height at every point of it. Inside the polygon it comes
+    /// from a fan of triangles drawn from the polygon's first corner, each
+    /// tilted to fit the heights of its three corners. A polygon that is not
+    /// flat is taken to be that fan. A point outside the polygon, as a
+    /// `Location` may be by a millimetre or two, is read from the triangle of
+    /// the fan on its side, tilted on past its edge. The result is rounded to
+    /// the nearest millimetre, and a half rounds up.
+    ///
+    /// The height is read from the polygon as built, never from the pieces
+    /// that obstacles cut it into, so obstacles never change it. A point
+    /// beyond [`COORD_LIMIT`] is read as the nearest point within it, and a
+    /// height beyond the limit is cut to it.
+    ///
+    /// Panics if `at.poly` is not a polygon of this mesh.
+    pub fn height_at(&self, at: Location) -> Coord {
+        self.height_in(at.poly.index(), at.point)
     }
 
     /// The polygon across each edge of a polygon, in edge order.
@@ -342,16 +447,92 @@ impl NavMesh {
 
     /// Where an edge starts and ends.
     pub(crate) fn edge_points(&self, edge: usize) -> (Point, Point) {
-        let range = self.edges_of(self.owner_of(edge));
-        let next = if edge + 1 == range.end {
-            range.start
-        } else {
-            edge + 1
-        };
+        let next = self.next_edge(edge);
         (
             self.vertices[self.edge_origin[edge] as usize],
             self.vertices[self.edge_origin[next] as usize],
         )
+    }
+
+    /// The edge of the same polygon that starts where this one ends.
+    fn next_edge(&self, edge: usize) -> usize {
+        let range = self.edges_of(self.owner_of(edge));
+        if edge + 1 == range.end {
+            range.start
+        } else {
+            edge + 1
+        }
+    }
+
+    /// The height of a vertex, 0 for a mesh with no heights.
+    fn height_of_vertex(&self, vertex: u32) -> Coord {
+        self.heights.get(vertex as usize).copied().unwrap_or(0)
+    }
+
+    /// The heights at the start and at the end of an edge.
+    fn edge_heights(&self, edge: usize) -> (Coord, Coord) {
+        let next = self.next_edge(edge);
+        (
+            self.height_of_vertex(self.edge_origin[edge]),
+            self.height_of_vertex(self.edge_origin[next]),
+        )
+    }
+
+    /// The height of the ground of a polygon at `p`; see
+    /// [`height_at`](NavMesh::height_at).
+    pub(crate) fn height_in(&self, polygon: usize, p: Point) -> Coord {
+        // Look the polygon up first, so that a bad id panics on every mesh.
+        let edges = self.edges_of(polygon);
+        if self.heights.is_empty() {
+            return 0;
+        }
+        let limit = COORD_LIMIT;
+        let p = Point::new(p.x.clamp(-limit, limit), p.y.clamp(-limit, limit));
+        let n = edges.len();
+        let corner = |i: usize| {
+            let vertex = self.edge_origin[edges.start + i % n] as usize;
+            (self.vertices[vertex], i128::from(self.heights[vertex]))
+        };
+
+        // On an edge, the height comes from its two ends. Take them in the
+        // order of `Point`, so that the polygon on the other side of a shared
+        // edge works out the same number.
+        for i in 0..n {
+            let ((a, h_a), (b, h_b)) = (corner(i), corner(i + 1));
+            if cross(a, b, p) == 0 && (0..=dist_sq(a, b)).contains(&dot(a, b, p)) {
+                let ((lo, h_lo), (hi, h_hi)) = if a < b {
+                    ((a, h_a), (b, h_b))
+                } else {
+                    ((b, h_b), (a, h_a))
+                };
+                let along = i128::from(dot(lo, hi, p));
+                let rise = rounded_div((h_hi - h_lo) * along, i128::from(dist_sq(lo, hi)));
+                return within_limit(h_lo + rise);
+            }
+        }
+
+        // Otherwise, the fan of triangles from corner 0. Take the first
+        // triangle whose far side `p` is not beyond, or the last one. A
+        // triangle with no area cannot hold a height, so skip it. The polygon
+        // has area, so one triangle is left.
+        let (c0, h0) = corner(0);
+        let mut chosen = 1;
+        for i in 1..n - 1 {
+            let (ci, cj) = (corner(i).0, corner(i + 1).0);
+            if cross(c0, ci, cj) == 0 {
+                continue;
+            }
+            chosen = i;
+            if cross(c0, cj, p) <= 0 {
+                break;
+            }
+        }
+        let ((ci, h_i), (cj, h_j)) = (corner(chosen), corner(chosen + 1));
+        let area = i128::from(cross(c0, ci, cj));
+        let weighted = i128::from(cross(ci, cj, p)) * h0
+            + i128::from(cross(cj, c0, p)) * h_i
+            + i128::from(cross(c0, ci, p)) * h_j;
+        within_limit(rounded_div(weighted, area))
     }
 
     /// The polygon across an edge.
@@ -376,8 +557,54 @@ impl NavMesh {
         self.boxes[polygon]
     }
 
-    /// Checks every polygon and stores its edges, with no links yet.
-    fn unlinked<P: AsRef<[u32]>>(vertices: &[Point], polygons: &[P]) -> Result<Self, MeshError> {
+    /// Builds the mesh of [`from_polygons`](NavMesh::from_polygons) and its
+    /// `_with_heights` form, which passes the heights.
+    fn linking_shared_edges<P: AsRef<[u32]>>(
+        vertices: &[Point],
+        heights: Option<&[Coord]>,
+        polygons: &[P],
+    ) -> Result<Self, MeshError> {
+        let mut mesh = Self::unlinked(vertices, heights, polygons)?;
+        mesh.link_shared_edges()?;
+        Ok(mesh.finished())
+    }
+
+    /// Builds the mesh of [`from_linked_polygons`](NavMesh::from_linked_polygons)
+    /// and its `_with_heights` form, which passes the heights.
+    fn linking_as_given<P, N>(
+        vertices: &[Point],
+        heights: Option<&[Coord]>,
+        polygons: &[P],
+        neighbors: &[N],
+    ) -> Result<Self, MeshError>
+    where
+        P: AsRef<[u32]>,
+        N: AsRef<[Option<u32>]>,
+    {
+        let mut mesh = Self::unlinked(vertices, heights, polygons)?;
+        mesh.link_as_given(neighbors)?;
+        Ok(mesh.finished())
+    }
+
+    /// Checks every polygon and stores its edges, with no links yet. `heights`
+    /// is `None` for a mesh with no heights.
+    fn unlinked<P: AsRef<[u32]>>(
+        vertices: &[Point],
+        heights: Option<&[Coord]>,
+        polygons: &[P],
+    ) -> Result<Self, MeshError> {
+        if let Some(heights) = heights {
+            if heights.len() != vertices.len() {
+                return Err(MeshError::HeightCount {
+                    expected: vertices.len(),
+                    given: heights.len(),
+                });
+            }
+            let limit = COORD_LIMIT.unsigned_abs();
+            if let Some(vertex) = heights.iter().position(|h| h.unsigned_abs() > limit) {
+                return Err(MeshError::HeightOutOfRange { vertex });
+            }
+        }
         if let Some(vertex) = vertices.iter().position(|v| !v.in_range()) {
             return Err(MeshError::CoordinateOutOfRange { vertex });
         }
@@ -388,6 +615,7 @@ impl NavMesh {
         }
         let mut mesh = Self {
             vertices: vertices.to_vec(),
+            heights: heights.map(<[Coord]>::to_vec).unwrap_or_default(),
             edge_origin: Vec::with_capacity(edge_total),
             edge_neighbor: vec![NONE; edge_total],
             edge_twin: vec![NONE; edge_total],
@@ -410,18 +638,24 @@ impl NavMesh {
         Ok(mesh)
     }
 
-    /// Links every pair of edges that join the same two positions.
+    /// Links every pair of edges that join the same two positions, at the same
+    /// two heights where the mesh has heights.
     fn link_shared_edges(&mut self) -> Result<(), MeshError> {
-        // Key each edge by its endpoints in sorted order, so that the two
-        // sides of a shared edge sort next to each other.
-        let mut keyed: Vec<(Point, Point, usize)> = (0..self.edge_origin.len())
+        // Key each edge by its endpoints, each with its height, in sorted
+        // order, so that the two sides of a shared edge sort next to each
+        // other. A mesh with no heights has height 0 everywhere.
+        let mut keyed: Vec<(Point, Coord, Point, Coord, usize)> = (0..self.edge_origin.len())
             .map(|edge| {
-                let (a, b) = self.edge_points(edge);
-                (a.min(b), a.max(b), edge)
+                let ((a, b), (h_a, h_b)) = (self.edge_points(edge), self.edge_heights(edge));
+                if a <= b {
+                    (a, h_a, b, h_b, edge)
+                } else {
+                    (b, h_b, a, h_a, edge)
+                }
             })
             .collect();
         keyed.sort_unstable();
-        for group in keyed.chunk_by(|l, r| (l.0, l.1) == (r.0, r.1)) {
+        for group in keyed.chunk_by(|l, r| (l.0, l.1, l.2, l.3) == (r.0, r.1, r.2, r.3)) {
             match *group {
                 [_] => {}
                 [(.., e), (.., f)]
@@ -434,7 +668,7 @@ impl NavMesh {
                     self.edge_twin[f] = e as u32;
                 }
                 _ => {
-                    let edge = group[0].2;
+                    let edge = group[0].4;
                     let polygon = self.owner_of(edge);
                     let edge = edge - self.edges_of(polygon).start;
                     return Err(MeshError::EdgeConflict { polygon, edge });
@@ -444,7 +678,8 @@ impl NavMesh {
         Ok(())
     }
 
-    /// Stores the caller's links after checking each is answered.
+    /// Stores the caller's links after checking each is answered. Heights are
+    /// not compared: a given link is kept as given.
     fn link_as_given<N: AsRef<[Option<u32>]>>(&mut self, neighbors: &[N]) -> Result<(), MeshError> {
         let count = self.polygon_count();
         if neighbors.len() != count {
@@ -524,6 +759,19 @@ impl NavMesh {
                 )
             })
     }
+}
+
+/// `num / den` rounded to the nearest integer, a half rounding up. `den` is
+/// not zero, and may be negative.
+fn rounded_div(num: i128, den: i128) -> i128 {
+    let (num, den) = if den < 0 { (-num, -den) } else { (num, den) };
+    (2 * num + den).div_euclid(2 * den)
+}
+
+/// A height cut to [`COORD_LIMIT`] in either direction. Only a point outside
+/// its polygon can be read as a height beyond it.
+fn within_limit(height: i128) -> Coord {
+    height.clamp(-i128::from(COORD_LIMIT), i128::from(COORD_LIMIT)) as Coord
 }
 
 /// Checks one polygon's corner list against the rules in [`MeshError`].
