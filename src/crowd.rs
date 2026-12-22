@@ -371,6 +371,9 @@ pub struct AgentSpec {
 }
 
 /// What a crowd looks at, and how often.
+///
+/// The distances of [`CrowdSettings::default`] suit units half a metre in
+/// radius. For bigger units, start from [`CrowdSettings::for_radius`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CrowdSettings {
     /// How routes are followed.
@@ -540,6 +543,109 @@ pub struct CrowdSettings {
 
 /// The walls a unit's list has room for to begin with.
 const WALLS_ROOM: usize = 64;
+
+impl CrowdSettings {
+    /// The default settings with four distances made to fit units of `radius`
+    /// millimetres, for a game whose units are bigger than the half a metre
+    /// that the defaults suit.
+    ///
+    /// The four are the distances that say where a unit's *body* is against a
+    /// point of its route or of its home, so they grow with the body:
+    ///
+    /// - `follow.corner_reach` (500 mm): how near a corner counts as passed;
+    /// - `follow.arrive_reach` (100 mm): how near the goal counts as arrived;
+    /// - `follow.lost_reach` (6 m): how far from its route a unit is lost;
+    /// - `home_reach` (300 mm): how far from its home a unit at rest may be
+    ///   before it goes back.
+    ///
+    /// Each is the default times `radius / 500`, worked out in whole numbers
+    /// and rounded down, and then the larger of that and the default, and no
+    /// more than [`Coord::MAX`]. So `for_radius(500)` is exactly the default;
+    /// a radius below 500, zero or negative gives the default; and
+    /// `for_radius(3500)` makes each of the four seven times as long: 3500 mm,
+    /// 700 mm, 42 000 mm and 2100 mm. The order of the defaults is kept:
+    /// `follow.lost_reach` is no less than `follow.corner_reach` (as its field
+    /// says), and `home_reach` no less than `follow.arrive_reach`.
+    ///
+    /// **What it does not scale.** Everything else is the default's: the other
+    /// distances `reach` (8 m), `wall_reach` (6 m), `home_quiet_reach` (4 m)
+    /// and `follow.stall_progress` (500 mm); the counts (`max_neighbours`,
+    /// `max_walls`, `home_swaps`, and the samples `avoid.directions` and
+    /// `avoid.rings`); the times (`wall_refresh`, `wait_ticks`,
+    /// `spot_swap_after`, `home_quiet`, `home_patience`, `home_swap_after`,
+    /// `follow.sight_every`, `follow.stall_ticks`, `avoid.horizon` and
+    /// `avoid.patience`); `stiffness`; and the rest of `avoid`, whose
+    /// `avoid.comfort` is a distance with a default of 0 and so stays 0.
+    ///
+    /// **Why not the other four.** Scaling them too made things worse. On the
+    /// generated towns of the tests (60 units of 2 m and 3.5 m in radius across
+    /// each of three towns, 180 units in all, with a new route for each unit
+    /// that reports), with the defaults 157 units arrived and 591 new routes
+    /// were needed; with all eight distances seven times as long, 142 arrived
+    /// and 1141 new routes were needed; with the four above alone, 164 arrived
+    /// and 524 new routes were needed. (These were measured before `wait_ticks`
+    /// and `spot_swap_after` were added to a crowd, with both off.) Scaling
+    /// `reach` and `follow.stall_progress` did the harm. A `reach` of 56 m is
+    /// how far a unit looks for neighbours, though it still takes only the
+    /// nearest `max_neighbours`; and a `follow.stall_progress` of 3.5 m is the
+    /// progress that a unit must make in `follow.stall_ticks` (100 in a crowd)
+    /// ticks if it is not to be called stalled. `wall_reach` and
+    /// `home_quiet_reach`, like `reach`, are distances a unit looks over and
+    /// not where its body is, and were left alone with them.
+    ///
+    /// **Why these four.** With the defaults a unit that is 7 m across is lost
+    /// when it is further than 6 m from its route, which is less than its own
+    /// width: `follow.lost_reach` is what ends the [`Event::NeedsRoute`]
+    /// reports of units that wide, and with it seven times as long they went
+    /// to 0 on the generated towns of the tests. A unit that turns slowly (the
+    /// large units of the tests turn at 1820 mrad/s) was seen circling its spot
+    /// a few tenths of a metre off, at a speed that does not let it stop within
+    /// the default `follow.arrive_reach` of 100 mm; with 700 mm it did not.
+    ///
+    /// **One set for a crowd.** A crowd has one set of settings, so a crowd of
+    /// units of several sizes takes the radius of its widest. The smaller
+    /// units then pass corners, arrive and are lost at distances that are
+    /// longer than their size needs.
+    ///
+    /// This is a starting point, not a tuned answer. It was measured on one
+    /// kind of map only, the generated towns of the tests with units of 2 m
+    /// and 3.5 m, and nothing shows that these four should grow in step, or by
+    /// exactly `radius / 500`. A game measures with its own units and maps,
+    /// and is free to set any field itself afterwards:
+    ///
+    /// ```
+    /// use vignav::CrowdSettings;
+    ///
+    /// let mut settings = CrowdSettings::for_radius(3500);
+    /// assert_eq!(settings.follow.corner_reach, 3500);
+    /// assert_eq!(settings.follow.arrive_reach, 700);
+    /// assert_eq!(settings.follow.lost_reach, 42_000);
+    /// assert_eq!(settings.home_reach, 2100);
+    /// assert_eq!(settings.reach, 8000); // not scaled
+    /// settings.follow.stall_ticks = 200;
+    /// settings.avoid.comfort = 300;
+    /// ```
+    pub fn for_radius(radius: Coord) -> Self {
+        // `default * radius` is at most 6000 * 2^31, which fits in an `i64`. A
+        // negative radius gives a negative number, which is below the default
+        // and so becomes the default.
+        let scale = |default: Coord| -> Coord {
+            let scaled = i64::from(default) * i64::from(radius) / 500;
+            scaled.clamp(i64::from(default), i64::from(Coord::MAX)) as Coord
+        };
+        let base = Self::default();
+        Self {
+            follow: FollowSettings {
+                corner_reach: scale(base.follow.corner_reach),
+                lost_reach: scale(base.follow.lost_reach),
+                arrive_reach: scale(base.follow.arrive_reach),
+                ..base.follow
+            },
+            home_reach: scale(base.home_reach),
+            ..base
+        }
+    }
+}
 
 impl Default for CrowdSettings {
     /// Neighbours within 8 m, the nearest 6 of them; walls within 6 m

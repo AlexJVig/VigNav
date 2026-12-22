@@ -904,12 +904,13 @@ fn the_same_followers_on_cost_areas_built_twice_run_the_same() {
 // ---------------------------------------------------------------- the town
 
 /// The order of 60 units of two classes across town 1 (see `town_map`; its
-/// crowd waits 300 ticks), sent as one group with a route for each layer, with
-/// a new route for each unit that reports `Stalled` or `NeedsRoute`, run for
-/// `ticks` ticks, as the numbers it is made of: every tick, every unit's
-/// place, velocity, heading, speed and status and every event, as for any
-/// crowd, and the number of new routes given in the tick. The town and the
-/// order are made afresh, with their meshes, for each call.
+/// crowd has the settings of `CrowdSettings::for_radius(3500)`, waits 300
+/// ticks and swaps spots after 20), sent as one group with a route for each
+/// layer, with a new route for each unit that reports `Stalled` or
+/// `NeedsRoute`, run for `ticks` ticks, as the numbers it is made of: every
+/// tick, every unit's place, velocity, heading, speed and status and every
+/// event, as for any crowd, and the number of new routes given in the tick. The
+/// town and the order are made afresh, with their meshes, for each call.
 fn town_answers(ticks: u32) -> (Answers, [usize; 6]) {
     let mut answers = Answers::default();
     // How many of each kind of event there were, as in `steering_answers`
@@ -943,7 +944,7 @@ fn town_answers(ticks: u32) -> (Answers, [usize; 6]) {
 /// the order is meant to go differently: any change of the crowd, of a group,
 /// of a route or of the generated meshes changes it. The stages of Milestone 7
 /// each name it in their commit message when they move it.
-const RECORDED_TOWN: u64 = 0x822d_1bf8_3c6f_d19a;
+const RECORDED_TOWN: u64 = 0xeee8_0c3d_d8da_624b;
 
 #[test]
 fn the_town_order_matches_the_recorded_fingerprint() {
@@ -964,7 +965,7 @@ fn the_town_order_matches_the_recorded_fingerprint() {
     // move for 5000 ticks, most of them arriving, and routes given again.
     assert!(answers.plain.len() > 1_000_000, "{}", answers.plain.len());
     assert!(
-        counts[0] > 500 && counts[1] > 30 && counts[5] > 100,
+        counts[0] > 500 && counts[1] > 30 && counts[5] > 50,
         "{counts:?}"
     );
     assert_eq!(

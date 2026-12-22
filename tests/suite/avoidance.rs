@@ -1,7 +1,8 @@
 //! Units meeting units: passing head on, squeezing through a gap, swapping
 //! places, heavy against light, a unit standing in the way, separation, a
 //! wall laid in front of a unit, and units that wait their turn
-//! (`CrowdSettings::wait_ticks`).
+//! (`CrowdSettings::wait_ticks`); and, at the end, the settings that
+//! `CrowdSettings::for_radius` makes for a size of unit.
 //!
 //! Every run is checked every tick (see `Scenario`): on the ground, within
 //! the speed, acceleration, braking and turn limits, no step longer than the
@@ -979,4 +980,270 @@ fn a_wait_of_none_is_the_default_and_makes_the_run_of_the_default_settings() {
     );
     assert_eq!(off.trace, default.trace);
     assert_eq!(off.events, default.events);
+}
+
+// ----------------------------------------- settings for a size of unit
+
+/// The default settings with the four distances of `for_radius` replaced, in
+/// this order: `follow.corner_reach`, `follow.lost_reach`, `follow.arrive_reach`
+/// and `home_reach`. Everything else is the default's, the four distances that
+/// `for_radius` leaves alone (`reach`, `wall_reach`, `home_quiet_reach` and
+/// `follow.stall_progress`) and `avoid.comfort` (0) among it, so a test that
+/// compares a whole `CrowdSettings` with one made here checks every field.
+fn with_scaled(distances: [Coord; 4]) -> CrowdSettings {
+    let default = CrowdSettings::default();
+    CrowdSettings {
+        follow: FollowSettings {
+            corner_reach: distances[0],
+            lost_reach: distances[1],
+            arrive_reach: distances[2],
+            ..default.follow
+        },
+        home_reach: distances[3],
+        ..default
+    }
+}
+
+/// The four distances that `for_radius` scales, in the order of `with_scaled`.
+fn scaled(settings: CrowdSettings) -> [Coord; 4] {
+    [
+        settings.follow.corner_reach,
+        settings.follow.lost_reach,
+        settings.follow.arrive_reach,
+        settings.home_reach,
+    ]
+}
+
+/// The four distances that `for_radius` leaves alone: `reach`, `wall_reach`,
+/// `home_quiet_reach` and `follow.stall_progress`.
+fn not_scaled(settings: CrowdSettings) -> [Coord; 4] {
+    [
+        settings.reach,
+        settings.wall_reach,
+        settings.home_quiet_reach,
+        settings.follow.stall_progress,
+    ]
+}
+
+#[test]
+fn the_default_distances_are_those_that_the_tests_below_work_from() {
+    let default = CrowdSettings::default();
+    // The four that `for_radius` scales: corner_reach 500 mm, lost_reach 6 m,
+    // arrive_reach 100 mm, home_reach 300 mm.
+    assert_eq!(scaled(default), [500, 6000, 100, 300]);
+    assert_eq!(default, with_scaled([500, 6000, 100, 300]));
+    // The four that it does not: reach 8 m, wall_reach 6 m, home_quiet_reach
+    // 4 m, stall_progress 500 mm; and `avoid.comfort`, a distance whose default
+    // is 0.
+    assert_eq!(not_scaled(default), [8000, 6000, 4000, 500]);
+    assert_eq!(default.avoid.comfort, 0);
+}
+
+#[test]
+fn for_radius_500_is_the_default() {
+    // `CrowdSettings`, `FollowSettings` and `AvoidSettings` compare field by
+    // field, so this is every field of each.
+    let made = CrowdSettings::for_radius(500);
+    let default = CrowdSettings::default();
+    assert_eq!(made.follow, default.follow);
+    assert_eq!(made.avoid, default.avoid);
+    assert_eq!(made, default);
+}
+
+#[test]
+fn for_radius_2000_and_3500_scale_each_of_the_four_by_the_radius_over_500() {
+    // 2000 mm is four times 500 mm, and 3500 mm seven times.
+    assert_eq!(
+        CrowdSettings::for_radius(2000),
+        with_scaled([2000, 24_000, 400, 1200])
+    );
+    let made = CrowdSettings::for_radius(3500);
+    assert_eq!(made, with_scaled([3500, 42_000, 700, 2100]));
+    // Seven times the default, each: corner_reach 500 mm to 3500 mm,
+    // lost_reach 6 m to 42 m, arrive_reach 100 mm to 700 mm and home_reach
+    // 300 mm to 2100 mm.
+    let default = CrowdSettings::default();
+    for (k, (&then, &now)) in scaled(default).iter().zip(&scaled(made)).enumerate() {
+        assert_eq!(now, 7 * then, "distance {k}");
+    }
+    // And the numbers the doc of `for_radius` gives.
+    assert_eq!(made.follow.corner_reach, 3500);
+    assert_eq!(made.follow.arrive_reach, 700);
+    assert_eq!(made.follow.lost_reach, 42_000);
+    assert_eq!(made.home_reach, 2100);
+}
+
+#[test]
+fn the_other_four_distances_and_everything_else_are_not_scaled() {
+    let default = CrowdSettings::default();
+    for radius in [500, 2000, 3500, 100_000, Coord::MAX] {
+        let made = CrowdSettings::for_radius(radius);
+        // The four distances a unit looks over, and the progress that stops a
+        // stall: reach 8 m, wall_reach 6 m, home_quiet_reach 4 m and
+        // stall_progress 500 mm, whatever the radius.
+        assert_eq!(not_scaled(made), [8000, 6000, 4000, 500], "radius {radius}");
+        assert_eq!(not_scaled(made), not_scaled(default), "radius {radius}");
+        // What is not a distance, and `avoid.comfort`, a distance whose
+        // default is 0: the counts, the ticks, the stiffness, the whole of
+        // `avoid`.
+        assert_eq!(made.avoid, default.avoid, "radius {radius}");
+        assert_eq!(made.avoid.comfort, 0, "radius {radius}");
+        assert_eq!(made.max_neighbours, default.max_neighbours);
+        assert_eq!(made.max_walls, default.max_walls);
+        assert_eq!(made.wall_refresh, default.wall_refresh);
+        assert_eq!(made.stiffness, default.stiffness);
+        assert_eq!(made.wait_ticks, default.wait_ticks);
+        assert_eq!(made.spot_swap_after, default.spot_swap_after);
+        assert_eq!(made.home_quiet, default.home_quiet);
+        assert_eq!(made.home_patience, default.home_patience);
+        assert_eq!(made.home_swap_after, default.home_swap_after);
+        assert_eq!(made.home_swaps, default.home_swaps);
+        assert_eq!(made.follow.sight_every, default.follow.sight_every);
+        assert_eq!(made.follow.stall_ticks, default.follow.stall_ticks);
+    }
+}
+
+#[test]
+fn a_radius_below_500_gives_the_default() {
+    for radius in [499, 250, 1, 0, -5, -500, Coord::MIN] {
+        assert_eq!(
+            CrowdSettings::for_radius(radius),
+            CrowdSettings::default(),
+            "radius {radius}"
+        );
+    }
+}
+
+#[test]
+fn a_radius_that_is_not_a_multiple_of_500_rounds_down() {
+    // 753 mm, by hand: `corner_reach` 500 * 753 / 500 = 753, `lost_reach`
+    // 6000 * 753 / 500 = 9036; and two that do not come out whole:
+    // `arrive_reach` 100 * 753 / 500 = 150.6, which is 150 and not 151, and
+    // `home_reach` 300 * 753 / 500 = 451.8, which is 451 and not 452.
+    assert_eq!(
+        CrowdSettings::for_radius(753),
+        with_scaled([753, 9036, 150, 451])
+    );
+    // 999 mm, just below twice 500: `corner_reach` 999, `lost_reach` 11 988,
+    // `arrive_reach` 199.8, which is 199, and `home_reach` 599.4, which is 599.
+    assert_eq!(
+        CrowdSettings::for_radius(999),
+        with_scaled([999, 11_988, 199, 599])
+    );
+    // 501 mm: the two that do not come out whole fall below the default, 100
+    // * 501 / 500 = 100.2 and 300 * 501 / 500 = 300.6, so they stay at it.
+    assert_eq!(
+        CrowdSettings::for_radius(501),
+        with_scaled([501, 6012, 100, 300])
+    );
+    // 750 mm is one and a half times: every distance comes out whole.
+    assert_eq!(
+        CrowdSettings::for_radius(750),
+        with_scaled([750, 9000, 150, 450])
+    );
+}
+
+#[test]
+fn the_biggest_radius_does_not_overflow_and_no_distance_wraps() {
+    // The tests run in debug, where an overflow panics. At `Coord::MAX`
+    // (2 147 483 647) each of the four is the default times that over 500,
+    // worked out in 64 bits: `corner_reach` comes out at `Coord::MAX` itself,
+    // `lost_reach` is twelve times as much and is held at it, `arrive_reach`
+    // comes out at 429 496 729 (a fifth) and `home_reach` at 1 288 490 188
+    // (three fifths).
+    let max = Coord::MAX;
+    let made = CrowdSettings::for_radius(max);
+    assert_eq!(made, with_scaled([max, max, 429_496_729, 1_288_490_188]));
+    // One below it, by hand: `corner_reach` is that radius itself,
+    // `lost_reach` is still held at `Coord::MAX`, `arrive_reach` is 429 496
+    // 729.2, which is 429 496 729, and `home_reach` is 1 288 490 187.6, which
+    // is 1 288 490 187 and not 188.
+    assert_eq!(
+        CrowdSettings::for_radius(max - 1),
+        with_scaled([max - 1, max, 429_496_729, 1_288_490_187])
+    );
+}
+
+#[test]
+fn a_crowd_with_the_biggest_radius_runs_without_overflow() {
+    // These distances are absurd (`arrive_reach` is 429 km), so both units
+    // are within reach of their goals as they start and arrive at once. The
+    // test is that the crowd, the follower and the walls search, which turn
+    // these distances into micrometres, do not overflow on the way: the tests
+    // run in debug.
+    let mesh = Terrain::new(p(0, 0), 1000, 40, 20)
+        .unwrap()
+        .generate(&Layer::new(500, 250))
+        .unwrap();
+    let spec = AgentSpec {
+        layer: 0,
+        limits: Kinematics::per_second(500, 5_000, 5_000, 10_000, 6_000, 20),
+        weight: 1,
+    };
+    let mut crowd = Crowd::new(CrowdSettings::for_radius(Coord::MAX));
+    let (left, right) = (p(3000, 10_000), p(37_000, 10_000));
+    let a = crowd.add(spec, mesh.nearest(left, 0).unwrap(), Angle::ZERO);
+    let b = crowd.add(spec, mesh.nearest(right, 0).unwrap(), Angle::HALF);
+    crowd.set_route(a, Follow::new(mesh.find_path(left, right, 500).unwrap()));
+    crowd.set_route(b, Follow::new(mesh.find_path(right, left, 500).unwrap()));
+    let (mut events, mut all) = (Vec::new(), Vec::new());
+    for _ in 0..400 {
+        crowd.tick(&[&mesh], &mut events);
+        all.extend_from_slice(&events);
+    }
+    assert!(all.contains(&Event::Arrived(a)), "{all:?}");
+    assert!(all.contains(&Event::Arrived(b)), "{all:?}");
+}
+
+#[test]
+fn the_distances_keep_their_order_and_none_falls_as_the_radius_grows() {
+    // The sweep starts from the default, so a distance that fell below it, or
+    // wrapped round at `Coord::MAX`, would fall.
+    let radii = [
+        -5,
+        0,
+        1,
+        499,
+        500,
+        501,
+        750,
+        753,
+        999,
+        1000,
+        2000,
+        3500,
+        100_000,
+        10_000_000,
+        Coord::MAX - 1,
+        Coord::MAX,
+    ];
+    let mut before = scaled(CrowdSettings::default());
+    for radius in radii {
+        let settings = CrowdSettings::for_radius(radius);
+        let now = scaled(settings);
+        for (k, (&then, &now)) in before.iter().zip(&now).enumerate() {
+            assert!(
+                then <= now,
+                "radius {radius}, distance {k}: {then} to {now}"
+            );
+        }
+        // The order of the defaults is kept: `lost_reach` is at least
+        // `corner_reach`, as its field says, and `home_reach` at least
+        // `arrive_reach`.
+        assert!(
+            settings.follow.lost_reach >= settings.follow.corner_reach,
+            "radius {radius}"
+        );
+        assert!(
+            settings.home_reach >= settings.follow.arrive_reach,
+            "radius {radius}"
+        );
+        // And the four that are not scaled do not move with it.
+        assert_eq!(
+            not_scaled(settings),
+            not_scaled(CrowdSettings::default()),
+            "radius {radius}"
+        );
+        before = now;
+    }
 }

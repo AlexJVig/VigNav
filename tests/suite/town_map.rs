@@ -1,5 +1,7 @@
 //! A town made from a seed, and one order across it: the measure of how a
-//! crowd of two classes of unit crosses a town (Milestone 7).
+//! crowd of two classes of unit crosses a town (Milestone 7). The order's crowd
+//! has the settings of `CrowdSettings::for_radius` for its widest class, with
+//! waiting and swapping spots on: see `Order`.
 //!
 //! The test suite (`town.rs` and `determinism.rs`) and the timing example
 //! (`examples/timing.rs`, which includes this file with `#[path]`) share it, so
@@ -13,8 +15,8 @@
 
 use vignav::geom::grow_convex;
 use vignav::{
-    AgentId, AgentSpec, Angle, Crowd, CrowdSettings, Event, Kinematics, Layer, Location, NavMesh,
-    ObstacleKind, Path, Point, Terrain, assign,
+    AgentId, AgentSpec, Angle, Coord, Crowd, CrowdSettings, Event, Kinematics, Layer, Location,
+    NavMesh, ObstacleKind, Path, Point, Terrain, assign,
 };
 
 /// The side of a cell of the town, in millimetres: 4 m.
@@ -48,6 +50,11 @@ const WAIT_TICKS: u32 = 300;
 /// because the last members, and the large ones, cannot get between the mates
 /// that stand on the spots 8 m apart round the goal.
 const SPOT_SWAP_AFTER: u32 = 20;
+/// The radius of the large units, in millimetres. They are the widest class of
+/// the order, and a crowd has one set of settings, so this is the radius that
+/// the order's settings are made for (`CrowdSettings::for_radius` advises the
+/// radius of the widest unit of a crowd).
+const WIDEST_RADIUS: Coord = 3500;
 /// The units: 10 to a row, 6 rows, 5 m apart.
 pub const UNITS: usize = 60;
 const ROW_OF: usize = 10;
@@ -474,11 +481,13 @@ impl Town {
 /// walk on layer 0, the small mesh; odd ones are large (3.5 m, weight 4,
 /// 1820 mrad/s) and walk on layer 1. All go 9 m/s, speeding up by 4.5 m/s each
 /// second and braking by 9, at 20 ticks a second. The meshes of a crowd are
-/// `[&town.small, &town.large]`. The crowd has the default settings, with
-/// `wait_ticks` 300: a unit held up by a unit ahead that is on its way waits up
-/// to 300 ticks without a stall counting; and `spot_swap_after` 20: a member
-/// that gets no nearer its spot for 20 ticks swaps spots with a mate that has
-/// arrived.
+/// `[&town.small, &town.large]`. The crowd has the settings that
+/// `CrowdSettings::for_radius(3500)` makes, for the widest class (the default
+/// settings with `follow.corner_reach`, `follow.arrive_reach`,
+/// `follow.lost_reach` and `home_reach` seven times as long), with `wait_ticks`
+/// 300: a unit held up by a unit ahead that is on its way waits up to 300
+/// ticks without a stall counting; and `spot_swap_after` 20: a member that gets
+/// no nearer its spot for 20 ticks swaps spots with a mate that has arrived.
 pub struct Order {
     /// The crowd, with the group sent.
     pub crowd: Crowd,
@@ -495,14 +504,14 @@ pub struct Order {
 }
 
 impl Order {
-    /// Adds the 60 units to a crowd of default settings, with `wait_ticks` at
-    /// 300 and `spot_swap_after` at 20, at `nearest` their places in the grid,
-    /// makes 60 spots 8 m apart
-    /// round the goal on the large mesh with `spots_round`, shares them out
-    /// with `assign` (a small unit's spot is moved onto the small mesh with
-    /// `nearest`), and sends one group of all 60 with `move_group_by_layer`: a
-    /// route for each layer, each on its own mesh from the first member of the
-    /// class to the goal, by `find_path_toward`.
+    /// Adds the 60 units to a crowd of the settings of
+    /// `CrowdSettings::for_radius(3500)`, with `wait_ticks` at 300 and
+    /// `spot_swap_after` at 20, at `nearest` their places in the grid, makes 60
+    /// spots 8 m apart round the goal on the large mesh with `spots_round`,
+    /// shares them out with `assign` (a small unit's spot is moved onto the
+    /// small mesh with `nearest`), and sends one group of all 60 with
+    /// `move_group_by_layer`: a route for each layer, each on its own mesh from
+    /// the first member of the class to the goal, by `find_path_toward`.
     ///
     /// # Panics
     ///
@@ -513,13 +522,13 @@ impl Order {
         let mut crowd = Crowd::new(CrowdSettings {
             wait_ticks: WAIT_TICKS,
             spot_swap_after: SPOT_SWAP_AFTER,
-            ..CrowdSettings::default()
+            ..CrowdSettings::for_radius(WIDEST_RADIUS)
         });
         let (mut units, mut layers) = (Vec::new(), Vec::new());
         for k in 0..UNITS {
             let large = k % 2 == 1;
             let (radius, turn, weight) = if large {
-                (3500, 1820, 4)
+                (WIDEST_RADIUS, 1820, 4)
             } else {
                 (2000, 6670, 1)
             };

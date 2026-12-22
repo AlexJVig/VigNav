@@ -560,7 +560,8 @@ fn main() {
     );
 
     // (e) 60 units of two classes across a generated town, on two meshes,
-    // sent as one group with a route for each layer: the order of the town
+    // sent as one group with a route for each layer, in a crowd with the
+    // settings of `CrowdSettings::for_radius(3500)`: the order of the town
     // tests, on town 1.
     town_run(
         "(e) 60 units of two classes across a town, 5000 ticks",
