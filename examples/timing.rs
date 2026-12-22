@@ -177,6 +177,8 @@ fn main() {
         millis = millis.min(began.elapsed().as_secs_f64() * 1e3);
     }
     println!("600 obstacles laid at once in {millis:.2} ms");
+    // A copy of the mesh as it is here, for the cost areas below.
+    let mut obstructed = mesh.clone();
 
     // One more, on and off again, as when a unit stops and starts. Each
     // shape is laid and lifted once a round and keeps its best time. Tries
@@ -204,6 +206,68 @@ fn main() {
 
     time("far routes  among obstacles", &mesh, &far);
     time("near routes among obstacles", &mesh, &near);
+
+    // Cost areas, on copies of the mesh with the 600 obstacles and with a
+    // generator of their own, so that the mesh and the random numbers that the
+    // rest of the example reads are as they would be without these lines.
+    // Three hundred shapes of the kind and size of the 600 are laid at once,
+    // at a cost of 3000, as the 600 were.
+    let mut shape_rng = Rng(0xC057_A12E_A5ED_0001);
+    let areas: Vec<[Point; 4]> = (0..300)
+        .map(|_| {
+            let at = anywhere(&mut shape_rng);
+            let (w, h) = (
+                500 + shape_rng.below(3000) as i32,
+                500 + shape_rng.below(3000) as i32,
+            );
+            [
+                at,
+                Point::new(at.x + w, at.y),
+                Point::new(at.x + w, at.y + h),
+                Point::new(at.x, at.y + h),
+            ]
+        })
+        .collect();
+    let mut costed = obstructed.clone();
+    let mut millis = f64::MAX;
+    for _ in 0..3 {
+        costed = obstructed.clone();
+        let began = Instant::now();
+        let mut edit = costed.edit_obstacles();
+        for shape in &areas {
+            edit.add(shape, ObstacleKind::Costly(3000)).unwrap();
+        }
+        drop(edit);
+        millis = millis.min(began.elapsed().as_secs_f64() * 1e3);
+    }
+    println!("300 cost areas laid at once over the 600 obstacles in {millis:.2} ms");
+
+    // One cost area on and off again, as one obstacle was, with the same
+    // shapes in the same places on the mesh as it was before the obstacle
+    // went on and off: the 600 obstacles and no cost area.
+    let mut micros = vec![f64::MAX; moved.len()];
+    for _ in 0..5 {
+        for (best, shape) in micros.iter_mut().zip(&moved) {
+            let began = Instant::now();
+            let id = obstructed
+                .add_obstacle(shape, ObstacleKind::Costly(3000))
+                .unwrap();
+            obstructed.remove_obstacle(id);
+            *best = best.min(began.elapsed().as_secs_f64() * 1e6 / 2.0);
+        }
+    }
+    micros.sort_by(f64::total_cmp);
+    println!(
+        "one cost area on or off: median {:.1} us, 95th percentile {:.1} us, worst {:.1} us",
+        micros[100], micros[190], micros[199]
+    );
+    drop(obstructed);
+
+    // The routes of the two lines above, with the same pairs, over the
+    // obstacles and the cost areas.
+    time("far routes  among obstacles and cost areas", &costed, &far);
+    time("near routes among obstacles and cost areas", &costed, &near);
+    drop(costed);
 
     // Generation: a 900 m square map of 3 m cells with rocky patches on it,
     // for units that need 2 m round them.

@@ -219,6 +219,15 @@ obstacles leave.
   numbered again, which on a large map makes the change about seven times as
   slow. Change many at once through `edit_obstacles`, which does that work
   once.
+- **What cost areas cost.** In the timing example a cost area goes on or off
+  in the time an `Avoid` obstacle takes, and 300 are laid in one edit over 600
+  obstacles in about 2 ms. Routes among the 600 obstacles and the 300 cost
+  areas take about 1.4 times as long between far points, and about 1.3 times
+  as long between near ones, as routes among the obstacles alone: there is
+  more ground to search, and fewer routes are straight. Pricing the search
+  also made routes on ground with no cost area a little slower than they were
+  before there were costs: 0 to 7 per cent by the line of the example, about
+  5 per cent on the far routes, measured on a busy machine.
 - **The same everywhere.** Obstacle ids are handed out in order and never
   reused, and the ground depends only on which obstacles are down, not on the
   order they came and went in.
@@ -822,14 +831,15 @@ Rust 1.98 or newer, edition 2024; the toolchain is pinned in
    shown to be cut. Following a corridor of polygons, repaired as a unit is
    pushed, was built and measured, made crowds worse, and was dropped: see
    Avoiding under Limits.
-6. **A cost per area.** In progress (Milestone 6). Ground that carries a cost
-   can be laid, combined, lifted and read back with `cost_at`, and routes pay
-   it: they go round a cost area or cross it, whichever is cheaper, and take a
-   straight shortcut only over ordinary ground. Followers keep to what their
-   routes chose: they skip and cut corners only by a sight that never steps up
-   onto dearer ground, and a member of a group that sees its route only by such
-   a step gets a route of its own. Straight walks, moves, steering, spots and
-   going home do not read the cost: see Kinds of ground under Limits.
+6. **A cost per area.** Done, within the limits above. Ground that carries a
+   cost can be laid, combined, lifted and read back with `cost_at`, and routes
+   pay it: they go round a cost area or cross it, whichever is cheaper, and
+   take a straight shortcut only over ordinary ground. Followers keep to what
+   their routes chose: they skip and cut corners only by a sight that never
+   steps up onto dearer ground, and a member of a group that sees its route
+   only by such a step gets a route of its own. Straight walks, moves,
+   steering, spots and going home do not read the cost: see Kinds of ground
+   under Limits.
 7. **Later.** Heights; a minimum turning radius; provably shortest routes;
    links along part of an edge; tiles, streaming and serialisation; jump and
    point-to-point links; generation from arbitrary 3D geometry; flying and
@@ -894,10 +904,19 @@ code or anything a crowd does, a fingerprint test fails and prints the new
 value. Update it only when the change is meant.
 
 For speed, `cargo run --release --example timing` prints rough timings of
-route queries, obstacle changes, generation, `cast`, `move_along`,
+route queries, obstacle changes (600 laid at once, and one on and off), routes
+among those obstacles, cost areas, generation, `cast`, `move_along`,
 `walls_near` and a thousand units following routes, on a map the size of a
 large one, and of the spots round a goal and who takes which, for 50 and 200
-units. It ends with crowds on the same map: two armies of 250 crossing, 2000
+units. The cost-area lines lay 300 more shapes of the size of the 600, at a
+cost of 3000, over a copy of the mesh with the 600. They give the time to lay
+them at once; the time of one cost area on and off, on the mesh with the 600
+and no cost area, as the line for one obstacle (an `Avoid` one) is measured;
+and the routes among the 600 obstacles and the 300 cost areas, between the same
+pairs of points as the routes among the 600 alone, so that each line can be set
+beside its twin. They work on copies and draw their shapes with a generator of
+their own, so what the lines after them count is as it would be without them.
+The example ends with crowds on the same map: two armies of 250 crossing, 2000
 units with random goals, ten groups of 50, and 500 standing still. As a game
 does, it gives a unit that reports `Stalled` or `NeedsRoute` a new route,
 planned from the polygon the unit is on (for a member of a group, a route to
