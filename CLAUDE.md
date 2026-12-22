@@ -44,7 +44,8 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 
 - **Fingerprints.** `tests/suite/determinism.rs` holds the recorded
   fingerprints (`RECORDED`, `RECORDED_GROUND`, `RECORDED_MOTION`,
-  `RECORDED_STEERING`, `RECORDED_GROUPS`). Change one only when the change in
+  `RECORDED_STEERING`, `RECORDED_GROUPS`, `RECORDED_COSTS`,
+  `RECORDED_COST_MOTION`, `RECORDED_TOWN`). Change one only when the change in
   behaviour is meant, and say in the commit message which ones changed and why.
   They are checked on Linux and Windows only by CI, after a push; until then
   they are "not checked".
