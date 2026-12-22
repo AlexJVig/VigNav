@@ -10,7 +10,10 @@
 //! goal, so that they do not all try to stand on one point.
 //!
 //! - [`NavMesh::spots_round`] finds the spots: a square lattice round the
-//!   goal, on ground the group can reach and can see from the goal.
+//!   goal, on ground the group can reach and can see from the goal. Where one
+//!   surface passes over another, find the centre by its height with
+//!   [`NavMesh::nearest_reachable_at`] and take the spots round it with
+//!   [`NavMesh::spots_round_at`].
 //! - [`assign`] says which unit takes which spot, so that the units walk the
 //!   least in all and no two walks cross. It is the Hungarian method (Kuhn,
 //!   "The Hungarian Method for the Assignment Problem", Naval Research
@@ -68,6 +71,11 @@ impl NavMesh {
     /// within 100 m. A goal on ground to be avoided, in a wall, or on ground
     /// the group cannot get to, gets the centre on the nearest ground that it
     /// can. If there is none, or `from` is off the mesh, there are no spots.
+    /// Where one surface passes over another at the goal, the centre is on
+    /// the one with the lowest id, whatever surface the caller means: on a mesh
+    /// with heights, find the centre with
+    /// [`nearest_reachable_at`](NavMesh::nearest_reachable_at) and take the
+    /// spots round it with [`spots_round_at`](NavMesh::spots_round_at).
     ///
     /// The spots are places on a square lattice of side `spacing` through the
     /// centre, taken in order of their distance from it: the squares of the
@@ -76,7 +84,9 @@ impl NavMesh {
     /// ordinary ground, not blocked and not avoided, that is joined to the
     /// centre, and the centre has it in [`line_of_sight`](NavMesh::line_of_sight),
     /// so that no spot is round a wall from the goal. The first spot is the
-    /// centre itself.
+    /// centre itself, unless the centre lies a rounding outside the ground it
+    /// was moved onto, as a point moved onto a slanted edge can: then the
+    /// first spot is the nearest place of the lattice that is on the ground.
     ///
     /// The search stops at `count` spots, or at 32 lattice steps from the
     /// centre, so a goal in a pocket of ground that has room for fewer spots
@@ -91,13 +101,45 @@ impl NavMesh {
         count: usize,
         spacing: Coord,
     ) -> Vec<Location> {
-        let mut spots = Vec::new();
         if count == 0 {
-            return spots;
+            return Vec::new();
         }
         let Some(centre) = self.nearest_reachable(from, goal, CENTRE_REACH) else {
-            return spots;
+            return Vec::new();
         };
+        self.spots_round_at(centre, count, spacing)
+    }
+
+    /// Spots round a `centre` that the caller has found: the part of
+    /// [`spots_round`](NavMesh::spots_round) that comes after the centre. Up to
+    /// `count` of them, at least `spacing` millimetres apart, the nearest to
+    /// the centre first. A `spacing` below 1 is taken as 1. The places, their
+    /// order, and the limits of `count` and of 32 lattice steps from the
+    /// centre are those of `spots_round`. The first spot is the centre itself,
+    /// unless the centre lies a rounding outside the ground it names, as a point
+    /// moved onto a slanted edge can: then it is the nearest place of the
+    /// lattice that is on the ground.
+    ///
+    /// Use it where one surface passes over another, such as a platform over a
+    /// plaza, and the group is to stand on the platform. On a mesh with heights,
+    /// find the centre with `nearest_reachable_at(from, goal, height, reach)`
+    /// ([`nearest_reachable_at`](NavMesh::nearest_reachable_at)), which gives
+    /// ordinary ground that the group can reach, on the surface nearest to
+    /// `height`. The spots follow the centre's own
+    /// surface, because the places are found by
+    /// [`line_of_sight`](NavMesh::line_of_sight), which walks from the
+    /// centre's polygon, and so do not jump to a surface that passes over or
+    /// under it.
+    ///
+    /// The centre is taken as given, so it is the caller's care that it is
+    /// ground the group can reach. A centre that is on no ground, under a
+    /// blocking obstacle or on a polygon the mesh does not have, gives no
+    /// spots.
+    pub fn spots_round_at(&self, centre: Location, count: usize, spacing: Coord) -> Vec<Location> {
+        let mut spots = Vec::new();
+        if count == 0 || self.piece_in(centre.poly.index(), centre.point).is_none() {
+            return spots;
+        }
         let step = i64::from(spacing.max(1));
         spots.reserve(count.min(256));
 

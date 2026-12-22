@@ -967,3 +967,1228 @@ fn the_storeys_of_a_block_map_meet_only_at_ramps() {
         assert!(ramp_to_deck >= map.ramps().len(), "seed {seed}");
     }
 }
+
+// Lookups by height
+
+/// Where the deck of the flyover passes over its road: the road is polygon 1
+/// there and the deck polygon 8.
+fn over_the_road() -> Point {
+    p(30 * M, 3 * M)
+}
+
+/// Any `i32`. (`Rng::below` gives 31 bits at most.)
+fn any_i32(rng: &mut Rng) -> i32 {
+    ((rng.below(1 << 16) << 16) | rng.below(1 << 16)) as u32 as i32
+}
+
+/// The costs of the cost areas of the random worlds.
+const COSTS: [u16; 6] = [1001, 1500, 2500, 4000, 8000, u16::MAX];
+
+/// A random map of 20 by 14 cells of 1 m with no heights, and over it, laid in
+/// one edit, obstacles of all three kinds: convex shapes of 0.3 m to 5.6 m, one
+/// in three of them ground to avoid, a wall and a cost area in turn, and a
+/// cost area over a quarter of the free cells.
+fn world_without_heights(seed: u64) -> (Map, NavMesh) {
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let map = Map::random(&mut rng, 20, 14, 22);
+    let mut mesh = map.navmesh();
+    let mut edit = mesh.edit_obstacles();
+    for k in 0..18 {
+        let middle = (rng.below(20_000) as i32, rng.below(14_000) as i32);
+        let size = 300 + rng.below(2500);
+        let hull = loop {
+            let mut spots = Vec::new();
+            for _ in 0..3 + rng.below(4) {
+                let mut near = |c: i32| c - size as i32 + rng.below(2 * size) as i32;
+                spots.push(p(near(middle.0), near(middle.1)));
+            }
+            let hull = convex_hull(&spots);
+            if hull.len() >= 3 {
+                break hull;
+            }
+        };
+        let kind = match k % 3 {
+            0 => ObstacleKind::Avoid,
+            1 => ObstacleKind::Blocked,
+            _ => ObstacleKind::Costly(COSTS[rng.below(COSTS.len())]),
+        };
+        edit.add(&hull, kind).unwrap();
+    }
+    for cell in (0..map.blocked.len()).filter(|&cell| !map.blocked[cell]) {
+        if rng.below(4) == 0 {
+            let cost = COSTS[rng.below(COSTS.len())];
+            edit.add(&map.cell_corners(cell), ObstacleKind::Costly(cost))
+                .unwrap();
+        }
+    }
+    drop(edit);
+    (map, mesh)
+}
+
+/// Lays `count` axis-aligned rectangles with whole-millimetre corners over a
+/// block map, in one edit, in the three kinds in turn: a wall, ground to avoid
+/// and a cost area. They lie over every storey under them. Returns the
+/// rectangles.
+fn lay_rectangles(mesh: &mut NavMesh, rng: &mut Rng, count: usize) -> Vec<[Point; 4]> {
+    let mut rectangles = Vec::new();
+    let mut edit = mesh.edit_obstacles();
+    for k in 0..count {
+        let (x, y) = (rng.below(48_000) as i32, rng.below(40_000) as i32);
+        let (width, height) = (1 + rng.below(7_000) as i32, 1 + rng.below(7_000) as i32);
+        let shape = [
+            p(x, y),
+            p(x + width, y),
+            p(x + width, y + height),
+            p(x, y + height),
+        ];
+        let kind = match k % 3 {
+            0 => ObstacleKind::Blocked,
+            1 => ObstacleKind::Avoid,
+            _ => ObstacleKind::Costly(2500),
+        };
+        edit.add(&shape, kind).unwrap();
+        rectangles.push(shape);
+    }
+    drop(edit);
+    rectangles
+}
+
+/// A point to look up on a block map: over the map, in a cell that has both
+/// storeys, round the map, anywhere, or at a corner of a rectangle laid over it
+/// or a millimetre from one. `middles` are the middles of the cells that have
+/// both storeys.
+fn block_map_point(rng: &mut Rng, rectangles: &[[Point; 4]], middles: &[Point]) -> Point {
+    match rng.below(8) {
+        0 | 1 => p(rng.below(48_000) as i32, rng.below(40_000) as i32),
+        2 | 3 if !middles.is_empty() => {
+            let middle = middles[rng.below(middles.len())];
+            let near = |c: i32, rng: &mut Rng| c + rng.below(4_001) as i32 - 2_000;
+            p(near(middle.x, rng), near(middle.y, rng))
+        }
+        4 => p(
+            rng.below(60_000) as i32 - 6_000,
+            rng.below(52_000) as i32 - 6_000,
+        ),
+        5 => p(any_i32(rng), any_i32(rng)),
+        _ if rectangles.is_empty() => p(0, 0),
+        _ => {
+            let corner = rectangles[rng.below(rectangles.len())][rng.below(4)];
+            let (dx, dy) = (rng.below(3) as i32 - 1, rng.below(3) as i32 - 1);
+            p(corner.x + dx, corner.y + dy)
+        }
+    }
+}
+
+/// The middles of the cells of a block map that have both storeys.
+fn middles_of_both_storeys(map: &BlockMap) -> Vec<Point> {
+    map.both_storeys()
+        .iter()
+        .map(|&(col, row)| map.centre(col, row))
+        .collect()
+}
+
+/// A height to ask for on a block map, whose storeys are 0 and `BlockMap::RISE`:
+/// either of them, the middle, near them, far off, or anything.
+fn block_map_height(rng: &mut Rng) -> Coord {
+    match rng.below(10) {
+        0 => 0,
+        1 => BlockMap::RISE,
+        2 => BlockMap::RISE / 2,
+        3 => BlockMap::RISE / 2 + rng.below(3) as i32 - 1,
+        4 => rng.below(14_001) as i32 - 4_000,
+        5 => -COORD_LIMIT,
+        6 => i32::MIN,
+        7 => i32::MAX,
+        8 => COORD_LIMIT,
+        _ => any_i32(rng),
+    }
+}
+
+/// The polygon `locate_at` should give, worked out from `locate_all` and
+/// `height_at`: the one of those that `p` is on whose ground is nearest in
+/// height to `height`, the lowest id on a tie. The heights are compared as
+/// they are: a height beyond the limit is further from every ground than the
+/// limit is, in the same order.
+fn locate_by_height(mesh: &NavMesh, p: Point, height: Coord) -> Option<PolyId> {
+    mesh.locate_all(p).into_iter().min_by_key(|&poly| {
+        let ground = i64::from(mesh.height_at(Location { poly, point: p }));
+        ((ground - i64::from(height)).abs(), poly)
+    })
+}
+
+/// What `nearest_at` should give on a mesh with no obstacles whose polygons are
+/// all axis-aligned rectangles, worked out by looking at every polygon that
+/// `allow` lets through: its point nearest to `at` is `at` moved into its box,
+/// and it is judged by the squared distance to that point plus the square of
+/// the difference between its ground there and the height asked. The least
+/// wins, the lowest id on a tie.
+fn nearest_by_looking_at_every_polygon(
+    mesh: &NavMesh,
+    at: Point,
+    height: Coord,
+    max_dist: Coord,
+    allow: impl Fn(PolyId) -> bool,
+) -> Option<Location> {
+    if !at.in_range() || max_dist < 0 {
+        return None;
+    }
+    let asked = i64::from(height.clamp(-COORD_LIMIT, COORD_LIMIT));
+    let mut best: Option<(i64, PolyId, Point)> = None;
+    for poly in polys(mesh).filter(|&poly| allow(poly)) {
+        let corners: Vec<Point> = mesh.corners(poly).collect();
+        let (lo_x, hi_x) = (
+            corners.iter().map(|c| c.x).min().unwrap(),
+            corners.iter().map(|c| c.x).max().unwrap(),
+        );
+        let (lo_y, hi_y) = (
+            corners.iter().map(|c| c.y).min().unwrap(),
+            corners.iter().map(|c| c.y).max().unwrap(),
+        );
+        let q = p(at.x.clamp(lo_x, hi_x), at.y.clamp(lo_y, hi_y));
+        let off = dist_sq(at, q);
+        if off > i64::from(max_dist) * i64::from(max_dist) {
+            continue;
+        }
+        let gap = i64::from(mesh.height_at(Location { poly, point: q })) - asked;
+        let judged = off + gap * gap;
+        if best.is_none_or(|(least, ..)| judged < least) {
+            best = Some((judged, poly, q));
+        }
+    }
+    best.map(|(_, poly, point)| Location { poly, point })
+}
+
+#[test]
+fn the_flyover_gives_each_height_its_own_surface() {
+    let mesh = flyover();
+    let at = over_the_road();
+    let (road, deck) = (PolyId(1), PolyId(8));
+    assert_eq!(mesh.locate_all(at), [road, deck]);
+    // The plain lookups take the lowest id, whatever the caller means.
+    assert_eq!(mesh.locate(at), Some(road));
+    assert_eq!(
+        mesh.nearest(at, 0),
+        Some(Location {
+            poly: road,
+            point: at
+        })
+    );
+
+    // Half way up is a tie, and it goes to the lowest id. Heights that are
+    // beyond the limit are read as the limit.
+    let half = FLYOVER_DECK / 2;
+    for (height, surface) in [
+        (0, road),
+        (FLYOVER_DECK, deck),
+        (half - 1, road),
+        (half, road),
+        (half + 1, deck),
+        (-5_000, road),
+        (30_000, deck),
+        (i32::MIN, road),
+        (i32::MAX, deck),
+    ] {
+        assert_eq!(mesh.locate_at(at, height), Some(surface), "height {height}");
+        assert_eq!(
+            mesh.nearest_at(at, height, 0),
+            Some(Location {
+                poly: surface,
+                point: at
+            }),
+            "height {height}"
+        );
+    }
+
+    // Where only one surface is, it is the answer at every height.
+    let only_deck = p(30 * M, -10 * M);
+    assert_eq!(mesh.locate_all(only_deck), [deck]);
+    for height in [0, FLYOVER_DECK, i32::MIN] {
+        assert_eq!(mesh.locate_at(only_deck, height), Some(deck));
+    }
+    // Off the mesh there is nothing, and so no answer.
+    for off in [p(100 * M, 100 * M), p(i32::MAX, i32::MIN), p(-1, -1)] {
+        assert_eq!(mesh.locate_at(off, 0), None);
+        assert_eq!(mesh.nearest_at(off, 0, 0), None);
+    }
+    assert_eq!(mesh.nearest_at(at, 0, -1), None);
+}
+
+#[test]
+fn the_height_chooses_among_what_is_in_reach_on_the_plan() {
+    let mesh = flyover();
+    let only_deck = p(30 * M, -10 * M);
+    // At the height of the road, the road is 10 m away on the plan and the
+    // deck is under the point: the road is judged 10 m, the deck 20 m.
+    let nearest = |height, reach| mesh.nearest_at(only_deck, height, reach);
+    let deck = Location {
+        poly: PolyId(8),
+        point: only_deck,
+    };
+    let road = Location {
+        poly: PolyId(1),
+        point: p(30 * M, 0),
+    };
+    assert_eq!(nearest(0, 0), Some(deck));
+    assert_eq!(nearest(0, 9_999), Some(deck));
+    assert_eq!(nearest(0, 10_000), Some(road));
+    assert_eq!(nearest(0, 1 << 30), Some(road));
+    // At the height of the deck the deck wins however far the road is in reach.
+    assert_eq!(nearest(FLYOVER_DECK, 1 << 30), Some(deck));
+    // Half way, the deck is judged 10 m of height, and the road 10 m of plan and
+    // 10 m of height: the deck is nearer.
+    assert_eq!(nearest(FLYOVER_DECK / 2, 1 << 30), Some(deck));
+    // The plain search has no height to go by: it takes the point as it is.
+    assert_eq!(mesh.nearest(only_deck, 1 << 30), Some(deck));
+}
+
+#[test]
+fn a_deck_beside_the_point_is_taken_only_within_reach_on_the_plan() {
+    let mesh = flyover();
+    // On the road, polygon 2, with the deck's span (polygon 8) 7 m away along x.
+    let at = p(40 * M, 3 * M);
+    let road = Location {
+        poly: PolyId(2),
+        point: at,
+    };
+    let deck = Location {
+        poly: PolyId(8),
+        point: p(33 * M, 3 * M),
+    };
+    assert_eq!(mesh.locate_all(at), [PolyId(2)]);
+    assert_eq!(mesh.nearest(at, 7 * M), Some(road));
+    for reach in [0, M, 6 * M, 6_999] {
+        assert_eq!(
+            mesh.nearest_at(at, FLYOVER_DECK, reach),
+            Some(road),
+            "{reach}"
+        );
+    }
+    for reach in [7 * M, 8 * M, 1 << 30] {
+        assert_eq!(
+            mesh.nearest_at(at, FLYOVER_DECK, reach),
+            Some(deck),
+            "{reach}"
+        );
+    }
+    // Asked at the road's own height, the deck is never worth it.
+    for reach in [0, 6 * M, 7 * M, 1 << 30] {
+        assert_eq!(mesh.nearest_at(at, 0, reach), Some(road), "{reach}");
+    }
+    // `locate_at` says what is under the point, and the deck is not.
+    assert_eq!(mesh.locate_at(at, FLYOVER_DECK), Some(PolyId(2)));
+}
+
+#[test]
+fn the_lookups_by_height_do_not_depend_on_the_numbering_of_the_polygons() {
+    // The same flyover with the deck's span before the road under it.
+    let mesh = flyover_reversed();
+    let at = over_the_road();
+    let (deck, road) = (PolyId(0), PolyId(7));
+    assert_eq!(mesh.locate_all(at), [deck, road]);
+    assert_eq!(height_at(&mesh, deck, at), FLYOVER_DECK);
+    assert_eq!(height_at(&mesh, road, at), 0);
+    // The plain lookups give the lower id, which is now the deck.
+    assert_eq!(mesh.locate(at), Some(deck));
+    assert_eq!(
+        mesh.nearest(at, 0),
+        Some(Location {
+            poly: deck,
+            point: at
+        })
+    );
+
+    // Half way is a tie, and the lower id is the deck now.
+    let half = FLYOVER_DECK / 2;
+    for (height, surface) in [
+        (0, road),
+        (FLYOVER_DECK, deck),
+        (half - 1, road),
+        (half, deck),
+        (half + 1, deck),
+        (i32::MIN, road),
+        (i32::MAX, deck),
+    ] {
+        assert_eq!(mesh.locate_at(at, height), Some(surface), "height {height}");
+        assert_eq!(
+            mesh.nearest_at(at, height, 0),
+            Some(Location {
+                poly: surface,
+                point: at
+            }),
+            "height {height}"
+        );
+    }
+    // The deck beside the point.
+    let beside = p(40 * M, 3 * M);
+    assert_eq!(
+        mesh.nearest_at(beside, FLYOVER_DECK, 6 * M).unwrap().poly,
+        PolyId(6)
+    );
+    assert_eq!(
+        mesh.nearest_at(beside, FLYOVER_DECK, 7 * M),
+        Some(Location {
+            poly: deck,
+            point: p(33 * M, 3 * M)
+        })
+    );
+}
+
+#[test]
+fn a_tie_goes_to_the_lowest_id_whichever_of_the_polygons_the_search_meets_first() {
+    // A row of nine squares 1 m across, each in a cell of the lookup grid of
+    // its own. The three in the middle are 100 m up. At the height 0, from the
+    // middle of the fifth, the squares on either side of them are judged
+    // alike, 1500 mm away on the plan; and the search meets the one on the
+    // left a ring before the one on the right.
+    let row = |order: [i32; 9]| {
+        let squares: Vec<Vec<(i32, i32, i32)>> = order
+            .iter()
+            .map(|&k| {
+                let up = if (3..=5).contains(&k) { 100 * M } else { 0 };
+                let x = k * M;
+                vec![(x, 0, up), (x + M, 0, up), (x + M, M, up), (x, M, up)]
+            })
+            .collect();
+        let slices: Vec<&[(i32, i32, i32)]> = squares.iter().map(Vec::as_slice).collect();
+        mesh_in_mm(&slices)
+    };
+    let at = p(4_500, 500);
+    // The square at 2 m is polygon 8, and the one at 6 m is polygon 0.
+    let mesh = row([6, 0, 1, 3, 4, 5, 7, 8, 2]);
+    let expected = |poly, x| {
+        Some(Location {
+            poly: PolyId(poly),
+            point: p(x, 500),
+        })
+    };
+    assert_eq!(mesh.nearest_at(at, 0, 2 * M), expected(0, 6_000));
+    // The same row with the numbers of the two swapped.
+    let mesh = row([2, 0, 1, 3, 4, 5, 7, 8, 6]);
+    assert_eq!(mesh.nearest_at(at, 0, 2 * M), expected(0, 2_000 + M));
+    // From a place on the left side, which joins the squares at 0 and 1 m and
+    // 2 m, the one on the right is not reachable, and the tie is not there.
+    let from = Location {
+        poly: PolyId(0),
+        point: p(2_500, 500),
+    };
+    assert_eq!(
+        mesh.nearest_reachable_at(from, at, 0, 2 * M),
+        expected(0, 3_000)
+    );
+    // With less reach than that, neither is in it.
+    assert_eq!(mesh.nearest_at(at, 0, 1_499), expected(4, 4_500));
+}
+
+#[test]
+fn locate_at_gives_each_storey_at_the_middle_of_a_cell_of_a_block_map() {
+    let mut checked = 0;
+    for seed in 1..=20 {
+        let map = BlockMap::new(seed);
+        let mesh = &map.mesh;
+        for &(col, row) in &map.both_storeys() {
+            let (ground, deck) = (map.ground(col, row).unwrap(), map.deck(col, row).unwrap());
+            assert!(ground < deck, "seed {seed}");
+            let centre = map.centre(col, row);
+            let half = BlockMap::RISE / 2;
+            // The storeys, and the middle, where the tie goes to the ground.
+            for (height, storey) in [
+                (0, ground),
+                (BlockMap::RISE, deck),
+                (half - 1, ground),
+                (half, ground),
+                (half + 1, deck),
+                (i32::MIN, ground),
+                (i32::MAX, deck),
+            ] {
+                assert_eq!(
+                    mesh.locate_at(centre, height),
+                    Some(storey),
+                    "seed {seed} cell ({col}, {row}) height {height}"
+                );
+                assert_eq!(
+                    mesh.nearest_at(centre, height, 0),
+                    Some(Location {
+                        poly: storey,
+                        point: centre
+                    }),
+                    "seed {seed} cell ({col}, {row}) height {height}"
+                );
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked >= 20, "{checked} cells");
+}
+
+#[test]
+fn locate_at_is_the_nearest_in_height_of_what_locate_all_lists_with_obstacles_laid() {
+    let (mut points, mut over_two, mut none, mut differ_from_locate, mut ties) = (0, 0, 0, 0, 0);
+    for seed in 1..=20 {
+        let mut map = BlockMap::new(seed);
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let rectangles = lay_rectangles(&mut map.mesh, &mut rng, 15);
+        let middles = middles_of_both_storeys(&map);
+        let mesh = &map.mesh;
+        for _ in 0..150 {
+            let at = block_map_point(&mut rng, &rectangles, &middles);
+            let listed = mesh.locate_all(at);
+            for _ in 0..6 {
+                let height = block_map_height(&mut rng);
+                let expected = locate_by_height(mesh, at, height);
+                assert_eq!(
+                    mesh.locate_at(at, height),
+                    expected,
+                    "seed {seed} at {at:?} height {height}"
+                );
+                // It is `None` exactly where `locate` is, and one of the
+                // polygons listed otherwise.
+                assert_eq!(expected.is_none(), listed.is_empty());
+                assert_eq!(
+                    mesh.locate_at(at, height),
+                    expected.filter(|poly| listed.contains(poly))
+                );
+                points += 1;
+                differ_from_locate += usize::from(expected != mesh.locate(at));
+            }
+            over_two += usize::from(listed.len() >= 2);
+            none += usize::from(listed.is_empty());
+            // A tie in height between two polygons goes to the lowest.
+            if let [first, second, ..] = listed[..] {
+                let (a, b) = (
+                    i64::from(height_at(mesh, first, at)),
+                    i64::from(height_at(mesh, second, at)),
+                );
+                let middle = (a + b) / 2;
+                if (a + b) % 2 == 0 && a != b && listed.len() == 2 {
+                    assert_eq!(mesh.locate_at(at, middle as Coord), Some(first));
+                    ties += 1;
+                }
+            }
+        }
+    }
+    assert!(points == 20 * 150 * 6);
+    assert!(over_two > 300, "{over_two} points on more than one polygon");
+    assert!(none > 300, "{none} points on none");
+    assert!(
+        differ_from_locate > 1000,
+        "{differ_from_locate} answers that `locate` does not give"
+    );
+    assert!(ties > 50, "{ties} ties");
+}
+
+// Where a lookup judges by plan distance and height together, the answers of
+// the plain lookups must be exactly what they were, and the new ones must be
+// those of a search that looks at everything.
+
+#[test]
+fn nearest_at_is_what_looking_at_every_polygon_gives_where_no_obstacle_is_laid() {
+    let (mut asked, mut found, mut moved, mut up, mut reached_up) = (0, 0, 0, 0, 0);
+    for seed in 1..=20 {
+        let map = BlockMap::new(seed);
+        let mesh = &map.mesh;
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let middles = middles_of_both_storeys(&map);
+        for _ in 0..200 {
+            let at = block_map_point(&mut rng, &[], &middles);
+            let height = block_map_height(&mut rng);
+            let reach = [
+                -1,
+                0,
+                1,
+                300,
+                1_000,
+                2_500,
+                6_000,
+                20_000,
+                1 << 30,
+                i32::MAX,
+            ][rng.below(10)];
+            let expected = nearest_by_looking_at_every_polygon(mesh, at, height, reach, |_| true);
+            let got = mesh.nearest_at(at, height, reach);
+            assert_eq!(
+                got, expected,
+                "seed {seed} at {at:?} height {height} reach {reach}"
+            );
+            asked += 1;
+            found += usize::from(got.is_some());
+            moved += usize::from(got.is_some_and(|r| r.point != at));
+            up += usize::from(got.is_some_and(|r| mesh.height_at(r) > BlockMap::RISE / 2));
+
+            // The same from a place, over the polygons a route from there
+            // reaches, which with no obstacles are those of its island.
+            let from_poly = PolyId(rng.below(mesh.polygon_count()) as u32);
+            let from = Location {
+                poly: from_poly,
+                point: mesh.corners(from_poly).next().unwrap(),
+            };
+            let expected = nearest_by_looking_at_every_polygon(mesh, at, height, reach, |poly| {
+                mesh.island(poly) == mesh.island(from_poly)
+            });
+            let got = mesh.nearest_reachable_at(from, at, height, reach);
+            assert_eq!(
+                got, expected,
+                "seed {seed} from {from:?} at {at:?} height {height} reach {reach}"
+            );
+            reached_up += usize::from(got.is_some_and(|r| mesh.height_at(r) > BlockMap::RISE / 2));
+        }
+    }
+    assert_eq!(asked, 4000);
+    assert!(found > 2000, "{found} answers");
+    assert!(moved > 300, "{moved} answers away from the point");
+    assert!(
+        up > 250 && reached_up > 150,
+        "{up} and {reached_up} answers up"
+    );
+}
+
+#[test]
+fn nearest_at_is_no_worse_than_any_place_sampled_with_obstacles_laid() {
+    // Every place within reach on the plan, on a lattice of 500 mm, is
+    // compared with the answer: no place on the ground may be judged better.
+    //
+    // The comparison needs no allowance for rounding, for the places it is made
+    // at. The answer is judged at the point it gives, exactly as the search
+    // judged it. A place on a polygon that is flat (the ground and the decks)
+    // has a height that is a whole number of millimetres, the same all over the
+    // polygon. The pieces of these maps are rectangles with whole-millimetre
+    // corners, so the point of a piece nearest to `p` is exact, and it is no
+    // farther than the place from `p`, so the search judged it no worse. The
+    // sampled places are therefore never judged better.
+    //
+    // A ramp is not compared place by place, because the brief that this
+    // comparison was drawn from does not hold there. A piece is judged at its
+    // point nearest to `p` on the plan, and not at its best point, and on a
+    // ramp the height changes along the piece: a place further up it can be
+    // judged better than that point. A ramp is compared at the one place where
+    // it is judged whatever its slope, `p` itself, if it is on one.
+    let (mut asked, mut answered, mut sampled, mut on_ground, mut exact) = (0, 0, 0, 0, 0);
+    for seed in 1..=20 {
+        let mut map = BlockMap::new(seed);
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let rectangles = lay_rectangles(&mut map.mesh, &mut rng, 15);
+        let mesh = &map.mesh;
+        let flat: Vec<bool> = polys(mesh)
+            .map(|poly| {
+                let heights: Vec<Coord> = mesh.corner_heights(poly).collect();
+                heights.iter().all(|&h| h == heights[0])
+            })
+            .collect();
+        let middles = middles_of_both_storeys(&map);
+        for _ in 0..30 {
+            let at = block_map_point(&mut rng, &rectangles, &middles);
+            if !at.in_range() {
+                continue;
+            }
+            let height = block_map_height(&mut rng);
+            let reach = [0, 300, 1_000, 2_500, 6_000][rng.below(5)];
+            let judged = |poly: PolyId, q: Point| -> i64 {
+                let asked = i64::from(height.clamp(-COORD_LIMIT, COORD_LIMIT));
+                let gap = i64::from(mesh.height_at(Location { poly, point: q })) - asked;
+                dist_sq(at, q) + gap * gap
+            };
+            let answer = mesh.nearest_at(at, height, reach);
+            asked += 1;
+            let beaten = answer.map_or(i64::MAX, |r| judged(r.poly, r.point));
+            if let Some(r) = answer {
+                answered += 1;
+                // Within reach on the plan, and on the ground.
+                assert!(
+                    dist_sq(at, r.point) <= i64::from(reach) * i64::from(reach),
+                    "seed {seed} at {at:?}: {r:?} is out of reach"
+                );
+                assert!(
+                    mesh.locate_all(r.point).contains(&r.poly),
+                    "seed {seed} at {at:?}: {r:?} is not on its polygon"
+                );
+            }
+            // A point on a polygon at exactly the height asked is unchanged.
+            let here = mesh.locate_all(at);
+            let exactly = here.iter().find(|&&poly| {
+                i64::from(mesh.height_at(Location { poly, point: at }))
+                    == i64::from(height.clamp(-COORD_LIMIT, COORD_LIMIT))
+            });
+            if let Some(&poly) = exactly {
+                assert_eq!(
+                    answer,
+                    Some(Location { poly, point: at }),
+                    "seed {seed} at {at:?}"
+                );
+                exact += 1;
+            }
+            // The point itself, on any polygon it is on, a ramp too.
+            for &poly in &here {
+                assert!(
+                    judged(poly, at) >= beaten,
+                    "seed {seed} at {at:?} on {poly:?}"
+                );
+            }
+            // The lattice.
+            let mut any_ground = false;
+            for x in ((at.x - reach).div_euclid(500) * 500..=at.x + reach).step_by(500) {
+                for y in ((at.y - reach).div_euclid(500) * 500..=at.y + reach).step_by(500) {
+                    let q = p(x, y);
+                    if !q.in_range() || dist_sq(at, q) > i64::from(reach) * i64::from(reach) {
+                        continue;
+                    }
+                    sampled += 1;
+                    for poly in mesh.locate_all(q) {
+                        any_ground = true;
+                        if flat[poly.index()] {
+                            assert!(
+                                judged(poly, q) >= beaten,
+                                "seed {seed} at {at:?} height {height} reach {reach}: {answer:?} is beaten by {poly:?} at {q:?}"
+                            );
+                        }
+                    }
+                }
+            }
+            // If a place within reach is on the ground, there is an answer.
+            if any_ground {
+                assert!(answer.is_some(), "seed {seed} at {at:?} reach {reach}");
+                on_ground += 1;
+            }
+        }
+    }
+    assert!(asked > 500, "{asked} questions");
+    assert!(answered > 300, "{answered} answers");
+    assert!(sampled > 20_000, "{sampled} places sampled");
+    assert!(
+        on_ground > 250,
+        "{on_ground} questions with ground in reach"
+    );
+    assert!(exact > 20, "{exact} points on ground at the height asked");
+}
+
+// With no heights, there is nothing to choose by
+
+/// A place for a unit on a mesh: a point of the ground, mostly, or a place
+/// that is not (a polygon that is not there, or a point that is off its polygon).
+fn some_place(rng: &mut Rng, mesh: &NavMesh) -> Location {
+    if rng.below(10) < 8 {
+        let at = p(rng.below(20_000) as i32, rng.below(14_000) as i32);
+        if let Some(place) = mesh.nearest(at, 3_000) {
+            return place;
+        }
+    }
+    Location {
+        poly: PolyId(rng.below(mesh.polygon_count() + 2) as u32),
+        point: p(rng.below(20_000) as i32, rng.below(14_000) as i32),
+    }
+}
+
+#[test]
+fn on_a_mesh_with_no_heights_each_lookup_by_height_gives_what_its_twin_gives() {
+    let mut rng = Rng(0xC0FFEE);
+    let reaches = [-1, 0, 400, 2_500, 20_000, 100_000, i32::MAX];
+    let (mut points, mut on_ground, mut in_obstacles, mut off_the_mesh) = (0, 0, 0, 0);
+    let (mut snapped, mut reachable, mut spotted, mut spots_found) = (0, 0, 0, 0);
+    for seed in 1..=10 {
+        let (_, mesh) = world_without_heights(seed);
+        assert!(!mesh.has_heights());
+        for k in 0..250 {
+            let at = match rng.below(6) {
+                0..=2 => p(rng.below(20_000) as i32, rng.below(14_000) as i32),
+                3 => p(
+                    rng.below(26_000) as i32 - 3_000,
+                    rng.below(20_000) as i32 - 3_000,
+                ),
+                4 => p(any_i32(&mut rng), any_i32(&mut rng)),
+                _ => [
+                    p(i32::MIN, i32::MIN),
+                    p(i32::MAX, i32::MAX),
+                    p(i32::MIN, i32::MAX),
+                    p(COORD_LIMIT, COORD_LIMIT),
+                    p(-COORD_LIMIT, COORD_LIMIT),
+                    p(COORD_LIMIT + 1, 0),
+                ][rng.below(6)],
+            };
+            points += 1;
+            on_ground += usize::from(mesh.locate(at).is_some());
+            // Inside the map, but on no ground: in a wall or in a blocked cell.
+            in_obstacles += usize::from(
+                mesh.locate(at).is_none()
+                    && (0..20_000).contains(&at.x)
+                    && (0..14_000).contains(&at.y),
+            );
+            off_the_mesh += usize::from(!(0..20_000).contains(&at.x));
+
+            // Heights of every kind, and each reach, for the same point.
+            let heights = [
+                0,
+                i32::MIN,
+                i32::MAX,
+                any_i32(&mut rng),
+                COORD_LIMIT + 1,
+                -COORD_LIMIT - 1,
+            ];
+            let height = heights[rng.below(heights.len())];
+            let reach = reaches[rng.below(reaches.len())];
+            assert_eq!(
+                mesh.locate_at(at, height),
+                mesh.locate(at),
+                "seed {seed} {at:?} {height}"
+            );
+            let near = mesh.nearest_at(at, height, reach);
+            assert_eq!(
+                near,
+                mesh.nearest(at, reach),
+                "seed {seed} {at:?} {height} {reach}"
+            );
+            snapped += usize::from(near.is_some_and(|near| near.point != at));
+
+            let from = some_place(&mut rng, &mesh);
+            let reachable_at = mesh.nearest_reachable_at(from, at, height, reach);
+            assert_eq!(
+                reachable_at,
+                mesh.nearest_reachable(from, at, reach),
+                "seed {seed} from {from:?} to {at:?} {height} {reach}"
+            );
+            reachable += usize::from(reachable_at.is_some());
+
+            // Spots: the centre from `nearest_reachable`, then `spots_round_at`
+            // is `spots_round`, and an empty answer where there is no centre.
+            if k % 5 == 0 {
+                let count = [0, 1, 6, 20][rng.below(4)];
+                let spacing = [-5, 0, 1, 400, 1_200, 5_000][rng.below(6)];
+                let goal = if rng.below(3) == 0 {
+                    at
+                } else {
+                    some_place(&mut rng, &mesh).point
+                };
+                let centre = mesh.nearest_reachable(from, goal, 100_000);
+                let spots = mesh.spots_round(from, goal, count, spacing);
+                let again = centre.map_or_else(Vec::new, |centre| {
+                    mesh.spots_round_at(centre, count, spacing)
+                });
+                assert_eq!(
+                    spots, again,
+                    "seed {seed} from {from:?} to {goal:?} {count} {spacing}"
+                );
+                spotted += 1;
+                spots_found += usize::from(!spots.is_empty());
+                if let (Some(centre), Some(first)) = (centre, spots.first()) {
+                    // The centre is the first spot where it sees itself. A
+                    // centre that is snapped onto a slanted edge can lie a
+                    // rounding outside its ground, and then it does not.
+                    let sees_itself = mesh.line_of_sight(centre, centre.point).is_some();
+                    assert_eq!(first.point == centre.point, sees_itself);
+                    assert!(spots.len() <= count);
+                    for spot in &spots {
+                        assert_eq!(mesh.line_of_sight(centre, spot.point), Some(*spot));
+                    }
+                }
+            }
+        }
+    }
+    assert!(points >= 2_000, "{points} points");
+    assert!(on_ground > 400, "{on_ground} points on the ground");
+    assert!(
+        in_obstacles > 150,
+        "{in_obstacles} points in walls and blocked cells"
+    );
+    assert!(off_the_mesh > 400, "{off_the_mesh} points off the mesh");
+    assert!(snapped > 150, "{snapped} points moved onto the mesh");
+    assert!(
+        reachable > 300,
+        "{reachable} points with ground a unit can reach"
+    );
+    assert!(
+        spotted >= 500 && spots_found > 150,
+        "{spotted} and {spots_found} groups"
+    );
+}
+
+#[test]
+fn a_height_beyond_the_limit_reads_as_the_limit_and_nothing_overflows() {
+    // Two squares 1 m across, one over the other, in the far corner of the
+    // range: the lower at the lowest height there is and the upper at the
+    // highest, so that the heights are as far apart as heights can be.
+    let (low, high) = (-COORD_LIMIT, COORD_LIMIT);
+    let corner = |x: i32, y: i32| [p(x, y), p(x + M, y), p(x + M, y + M), p(x, y + M)];
+    let vertices = [corner(low, low), corner(low, low)].concat();
+    let heights = [low, low, low, low, high, high, high, high];
+    let mesh =
+        NavMesh::from_polygons_with_heights(&vertices, &heights, &[[0, 1, 2, 3], [4, 5, 6, 7]])
+            .unwrap();
+    let (lower, upper) = (PolyId(0), PolyId(1));
+    let at = p(low + 500, low + 500);
+    assert_eq!(mesh.locate_all(at), [lower, upper]);
+    let farthest = p(COORD_LIMIT, COORD_LIMIT);
+    for (height, surface) in [
+        (i32::MIN, lower),
+        (-COORD_LIMIT - 1, lower),
+        (-COORD_LIMIT, lower),
+        (-1, lower),
+        // Half way is a tie, and the tie goes to the lowest id.
+        (0, lower),
+        (1, upper),
+        (COORD_LIMIT, upper),
+        (COORD_LIMIT + 1, upper),
+        (i32::MAX, upper),
+    ] {
+        assert_eq!(mesh.locate_at(at, height), Some(surface), "{height}");
+        // The point is on the mesh: the answer is where it stands.
+        let near = Location {
+            poly: surface,
+            point: at,
+        };
+        assert_eq!(mesh.nearest_at(at, height, 0), Some(near), "{height}");
+        // From the far corner of the range, a whole range away, by the most the
+        // squared distance and the squared gap can come to.
+        let one = |height| mesh.nearest_at(farthest, height, i32::MAX).unwrap();
+        let clamped = height.clamp(-COORD_LIMIT, COORD_LIMIT);
+        assert_eq!(one(height), one(clamped), "{height}");
+        assert_eq!(one(height).poly, surface, "{height}");
+        let from = Location {
+            poly: lower,
+            point: at,
+        };
+        let reached = mesh.nearest_reachable_at(from, farthest, height, i32::MAX);
+        // Two polygons that do not join: only the lower can be reached.
+        assert_eq!(reached.map(|r| r.poly), Some(lower), "{height}");
+        let centre = Location {
+            poly: surface,
+            point: at,
+        };
+        assert_eq!(mesh.spots_round_at(centre, 3, 500).len(), 3);
+    }
+    // And the same on a mesh whose ground is nowhere near the limit.
+    let mesh = flyover();
+    for point in [
+        p(COORD_LIMIT, COORD_LIMIT),
+        p(-COORD_LIMIT, 7),
+        over_the_road(),
+    ] {
+        for (height, limit) in [(i32::MAX, COORD_LIMIT), (i32::MIN, -COORD_LIMIT)] {
+            assert_eq!(
+                mesh.nearest_at(point, height, i32::MAX),
+                mesh.nearest_at(point, limit, i32::MAX)
+            );
+            assert_eq!(mesh.locate_at(point, height), mesh.locate_at(point, limit));
+        }
+    }
+}
+
+// Reaching, and standing on, a surface
+
+/// Where a group on the plaza starts, east of the ramp to the platform of
+/// [`platform`], and where it is sent: the middle of the platform, over the
+/// plaza.
+fn plaza_start_and_platform_goal() -> (Location, Point) {
+    let start = Location {
+        poly: PolyId(1),
+        point: p(35 * M, 2 * M),
+    };
+    (start, p(30 * M, 10 * M))
+}
+
+#[test]
+fn nearest_reachable_at_chooses_the_platform_or_the_plaza_by_the_height() {
+    let mesh = platform();
+    let (start, goal) = plaza_start_and_platform_goal();
+    let on = |poly| {
+        Some(Location {
+            poly: PolyId(poly),
+            point: goal,
+        })
+    };
+    assert_eq!(mesh.locate_all(goal), [PolyId(3), PolyId(5)]);
+    // The plain lookup takes the plaza, the lower id.
+    assert_eq!(mesh.nearest_reachable(start, goal, 2_000), on(3));
+    assert_eq!(mesh.nearest_reachable_at(start, goal, 0, 2_000), on(3));
+    assert_eq!(
+        mesh.nearest_reachable_at(start, goal, PLATFORM_TOP, 2_000),
+        on(5)
+    );
+    assert_eq!(
+        mesh.nearest_reachable_at(start, goal, PLATFORM_TOP, 0),
+        on(5)
+    );
+    assert_eq!(mesh.nearest_reachable_at(start, goal, i32::MAX, 0), on(5));
+    assert_eq!(mesh.nearest_reachable_at(start, goal, i32::MIN, 0), on(3));
+    // Half way up is a tie, and the lower id is the plaza.
+    assert_eq!(
+        mesh.nearest_reachable_at(start, goal, PLATFORM_TOP / 2, 0),
+        on(3)
+    );
+    assert_eq!(
+        mesh.nearest_reachable_at(start, goal, PLATFORM_TOP / 2 + 1, 0),
+        on(5)
+    );
+    // The platform is reached, over the ramp.
+    let route = mesh
+        .find_path_between(
+            start,
+            mesh.nearest_reachable_at(start, goal, PLATFORM_TOP, 2_000)
+                .unwrap(),
+        )
+        .unwrap();
+    assert!(route.corridor.contains(&PolyId(4)));
+    assert_eq!(route.corridor.last(), Some(&PolyId(5)));
+    // A reach of less than nothing finds nothing.
+    assert_eq!(
+        mesh.nearest_reachable_at(start, goal, PLATFORM_TOP, -1),
+        None
+    );
+    // From nowhere, there is no reach.
+    let nowhere = Location {
+        poly: PolyId(99),
+        point: goal,
+    };
+    assert_eq!(
+        mesh.nearest_reachable_at(nowhere, goal, PLATFORM_TOP, 2_000),
+        None
+    );
+}
+
+#[test]
+fn nearest_reachable_at_leaves_out_ground_to_avoid_and_ground_cut_off() {
+    let mut mesh = platform();
+    let (start, goal) = plaza_start_and_platform_goal();
+    // Ground to avoid over the middle of the platform and, as an obstacle cuts
+    // every surface, the plaza under it.
+    let avoided = rect(28, 9, 32, 11);
+    mesh.add_obstacle(&avoided, ObstacleKind::Avoid).unwrap();
+    let there = mesh
+        .nearest_reachable_at(start, goal, PLATFORM_TOP, 5_000)
+        .unwrap();
+    assert_eq!(there.poly, PolyId(5));
+    // On the edge of the avoided ground, a metre from the goal.
+    assert_eq!(dist(there.point, goal), M as i64);
+    assert_eq!(height_at(&mesh, there.poly, there.point), PLATFORM_TOP);
+    assert!(mesh.find_path_between(start, there).is_some());
+    // Where the platform is walled off the plaza is the nearest it gets.
+    mesh.add_obstacle(&rect(19, 7, 39, 13), ObstacleKind::Blocked)
+        .unwrap();
+    let below = mesh.nearest_reachable_at(start, goal, PLATFORM_TOP, 5_000);
+    assert!(below.is_none_or(|at| at.poly != PolyId(5)), "{below:?}");
+}
+
+#[test]
+fn nearest_reachable_at_gives_a_place_a_route_reaches_on_block_maps_with_obstacles() {
+    let (mut asked, mut answered, mut routed, mut on_decks) = (0, 0, 0, 0);
+    for seed in 1..=20 {
+        let mut map = BlockMap::new(seed);
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let rectangles = lay_rectangles(&mut map.mesh, &mut rng, 15);
+        let middles = middles_of_both_storeys(&map);
+        let mesh = &map.mesh;
+        for _ in 0..60 {
+            // From a place on the ground, if the point has ground near it.
+            let start = block_map_point(&mut rng, &rectangles, &middles);
+            let Some(from) = mesh.nearest(start, 2_000) else {
+                continue;
+            };
+            let at = block_map_point(&mut rng, &rectangles, &middles);
+            let height = block_map_height(&mut rng);
+            let reach = [0, 1_000, 6_000, 1 << 30][rng.below(4)];
+            asked += 1;
+            if let Some(found) = mesh.nearest_reachable_at(from, at, height, reach) {
+                answered += 1;
+                assert!(
+                    mesh.find_path_between(from, found).is_some(),
+                    "seed {seed} from {from:?} to {found:?}"
+                );
+                routed += 1;
+                assert!(dist_sq(at, found.point) <= i64::from(reach) * i64::from(reach));
+                on_decks += usize::from(mesh.height_at(found) == BlockMap::RISE);
+            }
+        }
+    }
+    assert!(asked > 600, "{asked} questions");
+    assert!(
+        answered > 300 && routed == answered,
+        "{answered} answers, {routed} routed"
+    );
+    assert!(on_decks > 20, "{on_decks} answers on a deck");
+}
+
+#[test]
+fn spots_round_a_centre_follow_the_surface_the_centre_is_on() {
+    let mesh = platform();
+    let (start, goal) = plaza_start_and_platform_goal();
+    let ids = |spots: &[Location]| -> Vec<PolyId> { spots.iter().map(|spot| spot.poly).collect() };
+
+    // The plain spots are on the plaza, under the platform.
+    let plain = mesh.spots_round(start, goal, 6, 1_500);
+    assert_eq!(ids(&plain), [PolyId(3); 6]);
+
+    // A centre found at the height of the platform gives spots on it.
+    let top = mesh
+        .nearest_reachable_at(start, goal, PLATFORM_TOP, 2_000)
+        .unwrap();
+    assert_eq!(
+        top,
+        Location {
+            poly: PolyId(5),
+            point: goal
+        }
+    );
+    let up = mesh.spots_round_at(top, 6, 1_500);
+    assert_eq!(ids(&up), [PolyId(5); 6]);
+    assert_eq!(up[0], top);
+    for spot in &up {
+        assert_eq!(mesh.height_at(*spot), PLATFORM_TOP);
+        assert!(mesh.find_path_between(start, *spot).is_some(), "{spot:?}");
+    }
+    // They are on a lattice of side 1500 round the goal, nearest first.
+    assert_eq!(
+        up.iter().map(|spot| spot.point).collect::<Vec<_>>(),
+        [
+            goal,
+            p(goal.x, goal.y - 1_500),
+            p(goal.x - 1_500, goal.y),
+            p(goal.x + 1_500, goal.y),
+            p(goal.x, goal.y + 1_500),
+            p(goal.x - 1_500, goal.y - 1_500),
+        ]
+    );
+
+    // A centre found at the height of the plaza gives the plain spots.
+    let low = mesh.nearest_reachable_at(start, goal, 0, 2_000).unwrap();
+    assert_eq!(
+        low,
+        Location {
+            poly: PolyId(3),
+            point: goal
+        }
+    );
+    let down = mesh.spots_round_at(low, 6, 1_500);
+    assert_eq!(ids(&down), [PolyId(3); 6]);
+    assert_eq!(down, plain);
+
+    // The count and the spacing are those of `spots_round`.
+    assert!(mesh.spots_round_at(top, 0, 1_500).is_empty());
+    assert_eq!(mesh.spots_round_at(top, 3, 1_500), up[..3]);
+    assert_eq!(
+        mesh.spots_round_at(top, 6, 0),
+        mesh.spots_round_at(top, 6, 1)
+    );
+    assert_eq!(
+        mesh.spots_round_at(top, 6, -9),
+        mesh.spots_round_at(top, 6, 1)
+    );
+    // The search stops 32 steps from the centre: on open ground, at every place
+    // of the lattice that is no more than 32 steps away.
+    let open = field();
+    let middle = standing(&open, p(10 * M, 10 * M));
+    let all = open.spots_round_at(middle, usize::MAX, 100);
+    let disc = (-32..=32_i32)
+        .flat_map(|i| (-32..=32_i32).map(move |j| (i, j)))
+        .filter(|&(i, j)| i * i + j * j <= 32 * 32)
+        .count();
+    assert_eq!(all.len(), disc);
+    assert_eq!(all, open.spots_round(middle, middle.point, usize::MAX, 100));
+    // The spots go on as far as sight goes from the centre, down the ramp and
+    // out onto the ground beyond it, but never to the plaza under the platform.
+    let many = mesh.spots_round_at(top, 1_000, 1_500);
+    assert!(many.len() > 36, "{}", many.len());
+    assert!(many.iter().all(|spot| spot.poly != PolyId(3)));
+    assert!(many.iter().any(|spot| spot.poly == PolyId(4)));
+}
+
+#[test]
+fn a_centre_that_is_on_no_ground_gives_no_spots() {
+    let mut mesh = platform();
+    let (start, goal) = plaza_start_and_platform_goal();
+    // A polygon the mesh does not have, and a point off its polygon.
+    let missing = Location {
+        poly: PolyId(99),
+        point: goal,
+    };
+    assert!(mesh.spots_round_at(missing, 6, 1_500).is_empty());
+    let off = Location {
+        poly: PolyId(5),
+        point: p(0, 0),
+    };
+    assert!(mesh.spots_round_at(off, 6, 1_500).is_empty());
+    // Under a blocking obstacle, whichever surface the centre names.
+    mesh.add_obstacle(&rect(28, 9, 32, 11), ObstacleKind::Blocked)
+        .unwrap();
+    for poly in [PolyId(3), PolyId(5)] {
+        let centre = Location { poly, point: goal };
+        assert!(mesh.spots_round_at(centre, 6, 1_500).is_empty(), "{poly:?}");
+    }
+    // Beside it the centre is ground, on the platform at its height.
+    let top = mesh
+        .nearest_reachable_at(start, goal, PLATFORM_TOP, 2_000)
+        .unwrap();
+    assert_eq!(top.poly, PolyId(5));
+    assert!(
+        mesh.spots_round_at(top, 6, 1_500)
+            .iter()
+            .all(|spot| spot.poly == PolyId(5))
+    );
+}
+
+#[test]
+fn a_group_is_put_on_the_deck_or_on_the_ground_by_the_height_of_its_centre_on_block_maps() {
+    let (mut decks, mut grounds) = (0, 0);
+    for seed in 1..=20 {
+        let map = BlockMap::new(seed);
+        let mesh = &map.mesh;
+        for &(col, row) in &map.both_storeys() {
+            let (ground, deck) = (map.ground(col, row).unwrap(), map.deck(col, row).unwrap());
+            // From the ground at the foot of a ramp that climbs to this deck.
+            let landing = map
+                .landings()
+                .iter()
+                .find(|&&(c, r)| mesh.island(map.ground(c, r).unwrap()) == mesh.island(deck))
+                .unwrap_or_else(|| panic!("seed {seed}: no way up to ({col}, {row})"));
+            let from = Location {
+                poly: map.ground(landing.0, landing.1).unwrap(),
+                point: map.centre(landing.0, landing.1),
+            };
+            let goal = map.centre(col, row);
+
+            // On the deck.
+            let centre = mesh
+                .nearest_reachable_at(from, goal, BlockMap::RISE, 1_000)
+                .unwrap();
+            assert_eq!(
+                centre,
+                Location {
+                    poly: deck,
+                    point: goal
+                },
+                "seed {seed}"
+            );
+            let spots = mesh.spots_round_at(centre, 4, 1_000);
+            assert_eq!(spots.len(), 4, "seed {seed} cell ({col}, {row})");
+            for spot in &spots {
+                assert_eq!(spot.poly, deck, "seed {seed} cell ({col}, {row})");
+                assert_eq!(mesh.height_at(*spot), BlockMap::RISE);
+                assert!(mesh.find_path_between(from, *spot).is_some());
+            }
+            decks += 1;
+
+            // On the ground under it, if a route from the landing reaches it.
+            if mesh.island(ground) != mesh.island(from.poly) {
+                continue;
+            }
+            let centre = mesh.nearest_reachable_at(from, goal, 0, 1_000).unwrap();
+            assert_eq!(
+                centre,
+                Location {
+                    poly: ground,
+                    point: goal
+                },
+                "seed {seed}"
+            );
+            let spots = mesh.spots_round_at(centre, 4, 1_000);
+            assert_eq!(spots.len(), 4, "seed {seed} cell ({col}, {row})");
+            for spot in &spots {
+                assert_eq!(spot.poly, ground, "seed {seed} cell ({col}, {row})");
+                assert_eq!(mesh.height_at(*spot), 0);
+            }
+            // The plain spots are these, on the lower id.
+            assert_eq!(spots, mesh.spots_round(from, goal, 4, 1_000), "seed {seed}");
+            grounds += 1;
+        }
+    }
+    assert!(decks > 20, "{decks} cells with a deck checked");
+    assert!(
+        grounds > 0,
+        "{grounds} cells with ground under a deck checked"
+    );
+}

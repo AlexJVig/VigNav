@@ -26,7 +26,9 @@ file formats with it.
 - **Look up.** `locate` finds the polygon a point is on, and `locate_all` every
   polygon it is on, where surfaces overlap or two walls meet at a corner.
   `nearest` finds the closest point of the mesh, and `nearest_reachable` the
-  closest one a given unit can get to.
+  closest one a given unit can get to. On a mesh with heights, `locate_at`,
+  `nearest_at` and `nearest_reachable_at` take a height as well, and choose the
+  surface nearest to it where one passes over another.
 - **Route.** `find_path` and `find_path_between` return the corner points of a
   route and the polygons it crosses. `find_path` takes points and looks each
   up by itself; `find_path_between` takes places, so plan a unit's route from
@@ -64,10 +66,12 @@ file formats with it.
   `CrowdSettings::for_radius` gives the default settings with four distances
   made to fit a bigger unit.
 - **Group.** `NavMesh::spots_round` gives a spot for each unit of a group round
-  a goal, `assign` shares the spots out so that no walk is longer than it need
-  be and none cross, and `Crowd::move_group` sends the units: one route for the
-  group, the speed of its slowest member, and each member to its own spot. A
-  group of more than one class of unit, each class on its own mesh, goes with
+  a goal (`spots_round_at` gives them round a centre that the caller has found,
+  for a goal on a surface that passes over another), `assign` shares the spots
+  out so that no walk is longer than it need be and none cross, and
+  `Crowd::move_group` sends the units: one route for the group, the speed of its
+  slowest member, and each member to its own spot. A group of more than one
+  class of unit, each class on its own mesh, goes with
   `Crowd::move_group_by_layer`, which takes a route for each layer and makes the
   same group. The crowd says `GroupArrived` once each has reached its spot.
   `CrowdSettings::spot_swap_after` (off by default) lets a member that is kept
@@ -611,6 +615,16 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   The search stops at `count` spots or 32 lattice steps from the centre. The
   spots of a goal in a wall, on avoided ground, or on another island are on
   the nearest ground the group can use; with none within 100 m there are none.
+  The centre is on the lowest id where one surface passes over another.
+  `spots_round_at(centre, count, spacing)` is everything after the centre: the
+  caller finds the centre, with `nearest_reachable_at(from, goal, height,
+  reach)` on a mesh with heights, and the spots follow the centre's own
+  surface, because sight walks from the centre's polygon. A centre that is on no
+  ground, under a wall or on a polygon the mesh does not have, gives no spots.
+  The centre is taken as given: it is the caller's care that the group can
+  reach it. A centre that lies a rounding outside its ground, as a point
+  moved onto a slanted edge can, is not itself a spot. The first spot is then
+  the nearest place of the lattice that is on the ground.
 - **Who takes which.** `assign` is the Hungarian method (Kuhn, Munkres, with
   potentials) on the walks in whole micrometres, so the total walk is the
   least there is, to a micrometre for each unit. Equal totals go to the lower
@@ -779,12 +793,23 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
 
 - **Unit size.** Routes touch the corners of the mesh and of obstacles, so the
   mesh must already be shrunk, and each obstacle grown, by the unit's radius.
-- **Height.** A mesh may carry heights, and `height_at` reads them, but
-  nothing else does yet: lookups, obstacles, the followers of routes and
-  crowds still judge by the plan. Where one surface passes over another,
-  `locate` returns the polygon with the lowest id: use `locate_all` and pick,
-  then route with `find_path_between`. An obstacle cuts every surface it lies
-  over.
+- **Height.** A mesh may carry heights, and `height_at` reads them. Lookups
+  can go by height: `locate_at`, `nearest_at` and `nearest_reachable_at` take
+  the height of the surface the caller means and choose the polygon whose
+  ground there is nearest to it, a tie going to the lowest id, and
+  `spots_round_at` stands a group round a centre found that way. A mesh with no
+  heights gives the same answers as the plain lookups. The plain lookups
+  (`locate`, `nearest`, `nearest_reachable`, `spots_round`, `find_path` and
+  `find_path_toward`) still take the lowest id where one surface passes over
+  another. To route to a surface, find each end with `nearest_at` or
+  `nearest_reachable_at` and route between the two places with
+  `find_path_between`. Obstacles, the followers of routes and crowds still
+  judge by the plan, and an obstacle cuts every surface it lies over.
+  `nearest_at` limits the distance on the plan, and the height chooses among
+  what is within it. It judges each piece of ground at its point nearest on
+  the plan, not at its best point, so on a ramp a place further up can suit the
+  height better than the one it finds. A height beyond the coordinate limit is
+  read as the limit.
 - **One point, two polygons.** The same is true at a corner where two walls
   meet: the polygons on its two sides touch only there, do not join, and a
   point on the corner is on both. `locate` and `find_path` take the lowest id,
@@ -1186,7 +1211,7 @@ The suite lives in `tests/suite/`, one module per flow:
 | `build` | Both ways of building a mesh, and every way they refuse bad input |
 | `generation` | Meshes built from terrain: clearance, cut corners, gaps, steep ground, footprints, pockets |
 | `lookup` | `locate`, `nearest` and `contains` |
-| `heights` | Heights on a mesh: `height_at` at corners, along shared edges and inside flat polygons, checked against a plane; no change when obstacles are laid or lifted; linking by height; and block maps of two storeys that join only at ramps |
+| `heights` | Heights on a mesh: `height_at` at corners, along shared edges and inside flat polygons, checked against a plane; no change when obstacles are laid or lifted; linking by height; and block maps of two storeys that join only at ramps. Lookups by height (`locate_at`, `nearest_at`, `nearest_reachable_at`, `spots_round_at`): each height of a flyover and a platform gets its own surface, with the polygons numbered either way round, ties to the lowest id, a deck beside the point taken only within reach on the plan; on block maps, `locate_at` against `locate_all` and `height_at`, and `nearest_at` and `nearest_reachable_at` against a search of every polygon (no obstacles) and against sampled places (obstacles of three kinds laid); a height beyond the limit and the largest distances, with no overflow; on meshes with no heights, the same answers as the plain lookups, for random points, heights, reaches, counts and spacings; and groups stood on a platform or a deck by the height of their centre |
 | `paths` | Routes with known answers, on hand-made meshes and maps drawn as text |
 | `obstacles` | Laying, lifting and routing round obstacles of both kinds |
 | `costs` | Cost areas: read back with `cost_at`; the largest cost where they overlap, in either order; `Avoid` and `Blocked` laid over them; lifting and changing them; an area that sticks out past the walls; costs below 1000 refused; a corridor they do not cut; random maps and which places connect. Routes that pay the cost: round a dear area and straight over a cheap one, and where the two cost the same; a goal or a start inside an area, and a start that leaves it by a corner; a strip with no way round; the largest cost where areas overlap; `Avoid` laid over an area; the same routes from a mesh built twice and from one moved; random maps with all three kinds of obstacle; and the price of routes on random cell maps against the cheapest route over the cells of a grid |

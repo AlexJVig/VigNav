@@ -1369,13 +1369,10 @@ fn mesh_in_metres(polygons: &[&[(i32, i32, i32)]]) -> NavMesh {
     NavMesh::from_polygons_with_heights(&vertices, &heights, &lists).expect("a mesh")
 }
 
-/// A road along x with a deck that crosses over it along y, joined by a loop.
-/// The road is at height 0, the deck at [`FLYOVER_DECK`], and polygon 4 is the
-/// ramp between them. Polygon 1 is the road under the deck and polygon 8 the
-/// deck's span.
-pub fn flyover() -> NavMesh {
+/// The nine polygons of [`flyover`], as corners in metres, in its order.
+fn flyover_polygons() -> [&'static [(i32, i32, i32)]; 9] {
     const D: i32 = FLYOVER_DECK / M;
-    mesh_in_metres(&[
+    [
         &[(0, 0, 0), (27, 0, 0), (27, 6, 0), (0, 6, 0)],
         &[(27, 0, 0), (33, 0, 0), (33, 6, 0), (27, 6, 0)],
         &[(33, 0, 0), (54, 0, 0), (54, 6, 0), (33, 6, 0)],
@@ -1385,7 +1382,24 @@ pub fn flyover() -> NavMesh {
         &[(33, 30, D), (54, 30, D), (54, 36, D), (33, 36, D)],
         &[(27, 30, D), (33, 30, D), (33, 36, D), (27, 36, D)],
         &[(27, -30, D), (33, -30, D), (33, 30, D), (27, 30, D)],
-    ])
+    ]
+}
+
+/// A road along x with a deck that crosses over it along y, joined by a loop.
+/// The road is at height 0, the deck at [`FLYOVER_DECK`], and polygon 4 is the
+/// ramp between them. Polygon 1 is the road under the deck and polygon 8 the
+/// deck's span.
+pub fn flyover() -> NavMesh {
+    mesh_in_metres(&flyover_polygons())
+}
+
+/// The same flyover with its nine polygons in the opposite order, so that
+/// polygon `8 - k` here is polygon `k` of [`flyover`]: the deck's span is
+/// polygon 0, which is lower than polygon 7, the road under it.
+pub fn flyover_reversed() -> NavMesh {
+    let mut polygons = flyover_polygons();
+    polygons.reverse();
+    mesh_in_metres(&polygons)
 }
 
 /// A plaza with a platform over part of it, reached by a ramp whose foot is on

@@ -18,7 +18,7 @@ use std::fmt;
 
 use crate::geom::{Coord, Point, cross, crossing_point, dist, dot};
 use crate::live::{Node, ORDINARY_COST, Piece};
-use crate::mesh::{CONVEX_SLACK, Location, NavMesh, PolyId};
+use crate::mesh::{CONVEX_SLACK, Location, NavMesh, PolyId, asked_height};
 
 /// A route across the mesh.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -231,6 +231,13 @@ impl NavMesh {
     /// unit standing there is on, and the first leg of the route can then be
     /// one the unit cannot walk. Plan a unit's route from its own
     /// [`Location`] with [`find_path_between`](NavMesh::find_path_between).
+    ///
+    /// On a mesh with heights, where one surface passes over another, the
+    /// lowest id may not be the surface that is meant, for the goal as for the
+    /// start. Find each end with [`nearest_at`](NavMesh::nearest_at) or
+    /// [`nearest_reachable_at`](NavMesh::nearest_reachable_at), at the height
+    /// of the surface meant, and route between the two places with
+    /// [`find_path_between`](NavMesh::find_path_between).
     pub fn find_path(&self, start: Point, goal: Point, snap: Coord) -> Result<Path, PathError> {
         let reach = snap.max(TOUCHING);
         let (from, start) = self.snapped(start, reach).ok_or(PathError::StartOffMesh)?;
@@ -253,7 +260,11 @@ impl NavMesh {
     /// one a unit there is on. Plan a unit's route from its own [`Location`]
     /// instead: find the point with
     /// [`nearest_reachable`](NavMesh::nearest_reachable) and route to it with
-    /// [`find_path_between`](NavMesh::find_path_between).
+    /// [`find_path_between`](NavMesh::find_path_between). On a mesh with
+    /// heights, where one surface passes over another, the goal is taken on the
+    /// lowest id too: find it with
+    /// [`nearest_reachable_at`](NavMesh::nearest_reachable_at), at the height of
+    /// the surface meant, and route to it the same way.
     pub fn find_path_toward(
         &self,
         start: Point,
@@ -293,11 +304,55 @@ impl NavMesh {
 
     /// The point nearest to `p`, within `max_dist` millimetres, that a route
     /// from `from` can reach.
+    ///
+    /// Where one surface passes over another, a nearest point that lies over
+    /// both is on the one with the lowest id, whatever surface the caller
+    /// means. For a mesh with heights,
+    /// [`nearest_reachable_at`](NavMesh::nearest_reachable_at) takes the height
+    /// of the surface.
     pub fn nearest_reachable(&self, from: Location, p: Point, max_dist: Coord) -> Option<Location> {
         let node = self.piece_in(from.poly.index(), from.point)?;
         let islands = self.outlets(node).0;
         let open = |piece: &Piece| !piece.avoid && islands.contains(&piece.island);
         let ((polygon, _), point) = self.nearest_piece(p, max_dist, open)?;
+        Some(Location {
+            poly: PolyId(polygon),
+            point,
+        })
+    }
+
+    /// The point nearest to `p` and to `height`, in millimetres, that a route
+    /// from `from` can reach, if one lies within `max_dist` millimetres of `p`
+    /// on the plan: the twin of
+    /// [`nearest_reachable`](NavMesh::nearest_reachable) for a mesh where one
+    /// surface passes over another.
+    ///
+    /// It judges as [`nearest_at`](NavMesh::nearest_at) does, over the pieces
+    /// of ground that `nearest_reachable` allows: those that are not to be
+    /// avoided, on an island a route from `from` reaches. Each is judged by
+    /// the square of the distance on the plan from `p` to its point nearest
+    /// to `p`, plus the square of the difference between `height` and the
+    /// ground there. The least wins; a tie goes to the lowest polygon id, then
+    /// the lowest piece. `max_dist` limits the distance on the plan alone.
+    ///
+    /// A `height` beyond [`COORD_LIMIT`](crate::geom::COORD_LIMIT) is read as
+    /// the limit. A mesh with no heights gives what `nearest_reachable` gives,
+    /// whatever the height.
+    pub fn nearest_reachable_at(
+        &self,
+        from: Location,
+        p: Point,
+        height: Coord,
+        max_dist: Coord,
+    ) -> Option<Location> {
+        if !self.has_heights() {
+            return self.nearest_reachable(from, p, max_dist);
+        }
+        let node = self.piece_in(from.poly.index(), from.point)?;
+        let islands = self.outlets(node).0;
+        let open = |piece: &Piece| !piece.avoid && islands.contains(&piece.island);
+        let ((polygon, _), point) =
+            self.nearest_piece_at(p, asked_height(height), max_dist, open)?;
         Some(Location {
             poly: PolyId(polygon),
             point,

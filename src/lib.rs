@@ -204,6 +204,14 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
+//! Where one surface passes over another, such as a deck over a road, a mesh
+//! with heights can look a point up by the height of the surface meant:
+//! [`NavMesh::locate_at`], [`NavMesh::nearest_at`] and
+//! [`NavMesh::nearest_reachable_at`] choose the surface nearest to the height,
+//! where the plain lookups take the lowest id. [`NavMesh::spots_round_at`]
+//! takes the spots round a centre, a place found by height with
+//! [`NavMesh::nearest_reachable_at`], and they follow the centre's surface.
+//!
 //! One route is for units that walk on one mesh. A group of more than one class
 //! of unit, each class on its own mesh, is sent with
 //! [`Crowd::move_group_by_layer`], which takes a route for each layer and makes

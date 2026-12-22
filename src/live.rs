@@ -577,6 +577,47 @@ impl NavMesh {
         max_dist: Coord,
         allow: impl Fn(&Piece) -> bool,
     ) -> Option<(Node, Point)> {
+        self.nearest_piece_judged(p, max_dist, allow, |_, _| 0)
+    }
+
+    /// Like [`nearest_piece`](NavMesh::nearest_piece), for a mesh with heights,
+    /// where the point is judged by its height as well: see
+    /// [`nearest_at`](NavMesh::nearest_at). `height` is the height asked for,
+    /// cut to the limit by the caller. On a mesh with no heights every point
+    /// is judged by the plan alone, whatever the height, but the plain search
+    /// is quicker, so the callers use it there.
+    pub(crate) fn nearest_piece_at(
+        &self,
+        p: Point,
+        height: Coord,
+        max_dist: Coord,
+        allow: impl Fn(&Piece) -> bool,
+    ) -> Option<(Node, Point)> {
+        self.nearest_piece_judged(p, max_dist, allow, |polygon, q| {
+            self.height_gap_sq(polygon, q, height)
+        })
+    }
+
+    /// The search behind [`nearest_piece`](NavMesh::nearest_piece) and
+    /// [`nearest_piece_at`](NavMesh::nearest_piece_at).
+    ///
+    /// A piece is a candidate if the point of it nearest to `p` on the plan is
+    /// within `max_dist` of `p` on the plan. A candidate is judged by the
+    /// squared distance on the plan to that point plus `extra(polygon, point)`,
+    /// which is never negative, and the least judged wins. A tie goes to the
+    /// lowest polygon, then to the lowest piece of it. `extra` is 0 for the
+    /// plain search.
+    ///
+    /// The rings are cut short by the squared distance on the plan alone, which
+    /// is never more than the judged value, so no ring that is left out could
+    /// have held a candidate that is judged less.
+    fn nearest_piece_judged(
+        &self,
+        p: Point,
+        max_dist: Coord,
+        allow: impl Fn(&Piece) -> bool,
+        extra: impl Fn(usize, Point) -> i64,
+    ) -> Option<(Node, Point)> {
         if !p.in_range() || max_dist < 0 || self.polygon_count() == 0 {
             return None;
         }
@@ -605,8 +646,16 @@ impl NavMesh {
                                 continue;
                             }
                             let point = piece.closest_point(p);
-                            let found = (dist_sq(p, point), (polygon, i as u32), point);
-                            if found.0 <= reach * reach && best.is_none_or(|best| found < best) {
+                            let off = dist_sq(p, point);
+                            if off > reach * reach {
+                                continue;
+                            }
+                            let found = (
+                                off + extra(polygon as usize, point),
+                                (polygon, i as u32),
+                                point,
+                            );
+                            if best.is_none_or(|best| found < best) {
                                 best = Some(found);
                             }
                         }

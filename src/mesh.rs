@@ -3,7 +3,9 @@
 //! One [`NavMesh`] is one walkable layer, typically the ground as one class
 //! of unit sees it. A game with several unit classes keeps one mesh per
 //! class. A mesh may also carry a height for each vertex, so that it can say
-//! how high its ground is at a place; nothing else reads heights yet.
+//! how high its ground is at a place. `locate_at`, `nearest_at` and
+//! `nearest_reachable_at` take a height too, and choose the surface nearest to
+//! it where one passes over another; nothing else reads heights yet.
 
 use std::fmt;
 use std::ops::{Range, RangeInclusive};
@@ -381,9 +383,50 @@ impl NavMesh {
     ///
     /// Where polygons do not join at `p`, a unit standing there may be on
     /// another than this one: plan its route from its own [`Location`] with
-    /// [`find_path_between`](NavMesh::find_path_between).
+    /// [`find_path_between`](NavMesh::find_path_between). Where one surface
+    /// passes over another, such as a deck over a road, and the caller knows
+    /// the height of the surface it means, use
+    /// [`locate_at`](NavMesh::locate_at).
     pub fn locate(&self, p: Point) -> Option<PolyId> {
         self.piece_at(p).map(|(polygon, _)| PolyId(polygon))
+    }
+
+    /// The polygon whose ground `p` is on and whose ground there is nearest in
+    /// height to `height`, in millimetres: the one a caller means by a point
+    /// and a height, where one surface passes over another.
+    ///
+    /// The polygons to choose from are those that [`locate_all`](NavMesh::locate_all)
+    /// lists, so ground under a blocking obstacle does not count. Each is
+    /// judged by the difference between `height` and the height of its ground at
+    /// `p` (see [`height_at`](NavMesh::height_at)); the least wins, and a tie
+    /// goes to the lowest id. It is `None` where [`locate`](NavMesh::locate) is.
+    ///
+    /// A `height` beyond [`COORD_LIMIT`] is read as the limit. A mesh with no
+    /// heights gives what `locate` gives, whatever the height.
+    ///
+    /// This does not allocate.
+    pub fn locate_at(&self, p: Point, height: Coord) -> Option<PolyId> {
+        if !self.has_heights() {
+            return self.locate(p);
+        }
+        let cell = self.grid.cell_at(p)?;
+        let asked = i64::from(asked_height(height));
+        let mut best: Option<(i64, u32)> = None;
+        // The grid lists polygons in ascending order, so keeping the first of
+        // equal gaps keeps the lowest id.
+        for &polygon in self.grid.polygons_in(cell) {
+            let on = self.live.pieces[polygon as usize]
+                .iter()
+                .any(|piece| piece.contains(p));
+            if !on {
+                continue;
+            }
+            let gap = (i64::from(self.height_in(polygon as usize, p)) - asked).abs();
+            if best.is_none_or(|(least, _)| gap < least) {
+                best = Some((gap, polygon));
+            }
+        }
+        best.map(|(_, polygon)| PolyId(polygon))
     }
 
     /// Every polygon whose ground `p` is on, in ascending order. There is
@@ -408,12 +451,48 @@ impl NavMesh {
     }
 
     /// The point of the mesh nearest to `p`, if one lies within `max_dist`
-    /// millimetres. A point already on the mesh is returned unchanged.
+    /// millimetres. A point already on the mesh is returned unchanged, on the
+    /// polygon [`locate`](NavMesh::locate) gives: where one surface passes
+    /// over another that is the lowest id, whatever surface the caller means.
+    /// For a mesh with heights, [`nearest_at`](NavMesh::nearest_at) takes the
+    /// height of the surface.
     pub fn nearest(&self, p: Point, max_dist: Coord) -> Option<Location> {
         if let Some(poly) = self.locate(p) {
             return Some(Location { poly, point: p });
         }
         self.nearest_piece(p, max_dist, |_| true)
+            .map(|((polygon, _), point)| Location {
+                poly: PolyId(polygon),
+                point,
+            })
+    }
+
+    /// The point of the mesh nearest to `p` and to `height`, in millimetres,
+    /// if one lies within `max_dist` millimetres of `p` on the plan: the twin
+    /// of [`nearest`](NavMesh::nearest) for a mesh where one surface passes over
+    /// another.
+    ///
+    /// Each piece of ground within `max_dist` of `p` on the plan has a point
+    /// `q` that is nearest to `p` on the plan. The piece is judged by the
+    /// square of the distance from `p` to `q`, plus the square of the
+    /// difference between `height` and the height of its polygon's ground at
+    /// `q` (see [`height_at`](NavMesh::height_at)). The least wins; a tie goes
+    /// to the lowest polygon id, then to the lowest piece of it. So `max_dist`
+    /// limits the distance on the plan alone, and the height chooses among
+    /// what is within it.
+    ///
+    /// A point on the mesh is not returned unchanged for that alone, as
+    /// `nearest` returns it. It is returned unchanged where it is on a polygon
+    /// whose ground is at exactly `height` there. Where it is on a road, and
+    /// a deck at `height` lies a millimetre away, the answer is the deck.
+    ///
+    /// A `height` beyond [`COORD_LIMIT`] is read as the limit. A mesh with no
+    /// heights gives what `nearest` gives, whatever the height.
+    pub fn nearest_at(&self, p: Point, height: Coord, max_dist: Coord) -> Option<Location> {
+        if !self.has_heights() {
+            return self.nearest(p, max_dist);
+        }
+        self.nearest_piece_at(p, asked_height(height), max_dist, |_| true)
             .map(|((polygon, _), point)| Location {
                 poly: PolyId(polygon),
                 point,
@@ -533,6 +612,21 @@ impl NavMesh {
             + i128::from(cross(cj, c0, p)) * h_i
             + i128::from(cross(c0, ci, p)) * h_j;
         within_limit(rounded_div(weighted, area))
+    }
+
+    /// The square of the difference between the height of the ground of a
+    /// polygon at `p` and `asked`, the height a caller asked for, already cut
+    /// to [`COORD_LIMIT`] by [`asked_height`].
+    ///
+    /// It fits an `i64` with room to spare. The ground is within the limit
+    /// (see [`height_in`](NavMesh::height_in)) and so is `asked`, so the
+    /// difference is at most 2^30 and its square at most 2^60. The squared
+    /// distance on the plan between two points within the limit is at most
+    /// 2 · (2^30)² = 2^61, so the two together are at most 3 · 2^60, which is
+    /// less than `i64::MAX`, nearly 2^63.
+    pub(crate) fn height_gap_sq(&self, polygon: usize, p: Point, asked: Coord) -> i64 {
+        let gap = i64::from(self.height_in(polygon, p)) - i64::from(asked);
+        gap * gap
     }
 
     /// The polygon across an edge.
@@ -772,6 +866,13 @@ fn rounded_div(num: i128, den: i128) -> i128 {
 /// its polygon can be read as a height beyond it.
 fn within_limit(height: i128) -> Coord {
     height.clamp(-i128::from(COORD_LIMIT), i128::from(COORD_LIMIT)) as Coord
+}
+
+/// The height a caller asks for, cut to [`COORD_LIMIT`] in either direction,
+/// as the heights of a mesh are. It may be any `i32`; the squares of the
+/// differences from the ground are then at most 2^60.
+pub(crate) fn asked_height(height: Coord) -> Coord {
+    height.clamp(-COORD_LIMIT, COORD_LIMIT)
 }
 
 /// Checks one polygon's corner list against the rules in [`MeshError`].
