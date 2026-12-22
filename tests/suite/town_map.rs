@@ -456,7 +456,7 @@ impl Town {
 }
 
 /// One order: 60 units of two classes, in a grid at the start, sent to the goal
-/// as one group for each class.
+/// as one group.
 ///
 /// Even units are small (2 m in radius, weight 1, turning 6670 mrad/s) and
 /// walk on layer 0, the small mesh; odd ones are large (3.5 m, weight 4,
@@ -464,16 +464,16 @@ impl Town {
 /// second and braking by 9, at 20 ticks a second. The meshes of a crowd are
 /// `[&town.small, &town.large]`.
 pub struct Order {
-    /// The crowd, with the two groups sent.
+    /// The crowd, with the group sent.
     pub crowd: Crowd,
     /// The units, in the order they were added: the unit of index `k` stands
     /// in place `k` of the grid, row by row from the start.
     pub units: Vec<AgentId>,
     /// The layer of each unit.
     layers: Vec<u16>,
-    /// The route given to each group, small units' first. The tests read them,
-    /// to say where the members first head; the timing example does not need
-    /// them.
+    /// The route that each layer's members follow, small units' first. The
+    /// tests read them, to say where the members first head; the timing
+    /// example does not need them.
     #[allow(dead_code)]
     pub routes: Vec<Path>,
 }
@@ -483,8 +483,9 @@ impl Order {
     /// places in the grid, makes 60 spots 8 m apart round the goal on the
     /// large mesh with `spots_round`, shares them out with `assign` (a small
     /// unit's spot is moved onto the small mesh with `nearest`), and sends one
-    /// group for each class: each along a route on its own mesh from its first
-    /// member to the goal, by `find_path_toward`.
+    /// group of all 60 with `move_group_by_layer`: a route for each layer, each
+    /// on its own mesh from the first member of the class to the goal, by
+    /// `find_path_toward`.
     ///
     /// # Panics
     ///
@@ -546,24 +547,22 @@ impl Order {
             })
             .collect();
 
-        let mut routes = Vec::new();
-        for layer in 0..2_u16 {
-            let (members, spots): (Vec<AgentId>, Vec<Location>) = units
+        // A route for each class, on its own mesh, from its first member.
+        let route_of = |layer: u16| {
+            let first = units[layers
                 .iter()
-                .zip(&layers)
-                .zip(&spots)
-                .filter(|&((_, &mine), _)| mine == layer)
-                .map(|((&id, _), &spot)| (id, spot))
-                .unzip();
-            let first = crowd.agent(members[0]).expect("a unit").at;
-            let route = meshes[usize::from(layer)]
-                .find_path_toward(first.point, town.goal, 3000)
-                .expect("a route to the goal");
-            routes.push(route.clone());
-            crowd
-                .move_group(&meshes, &members, route, &spots)
-                .expect("a group");
-        }
+                .position(|&mine| mine == layer)
+                .expect("a unit")];
+            let at = crowd.agent(first).expect("a unit").at;
+            meshes[usize::from(layer)]
+                .find_path_toward(at.point, town.goal, 3000)
+                .expect("a route to the goal")
+        };
+        let routes = vec![route_of(0), route_of(1)];
+        let by_layer = [(0, routes[0].clone()), (1, routes[1].clone())];
+        crowd
+            .move_group_by_layer(&meshes, &units, &by_layer, &spots)
+            .expect("a group");
         Self {
             crowd,
             units,

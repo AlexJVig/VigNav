@@ -560,7 +560,8 @@ fn main() {
     );
 
     // (e) 60 units of two classes across a generated town, on two meshes,
-    // sent as one group for each class: the order of the town tests, on town 1.
+    // sent as one group with a route for each layer: the order of the town
+    // tests, on town 1.
     town_run(
         "(e) 60 units of two classes across a town, 5000 ticks",
         1,

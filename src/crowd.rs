@@ -80,6 +80,12 @@
 //! go at the speed of the slowest of them, and they do not keep a shape on
 //! the way. See [`group`](crate::group) for choosing the spots.
 //!
+//! A route is found on one mesh, and units of different classes walk on
+//! different meshes. A group of more than one class is sent with
+//! [`Crowd::move_group_by_layer`], which takes a route for each layer: it is
+//! one group all the same, with one speed (the slowest member's, of whatever
+//! class) and one [`Event::GroupArrived`].
+//!
 //! Members steer round each other as they steer round any unit. The plan for
 //! this crate had them pushed apart by separation alone, and that was tried
 //! first, and then again once [`Follow`] stopped asking for a new route for a
@@ -110,8 +116,13 @@
 //! A member that has arrived holds its spot against a mate that has not in
 //! separation: the one still walking, or going back to its spot, takes the
 //! whole push, so that the members that come after do not shove those already
-//! in place so far. Once the group has arrived, the units are ordinary units
-//! again, and their spots are still their homes.
+//! in place so far. This holds between classes: in a group of more than one
+//! class (see [`Crowd::move_group_by_layer`]), an arrived member holds its
+//! spot against a mate of any class, so a light member in its spot is not
+//! pushed off it by a heavier mate that is still walking, where a unit of
+//! another group, or of none, pushes it by weight. Once the group has
+//! arrived, the units are ordinary units again, and their spots are still
+//! their homes.
 //!
 //! # Going home
 //!
@@ -159,7 +170,11 @@
 //! outlasts the group. A unit of a band that is going home and has got no
 //! nearer by `follow.arrive_reach` in `home_swap_after` ticks (20, one
 //! second), and again when it would give up, asks to swap homes with a mate:
-//! a unit of the same band, at rest and not going home, with a home. Of those
+//! a unit of the same band that walks on the same layer, at rest and not going
+//! home, with a home. A home is a point, and a point of one layer's ground need
+//! not be ground of another layer's, where a group has more than one class of
+//! unit: a unit that took the home of a mate of another layer could have no
+//! sight of it over its own mesh, and would wait for ever. Of those
 //! mates for which it is nearer to the mate's home than to its own, and for
 //! which the two together are nearer to their homes after the swap than
 //! before (the squares of the two distances sum to less), it takes the one
@@ -344,7 +359,8 @@ impl Default for CrowdSettings {
     /// fetched every 16 ticks, the nearest 8 of them (Detour's counts); half
     /// of an overlap removed each tick; a unit goes home when it is more than
     /// 300 mm from it and no unit on its way has been within 4 m of it for 20
-    /// ticks (1 s), asks a mate of its band to swap homes after 20 ticks (1 s)
+    /// ticks (1 s), asks a mate of its band and layer to swap homes after 20
+    /// ticks (1 s)
     /// of getting no nearer (at most 8 swaps), and gives up after 200 ticks
     /// (10 s) of getting no nearer.
     /// A unit is stalled after 100 ticks
@@ -470,8 +486,9 @@ struct Agent {
     /// For how many ticks it has got no nearer by `arrive_reach`.
     home_idle: u32,
     /// The group it was last sent with, until it is given a route, stopped or
-    /// sent with another group: its mates are the units with the same band,
-    /// and it may swap homes with them. It lasts after the group is gone.
+    /// sent with another group: its mates are the units with the same band
+    /// that walk on its layer, and it may swap homes with them. It lasts after
+    /// the group is gone.
     band: Option<GroupId>,
     /// How many times its home has changed by a swap since it was set.
     swaps: u8,
@@ -959,7 +976,8 @@ impl Crowd {
     /// is given a route, stopped, or sent with another group, also after the
     /// group is dissolved, and when the group is gone a member that cannot
     /// get back to its spot, which a mate has closed in, may swap homes with
-    /// a mate of its band, so it may end on another member's spot.
+    /// a mate of its band that walks on its layer, so it may end on another
+    /// member's spot, of its own layer.
     ///
     /// A member leaves its group, and so this one, when it is given its own
     /// route ([`set_route`](Crowd::set_route)), is [`stop`](Crowd::stop)ped, is
@@ -975,6 +993,15 @@ impl Crowd {
     /// [`set_member_route`](Crowd::set_member_route), which keeps it in the
     /// group.
     ///
+    /// The one route is for members that all walk on the same ground. A route
+    /// is found on one mesh, and a mesh is one class of unit's ground: a thing
+    /// that blocks small units and not large ones is laid on the small mesh
+    /// only, and large units need gaps that small ones do not. A group of more
+    /// than one class (members whose `layer` differs) would follow a route
+    /// that is wrong for all but one class, so send it with
+    /// [`move_group_by_layer`](Crowd::move_group_by_layer), which takes a
+    /// route for each layer and makes the same group.
+    ///
     /// # Panics
     ///
     /// If a member's layer is not in `meshes`.
@@ -984,6 +1011,89 @@ impl Crowd {
         members: &[AgentId],
         route: Path,
         spots: &[Location],
+    ) -> Option<GroupId> {
+        self.send_group("move_group", meshes, members, spots, |_| Some(&route))
+    }
+
+    /// Moves units as one group, with a route for each layer: for a group of
+    /// more than one class of unit, each class on its own mesh. Everything
+    /// that [`move_group`](Crowd::move_group) says of a group holds here: it is
+    /// one group, with one [`GroupId`], one band, the speed of the slowest
+    /// member of all the classes, and one [`Event::GroupArrived`], which comes
+    /// once every member of every class has arrived.
+    ///
+    /// So a member that has arrived holds its spot against a mate of any
+    /// class that has not (see [`move_group`](Crowd::move_group)): a light
+    /// member in its spot is not pushed off it by a heavier mate that is still
+    /// walking, where a unit of another group, or of none, pushes it by
+    /// weight. A member swaps homes only with a mate of its own layer, once the
+    /// group is gone, because a home is a point and a point of one layer's
+    /// ground need not be ground of another's.
+    ///
+    /// `routes` says, for a layer, the route of the members that walk on it:
+    /// `(layer, route)`, each found on `meshes[layer]` as
+    /// [`find_path`](NavMesh::find_path) gives from one of those members.
+    /// `spots[k]` is the spot of `members[k]`, and is a place on that member's
+    /// own mesh. A member follows the route of its own layer exactly as a
+    /// member follows `route` in [`move_group`](Crowd::move_group): through
+    /// its own place, then the points of its layer's route after the first,
+    /// then its own spot, and a member that cannot see the route's second
+    /// point first walks to the route's start, over its own mesh. Nothing of
+    /// another layer's route is used for it.
+    ///
+    /// Returns the id of the group, or `None`, changing nothing, in every case
+    /// where [`move_group`](Crowd::move_group) does (`members` is empty, names
+    /// a unit twice or a unit that is not in the crowd, or `spots` is not as
+    /// long as `members`), and also if a member's layer has no route in
+    /// `routes`, or `routes` names a layer twice, whether or not a member
+    /// walks on it. A layer in `routes` that no member walks on is not an
+    /// error: its route is not used.
+    ///
+    /// To make the spots of a group of two classes, find them on the mesh of
+    /// the widest class with [`spots_round`](NavMesh::spots_round), share them
+    /// out with [`assign`](crate::assign), and move the spot of each member of
+    /// a narrower class onto its own mesh with
+    /// [`nearest`](NavMesh::nearest). The widest class has the least ground,
+    /// so its spots are, as a rule, on the ground of the narrower ones; where
+    /// a thing blocks the narrower class only, the spot moves off it.
+    ///
+    /// # Panics
+    ///
+    /// If a member's layer is not in `meshes`. A call that returns `None` for
+    /// any of the reasons above does so first: it panics only if it would
+    /// otherwise have made the group.
+    pub fn move_group_by_layer(
+        &mut self,
+        meshes: &[&NavMesh],
+        members: &[AgentId],
+        routes: &[(u16, Path)],
+        spots: &[Location],
+    ) -> Option<GroupId> {
+        for (k, (layer, _)) in routes.iter().enumerate() {
+            if routes[..k].iter().any(|(earlier, _)| earlier == layer) {
+                return None;
+            }
+        }
+        self.send_group("move_group_by_layer", meshes, members, spots, |layer| {
+            routes
+                .iter()
+                .find(|(named, _)| *named == layer)
+                .map(|(_, route)| route)
+        })
+    }
+
+    /// Makes the group of [`move_group`](Crowd::move_group) and
+    /// [`move_group_by_layer`](Crowd::move_group_by_layer), which differ only
+    /// in the route a member follows: `route_for(layer)` is the route of the
+    /// members that walk on `layer`, or `None` if there is none, which refuses
+    /// the group. `call` names the method for the message of a panic.
+    fn send_group<'r>(
+        &mut self,
+        call: &str,
+        meshes: &[&NavMesh],
+        members: &[AgentId],
+        spots: &[Location],
+        route_for: impl Fn(u16) -> Option<&'r Path>,
     ) -> Option<GroupId> {
         if members.is_empty() || spots.len() != members.len() {
             return None;
@@ -1000,11 +1110,18 @@ impl Crowd {
         if slots.windows(2).any(|pair| pair[0] == pair[1]) {
             return None;
         }
+        // A member whose layer has no route refuses the group.
+        if slots
+            .iter()
+            .any(|&slot| route_for(self.agents[slot].spec.layer).is_none())
+        {
+            return None;
+        }
         for &slot in &slots {
             let agent = &self.agents[slot];
             assert!(
                 usize::from(agent.spec.layer) < meshes.len(),
-                "unit {} walks on layer {}, but move_group was given {} meshes",
+                "unit {} walks on layer {}, but {call} was given {} meshes",
                 agent.id.0,
                 agent.spec.layer,
                 meshes.len()
@@ -1022,7 +1139,8 @@ impl Crowd {
         for &(slot, spot) in &chosen {
             let agent = &mut self.agents[slot];
             let mesh = meshes[usize::from(agent.spec.layer)];
-            let route = member_route(mesh, agent.mover.at, &route, spot.point);
+            let route = route_for(agent.spec.layer).expect("a route for the layer, checked above");
+            let route = member_route(mesh, agent.mover.at, route, spot.point);
             agent.follow = Some(route.with_stagger(agent.id.0));
             agent.home = None;
             agent.group = Some(id);
@@ -1265,12 +1383,19 @@ fn swap_homes(settings: &CrowdSettings, agents: &mut [Agent]) {
 /// Swaps the home of the unit in `slot`, which is going home and getting
 /// nowhere, with a mate's, if there is a mate that it should. Neither is in
 /// a group that is still walking, and neither has swapped the most it may.
-/// The mate is of the same band, at rest and not going home, with a home,
-/// and not yet swapped this tick; the unit is nearer to the mate's home than
-/// to its own, and the two are, taken together, nearer to their homes after
-/// the swap (the squares of the distances sum to less). Of such mates it takes
-/// the one whose home is nearest to the unit, then the one nearest to it, then
-/// the lowest id. Returns whether it swapped.
+/// The mate is of the same band and walks on the same layer, is at rest and
+/// not going home, has a home, and has not swapped this tick; the unit is
+/// nearer to the mate's home than to its own, and the two are, taken together,
+/// nearer to their homes after the swap (the squares of the distances sum to
+/// less). Of such mates it takes the one whose home is nearest to the unit,
+/// then the one nearest to it, then the lowest id. Returns whether it swapped.
+///
+/// A home is a point, and a point of one layer's ground need not be ground of
+/// another layer's: a home beside a wall where a large unit cannot stand, or
+/// one inside a thing that blocks small units only. A unit that took the home
+/// of a mate of another layer would have no line of sight to it over its own
+/// mesh, and would wait for ever (see `Agent::decide_home`). So mates of
+/// another layer are not mates for this.
 fn swap_with_mate(settings: &CrowdSettings, agents: &mut [Agent], slot: usize) -> bool {
     let unit = &agents[slot];
     let (Some(band), Some(own)) = (unit.band, unit.home) else {
@@ -1279,6 +1404,7 @@ fn swap_with_mate(settings: &CrowdSettings, agents: &mut [Agent], slot: usize) -
     if unit.swaps >= settings.home_swaps || unit.group.is_some() {
         return false;
     }
+    let layer = unit.spec.layer;
     let at = unit.mover.exact();
     let own_apart = apart_from(at, own);
     let mut best: Option<((i128, i128), usize)> = None;
@@ -1288,6 +1414,7 @@ fn swap_with_mate(settings: &CrowdSettings, agents: &mut [Agent], slot: usize) -
         };
         if j == slot
             || mate.band != Some(band)
+            || mate.spec.layer != layer
             || mate.homing
             || mate.swapped
             || mate.swaps >= settings.home_swaps
@@ -1864,6 +1991,18 @@ mod tests {
         /// and they are run until the group has arrived and is gone. Without,
         /// they are units of no band.
         fn new(n: Coord, settings: CrowdSettings, grouped: bool) -> Self {
+            Self::with_layers(n, settings, grouped, |_| 0)
+        }
+
+        /// The same, with unit `k` on layer `layer_of(k)`. The meshes of the
+        /// crowd are `[mesh, mesh]`, the one mesh twice, so that only the layer
+        /// of a unit differs.
+        fn with_layers(
+            n: Coord,
+            settings: CrowdSettings,
+            grouped: bool,
+            layer_of: impl Fn(usize) -> u16,
+        ) -> Self {
             let mesh = Terrain::new(p(0, 0), 1000, 40, 20)
                 .unwrap()
                 .generate(&Layer::new(500, 250))
@@ -1877,7 +2016,14 @@ mod tests {
             };
             let units: Vec<AgentId> = spots
                 .iter()
-                .map(|&spot| crowd.add(spec, mesh.nearest(spot, 0).unwrap(), Angle::ZERO))
+                .enumerate()
+                .map(|(k, &spot)| {
+                    let spec = AgentSpec {
+                        layer: layer_of(k),
+                        ..spec
+                    };
+                    crowd.add(spec, mesh.nearest(spot, 0).unwrap(), Angle::ZERO)
+                })
                 .collect();
             let mut scene = Self {
                 mesh,
@@ -1896,7 +2042,7 @@ mod tests {
                 let route = scene.mesh.find_path_toward(CENTRE, CENTRE, 500).unwrap();
                 let group = scene
                     .crowd
-                    .move_group(&[&scene.mesh], &scene.units, route, &places)
+                    .move_group(&[&scene.mesh, &scene.mesh], &scene.units, route, &places)
                     .unwrap();
                 scene.group = Some(group);
                 scene.run(10);
@@ -1928,7 +2074,7 @@ mod tests {
         fn run(&mut self, ticks: u32) {
             let mut events = Vec::new();
             for _ in 0..ticks {
-                self.crowd.tick(&[&self.mesh], &mut events);
+                self.crowd.tick(&[&self.mesh, &self.mesh], &mut events);
                 self.events.extend(events.iter().copied());
             }
         }
@@ -1989,6 +2135,11 @@ mod tests {
                 else {
                     continue;
                 };
+                // The two walk on the same layer.
+                assert_eq!(
+                    scene.crowd.agents[a].spec.layer, scene.crowd.agents[b].spec.layer,
+                    "tick {tick}: {a} and {b} swapped homes across layers"
+                );
                 let (home_a, home_b) = (homes[a].unwrap(), homes[b].unwrap());
                 let (own_a, own_b) = (dist(places[a], home_a), dist(places[b], home_b));
                 let (other_a, other_b) = (dist(places[a], home_b), dist(places[b], home_a));
@@ -2186,5 +2337,111 @@ mod tests {
             assert_eq!(one.places(), other.places());
         }
         assert_eq!(one.events, other.events);
+    }
+
+    /// Pushes unit 0 out of the lattice of 3 across and runs `scene` until its
+    /// home changes (at most 300 ticks). Says the tick, the place that unit 0
+    /// had at the start of that tick, and the other units whose homes changed
+    /// in it.
+    fn first_swap(scene: &mut Scene) -> (u32, Point, Vec<usize>) {
+        scene.push_out(0, 1);
+        for tick in 0..300 {
+            let before = scene.homes();
+            let place = scene.crowd.agents[0].mover.at.point;
+            scene.run(1);
+            let after = scene.homes();
+            if after[0] != before[0] {
+                let others = (1..before.len())
+                    .filter(|&k| after[k] != before[k])
+                    .collect();
+                return (tick, place, others);
+            }
+        }
+        panic!("the home of unit 0 did not change in 300 ticks");
+    }
+
+    #[test]
+    fn a_unit_walled_out_swaps_homes_with_the_nearest_mate_of_its_own_layer() {
+        // The lattice is 3 across and the units are numbered from the centre:
+        // 0 for the centre, 1, 2 and 3 along the bottom, 4 and 5 at the sides,
+        // 6, 7 and 8 along the top, 1100 mm apart. Unit 0 is put 3300 mm below
+        // the centre with the centre for its home. It sets off for it, meets
+        // unit 2 head on, keeps to the right, and at tick 72, 20 ticks after it
+        // last got nearer, stands at (22234, 8763), outside the lattice's
+        // lower right corner, beside unit 3, with no way in. It asks for a swap
+        // there.
+        //
+        // Worked out by hand from there. Its own home, the centre, is 2554 mm
+        // away. The homes it is nearer to than that are unit 3's, 1142 mm away,
+        // unit 5's, 1678 mm, and unit 2's, 2238 mm; every other home is further
+        // (unit 8's, the nearest of them, 2598 mm). Each of the three passes
+        // the second test, that the two are nearer home together after the
+        // swap (the squares of the distances, in square metres, 3.72, 4.03 and
+        // 6.22 against 6.52). So the order of the mates is 3, 5, 2.
+        //
+        // The same scene four times, with different units on layer 1 and the
+        // rest on layer 0 (the one mesh serves both, so only the layer
+        // differs): with none, and with unit 2, the last of the three, it swaps
+        // with unit 3; with unit 3 on layer 1 it takes the next mate of its
+        // own layer, unit 5; with units 3 and 5 it takes unit 2.
+        for (other, partner) in [(&[][..], 3), (&[2][..], 3), (&[3][..], 5), (&[3, 5][..], 2)] {
+            let mut scene = Scene::with_layers(1, CrowdSettings::default(), true, |k| {
+                u16::from(other.contains(&k))
+            });
+            let (tick, place, others) = first_swap(&mut scene);
+            assert_eq!(tick, 72, "layer 1: {other:?}");
+            assert!(dist(place, p(22_234, 8763)) <= 2, "{place:?}");
+            assert_eq!(others, [partner], "layer 1: {other:?}");
+            // Unit 0 has its partner's spot for its home, and the partner has
+            // the centre.
+            let (own, theirs) = (scene.units[0], scene.units[partner]);
+            assert_eq!(scene.crowd.home(own), Some(scene.spots[partner]));
+            assert_eq!(scene.crowd.home(theirs), Some(CENTRE));
+
+            // The rest of the run: every swap is between units of one layer
+            // (`watch` checks it), and every spot is filled in the end, with
+            // each unit of layer 1 still on the home it had.
+            watch(&mut scene, 600, 8);
+            assert_eq!(scene.on_spots(), [1; 9], "layer 1: {other:?}");
+            assert!(homes_are_the_spots(&scene));
+            for &k in other {
+                assert_eq!(scene.crowd.home(scene.units[k]), Some(scene.spots[k]));
+            }
+        }
+    }
+
+    #[test]
+    fn a_unit_with_no_mate_on_its_layer_gives_up_as_a_unit_with_no_mate_does() {
+        // Unit 0 is on layer 0 and the eight others, which are its band, are on
+        // layer 1: no mate is a mate for it, so it cannot swap, and when it
+        // gets no nearer home for 200 ticks it gives up and takes the place it
+        // is at, as a unit that is allowed no swaps does (see
+        // `with_no_swaps_the_unit_walled_out_gives_up_and_its_spot_stays_empty`):
+        // it is the only home that changes, once, and the centre stays empty.
+        let mut scene = Scene::with_layers(1, CrowdSettings::default(), true, |k| u16::from(k > 0));
+        scene.push_out(0, 1);
+        let homes = scene.homes();
+        let (changes, last) = watch(&mut scene, 800, 8);
+        assert_eq!(changes, [1, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(scene.homes()[1..], homes[1..]);
+        assert!(scene.crowd.agents.iter().all(|agent| agent.swaps == 0));
+        let (home, at) = (scene.crowd.home(scene.units[0]).unwrap(), scene.places()[0]);
+        assert!(dist(home, at) <= 300, "{home:?} {at:?}");
+        assert!(scene.spots.iter().all(|&spot| dist(home, spot) > 800));
+        assert_eq!(scene.on_spots(), [0, 1, 1, 1, 1, 1, 1, 1, 1]);
+        // And it did it just when a unit with swaps turned off does, in the
+        // same tick and on the same place.
+        let off = CrowdSettings {
+            home_swaps: 0,
+            ..CrowdSettings::default()
+        };
+        let mut none = Scene::new(1, off, true);
+        none.push_out(0, 1);
+        let (_, none_last) = watch(&mut none, 800, 0);
+        assert_eq!(last, none_last);
+        assert_eq!(
+            scene.crowd.home(scene.units[0]),
+            none.crowd.home(none.units[0])
+        );
     }
 }

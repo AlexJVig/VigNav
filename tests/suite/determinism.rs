@@ -903,8 +903,9 @@ fn the_same_followers_on_cost_areas_built_twice_run_the_same() {
 
 // ---------------------------------------------------------------- the town
 
-/// The order of 60 units of two classes across town 1 (see `town_map`), with a
-/// new route for each unit that reports `Stalled` or `NeedsRoute`, run for
+/// The order of 60 units of two classes across town 1 (see `town_map`), sent as
+/// one group with a route for each layer, with a new route for each unit that
+/// reports `Stalled` or `NeedsRoute`, run for
 /// `ticks` ticks, as the numbers it is made of: every tick, every unit's
 /// place, velocity, heading, speed and status and every event, as for any
 /// crowd, and the number of new routes given in the tick. The town and the
@@ -942,7 +943,7 @@ fn town_answers(ticks: u32) -> (Answers, [usize; 6]) {
 /// the order is meant to go differently: any change of the crowd, of a group,
 /// of a route or of the generated meshes changes it. The stages of Milestone 7
 /// each name it in their commit message when they move it.
-const RECORDED_TOWN: u64 = 0x6327_2f85_f735_36fd;
+const RECORDED_TOWN: u64 = 0xa5fa_bb68_2a2c_ad16;
 
 #[test]
 fn the_town_order_matches_the_recorded_fingerprint() {

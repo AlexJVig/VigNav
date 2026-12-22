@@ -1151,3 +1151,493 @@ fn members_of_a_group_do_not_overlap_for_long() {
     }
     assert!(worst <= 100.0, "{worst} mm");
 }
+
+// ------------------------------------------ a group of two classes
+//
+// Two classes of unit walk on two meshes of the same hall, 30 m by 9 m. Small
+// units (300 mm in radius, layer 0) see a fence two metres thick across the
+// hall, with a gap two metres high along the bottom; large ones (600 mm,
+// layer 1) crush it, and see the hall open. `a` and `b` are small, `c` and `d`
+// are large, and all are sent to `X`.
+
+/// The hall as the small units see it.
+const FENCED: [&str; 9] = [
+    "..............##..............",
+    "..............##..............",
+    "..a.b.........##..............",
+    "..............##..............",
+    "..............##..........X...",
+    "..c.d.........##..............",
+    "..............##..............",
+    "..............................",
+    "..............................",
+];
+
+/// The hall as the large units see it.
+const CRUSHED: [&str; 9] = [
+    "..............................",
+    "..............................",
+    "..a.b.........................",
+    "..............................",
+    "..........................X...",
+    "..c.d.........................",
+    "..............................",
+    "..............................",
+    "..............................",
+];
+
+/// A group of four units on the two meshes of the hall, not sent yet.
+struct Hall {
+    small: NavMesh,
+    large: NavMesh,
+    crowd: Crowd,
+    /// `a`, `b`, `c` and `d`.
+    ids: Vec<AgentId>,
+    /// The route of each layer, found on its own mesh from the first unit of
+    /// the class (`a` and `c`) to `X`.
+    routes: [Path; 2],
+    /// The spot of each unit, on the mesh of the layer the unit walks on.
+    spots: Vec<Location>,
+}
+
+impl Hall {
+    /// The hall with its four units, who go at `top_speeds` and walk on
+    /// `layers`. The spots are made as the README says a game makes them for
+    /// two classes: on the large mesh, shared out with `assign`, and each
+    /// unit's moved onto its own mesh with `nearest`.
+    fn new(top_speeds: [u32; 4], layers: [u16; 4]) -> Self {
+        let (fenced, crushed) = (Map::drawn(&FENCED), Map::drawn(&CRUSHED));
+        let (small, large) = (fenced.navmesh(), crushed.navmesh());
+        let places: Vec<Point> = "abcd".chars().map(|mark| crushed.at(mark)).collect();
+        let goal = crushed.at('X');
+        let mut crowd = Crowd::new(CrowdSettings::default());
+        let mut ids = Vec::new();
+        for k in 0..4 {
+            let (radius, weight) = if k < 2 { (300, 1) } else { (600, 4) };
+            let mut limits = Kinematics::per_second(radius, 5_000, 5_000, 10_000, 6_000, 20);
+            limits.top_speed = top_speeds[k];
+            let mesh = if layers[k] == 0 { &small } else { &large };
+            let spec = AgentSpec {
+                layer: layers[k],
+                limits,
+                weight,
+            };
+            ids.push(crowd.add(spec, standing(mesh, places[k]), Angle::ZERO));
+        }
+        let routes = [
+            small.find_path_toward(places[0], goal, 3000).unwrap(),
+            large.find_path_toward(places[2], goal, 3000).unwrap(),
+        ];
+        let spots = large.spots_round(standing(&large, places[2]), goal, 4, 2000);
+        assert_eq!(spots.len(), 4);
+        let there: Vec<Point> = points(&spots);
+        let spots = assign(&places, &there)
+            .iter()
+            .zip(layers)
+            .map(|(&k, layer)| {
+                if layer == 0 {
+                    small.nearest(spots[k].point, 10_000).unwrap()
+                } else {
+                    spots[k]
+                }
+            })
+            .collect();
+        Self {
+            small,
+            large,
+            crowd,
+            ids,
+            routes,
+            spots,
+        }
+    }
+
+    /// The hall with all four units fast, `a` and `b` on layer 0 and `c` and
+    /// `d` on layer 1.
+    fn standard() -> Self {
+        Self::new([FAST; 4], [0, 0, 1, 1])
+    }
+
+    /// A route for each layer, on its own mesh.
+    fn by_layer(&self) -> [(u16, Path); 2] {
+        [(0, self.routes[0].clone()), (1, self.routes[1].clone())]
+    }
+
+    /// Sends the four as one group, with a route for each layer.
+    fn send_by_layer(&mut self) -> Option<GroupId> {
+        let meshes = [&self.small, &self.large];
+        let routes = self.by_layer();
+        self.crowd
+            .move_group_by_layer(&meshes, &self.ids, &routes, &self.spots)
+    }
+
+    /// Sends the four as one group with `move_group` and the large route.
+    fn send_one_route(&mut self) -> Option<GroupId> {
+        let meshes = [&self.small, &self.large];
+        self.crowd
+            .move_group(&meshes, &self.ids, self.routes[1].clone(), &self.spots)
+    }
+
+    /// Runs `ticks` ticks and returns every event with its tick.
+    fn run(&mut self, ticks: u64) -> Vec<(u64, Event)> {
+        let meshes = [&self.small, &self.large];
+        let mut all = Vec::new();
+        let mut events = Vec::new();
+        for _ in 0..ticks {
+            self.crowd.tick(&meshes, &mut events);
+            let tick = self.crowd.tick_count();
+            all.extend(events.iter().map(|&event| (tick, event)));
+        }
+        all
+    }
+}
+
+/// Whether `unit` reported `Stalled` or `NeedsRoute` in `events`.
+fn reported(events: &[(u64, Event)], unit: AgentId) -> bool {
+    events
+        .iter()
+        .any(|&(_, event)| event == Event::Stalled(unit) || event == Event::NeedsRoute(unit))
+}
+
+/// Whether `unit` arrived in `events`.
+fn arrived(events: &[(u64, Event)], unit: AgentId) -> bool {
+    events
+        .iter()
+        .any(|&(_, event)| event == Event::Arrived(unit))
+}
+
+#[test]
+fn the_routes_of_the_two_layers_are_not_the_same_route() {
+    // Worked out by hand. The large route is straight, from where `c` stands,
+    // 2.5 m along and 3.5 m up, to `X`, at 26.5 m and 4.5 m. The small route
+    // is from `a`, at 2.5 m and 6.5 m: the fence leaves only the gap along the
+    // bottom, so the shortest way is pulled tight round the two bottom corners
+    // of the fence, (14 m, 2 m) and (16 m, 2 m).
+    let hall = Hall::standard();
+    assert_eq!(hall.routes[1].points, [p(2500, 3500), p(26_500, 4500)]);
+    assert_eq!(
+        hall.routes[0].points,
+        [
+            p(2500, 6500),
+            p(14_000, 2000),
+            p(16_000, 2000),
+            p(26_500, 4500)
+        ]
+    );
+    // So the large route is not a way for the small units: it goes through
+    // the fence, from 14 m to 16 m along, at about 4 m up.
+    let from = standing(&hall.small, p(2500, 3500));
+    assert_eq!(hall.small.line_of_sight(from, p(26_500, 4500)), None);
+}
+
+#[test]
+fn one_route_for_two_classes_stalls_the_small_units_and_a_route_for_each_layer_does_not() {
+    // One route, the large one: `a` and `b` walk to where the route starts,
+    // `c`'s place, and the straight leg from there to `X` goes through the
+    // fence. They are on the route, and the straight walks along it find the
+    // leg cut: each says `NeedsRoute`, at ticks 25 and 32, a long way short of
+    // the fence. (A unit that was stopped at the fence instead would say
+    // `Stalled`.) `c` and `d` walk the route and arrive, at ticks 104 and 100.
+    // The group is not done, and the two that reported are still in it.
+    let mut hall = Hall::standard();
+    let one = hall.send_one_route().unwrap();
+    let events = hall.run(700);
+    let [a, b, c, d] = [hall.ids[0], hall.ids[1], hall.ids[2], hall.ids[3]];
+    assert!(reported(&events, a));
+    assert!(reported(&events, b));
+    assert!(!arrived(&events, a));
+    assert!(!arrived(&events, b));
+    assert!(arrived(&events, c));
+    assert!(arrived(&events, d));
+    assert!(
+        !events
+            .iter()
+            .any(|&(_, event)| event == Event::GroupArrived(one))
+    );
+    assert_eq!(hall.crowd.members(one), Some(&hall.ids[..]));
+    for unit in [a, b] {
+        let at = hall.crowd.agent(unit).unwrap().at.point;
+        assert!(at.x < 14_000, "{unit:?} is at {at:?}");
+    }
+
+    // A route for each layer: every member walks its own layer's route and
+    // arrives, none reports, and the group says so once, after the last
+    // member of either class.
+    let mut hall = Hall::standard();
+    let group = hall.send_by_layer().unwrap();
+    assert_eq!(hall.crowd.members(group), Some(&hall.ids[..]));
+    for &unit in &hall.ids {
+        assert_eq!(hall.crowd.group_of(unit), Some(group));
+    }
+    let events = hall.run(700);
+    for &unit in &hall.ids {
+        assert!(arrived(&events, unit), "{unit:?} never arrived");
+        assert!(!reported(&events, unit), "{unit:?} reported");
+    }
+    let said: Vec<usize> = (0..events.len())
+        .filter(|&k| events[k].1 == Event::GroupArrived(group))
+        .collect();
+    assert_eq!(said.len(), 1);
+    let last = events
+        .iter()
+        .rposition(|&(_, event)| matches!(event, Event::Arrived(_)))
+        .unwrap();
+    assert!(last < said[0]);
+    assert_eq!(events[said[0]].0, events[last].0);
+    assert_eq!(
+        events[..said[0]]
+            .iter()
+            .filter(|&&(_, event)| matches!(event, Event::Arrived(_)))
+            .count(),
+        4
+    );
+    // The group is gone and so are its units' groups.
+    assert_eq!(hall.crowd.members(group), None);
+    assert!(
+        hall.ids
+            .iter()
+            .all(|&unit| hall.crowd.group_of(unit).is_none())
+    );
+    // Each is on its own spot, or within `home_reach` (300 mm) of it, which a
+    // member that arrived stays: the spots are 2 m apart.
+    for (k, &unit) in hall.ids.iter().enumerate() {
+        let at = hall.crowd.agent(unit).unwrap().at.point;
+        let off = dist(at, hall.spots[k].point);
+        assert!(off <= 300, "unit {k} is {off} mm from its spot");
+    }
+}
+
+#[test]
+fn a_group_of_two_classes_goes_at_the_speed_of_its_slowest_member_of_either_class() {
+    // One member is slow and the other three are fast. Whichever class the
+    // slow one is of, the units of the other class are held to its speed too,
+    // as the units of its own are: none goes faster, and the fastest of each
+    // class goes as fast as that (within the micrometre a tick that a unit
+    // that is still speeding up can be short by).
+    for slow in [0, 2] {
+        let mut top_speeds = [FAST; 4];
+        top_speeds[slow] = SLOW;
+        let mut hall = Hall::new(top_speeds, [0, 0, 1, 1]);
+        let group = hall.send_by_layer().unwrap();
+        let meshes = [&hall.small, &hall.large];
+        let mut events = Vec::new();
+        let mut fastest = [0, 0];
+        for _ in 0..60 {
+            hall.crowd.tick(&meshes, &mut events);
+            for (k, &unit) in hall.ids.iter().enumerate() {
+                let speed = hall.crowd.agent(unit).unwrap().speed;
+                assert!(speed <= SLOW, "unit {k} goes {speed}, slow one is {slow}");
+                fastest[k / 2] = fastest[k / 2].max(speed);
+            }
+        }
+        for class in 0..2 {
+            assert!(
+                (SLOW - 1000..=SLOW).contains(&fastest[class]),
+                "class {class}: {fastest:?}, slow one is {slow}"
+            );
+        }
+        // Disbanded, each has its own speed back, and the fast ones of both
+        // classes go faster than the slow one.
+        assert!(hall.crowd.disband(group));
+        let mut fastest = [0, 0];
+        for _ in 0..60 {
+            hall.crowd.tick(&meshes, &mut events);
+            for (k, &unit) in hall.ids.iter().enumerate() {
+                let speed = hall.crowd.agent(unit).unwrap().speed;
+                assert!(speed <= FAST);
+                if k != slow {
+                    fastest[k / 2] = fastest[k / 2].max(speed);
+                }
+            }
+        }
+        assert!(
+            fastest.iter().all(|&speed| speed > SLOW + 50_000),
+            "{fastest:?}"
+        );
+    }
+}
+
+#[test]
+fn a_member_whose_layer_has_no_route_refuses_the_group_and_nothing_changes() {
+    let mut hall = Hall::standard();
+    // `a` and `b` are in a group already, with spots and routes of their own.
+    let meshes = [&hall.small, &hall.large];
+    let kept = hall
+        .crowd
+        .move_group(
+            &meshes,
+            &hall.ids[..2],
+            hall.routes[0].clone(),
+            &hall.spots[..2],
+        )
+        .unwrap();
+    let before = hall.crowd.clone();
+    // The four, with a route for layer 0 only, or for none, or for a layer
+    // that no member walks on.
+    let small_only = [(0, hall.routes[0].clone())];
+    let large_only = [(1, hall.routes[1].clone())];
+    let other = [(7, hall.routes[0].clone())];
+    for routes in [&small_only[..], &large_only[..], &other[..], &[]] {
+        assert_eq!(
+            hall.crowd
+                .move_group_by_layer(&meshes, &hall.ids, routes, &hall.spots),
+            None
+        );
+    }
+    // No layer-1 route, and no layer-1 mesh either: `None`, not a panic.
+    assert_eq!(
+        hall.crowd
+            .move_group_by_layer(&[&hall.small], &hall.ids, &small_only, &hall.spots),
+        None
+    );
+    // Two members, `b`, who is in a group, and `c`, with `b`'s layer's route only.
+    assert_eq!(
+        hall.crowd
+            .move_group_by_layer(&meshes, &hall.ids[1..3], &small_only, &hall.spots[..2]),
+        None
+    );
+    // Nothing is changed: `a` and `b` are in their group, with their spots,
+    // and `c` and `d` are in none and have none.
+    assert_eq!(hall.crowd.members(kept), Some(&hall.ids[..2]));
+    for (k, &unit) in hall.ids.iter().enumerate() {
+        let group = (k < 2).then_some(kept);
+        assert_eq!(hall.crowd.group_of(unit), group);
+        let spot = (k < 2).then_some(hall.spots[k]);
+        assert_eq!(hall.crowd.spot(unit), spot);
+        assert_eq!(hall.crowd.home(unit), before.home(unit));
+    }
+    assert_eq!(looks(&hall.crowd), looks(&before));
+    // The crowd goes on as the copy that was never asked does: the routes of
+    // the units are the ones they had.
+    let mut copy = before;
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    for _ in 0..60 {
+        hall.crowd.tick(&meshes, &mut a);
+        copy.tick(&meshes, &mut b);
+        assert_eq!(a, b);
+        assert_eq!(looks(&hall.crowd), looks(&copy));
+    }
+    // And no group number was used up by the calls that failed.
+    let next = hall
+        .crowd
+        .move_group_by_layer(&meshes, &hall.ids[2..], &hall.by_layer(), &hall.spots[2..])
+        .unwrap();
+    assert_eq!(next.index(), kept.index() + 1);
+}
+
+#[test]
+fn a_layer_named_twice_refuses_the_group_and_a_layer_with_no_member_does_not() {
+    let mut hall = Hall::standard();
+    let meshes = [&hall.small, &hall.large];
+    let before = hall.crowd.clone();
+    let [small, large] = hall.by_layer();
+    // A layer named twice, with the same route or with another, whether or not
+    // a member walks on it.
+    let twice = [small.clone(), large.clone(), small.clone()];
+    let twice_with_another = [small.clone(), large.clone(), (0, hall.routes[1].clone())];
+    let twice_for_nobody = [
+        small.clone(),
+        large.clone(),
+        (5, small.1.clone()),
+        (5, small.1.clone()),
+    ];
+    for routes in [&twice[..], &twice_with_another[..], &twice_for_nobody[..]] {
+        assert_eq!(
+            hall.crowd
+                .move_group_by_layer(&meshes, &hall.ids, routes, &hall.spots),
+            None
+        );
+    }
+    assert!(
+        hall.ids
+            .iter()
+            .all(|&unit| hall.crowd.group_of(unit).is_none())
+    );
+    assert_eq!(looks(&hall.crowd), looks(&before));
+
+    // A layer that has no member is not an error, and its route is not used:
+    // `a` and `b` sent with a route for layer 1 as well go as they do with
+    // the route for layer 0 alone.
+    let both = [small.clone(), large.clone()];
+    let mut alone = before.clone();
+    let group = hall
+        .crowd
+        .move_group_by_layer(&meshes, &hall.ids[..2], &both, &hall.spots[..2])
+        .unwrap();
+    let same = alone
+        .move_group_by_layer(&meshes, &hall.ids[..2], &[small], &hall.spots[..2])
+        .unwrap();
+    assert_eq!(group, same);
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    for _ in 0..200 {
+        hall.crowd.tick(&meshes, &mut a);
+        alone.tick(&meshes, &mut b);
+        assert_eq!(a, b);
+        assert_eq!(looks(&hall.crowd), looks(&alone));
+    }
+    // (Had `a` and `b` followed the route of layer 1, it would have taken them
+    // into the fence: see above.)
+}
+
+#[test]
+fn one_layer_and_one_route_run_exactly_as_move_group_does() {
+    // All four units walk on layer 0, and one of them is slow: one crowd is
+    // sent with `move_group` and one with `move_group_by_layer` and the same
+    // route for layer 0. Every tick, every unit has the same place, velocity,
+    // heading, speed, status and group, and the same events come out, the
+    // group's among them.
+    let mut top_speeds = [FAST; 4];
+    top_speeds[1] = SLOW;
+    let mut hall = Hall::new(top_speeds, [0; 4]);
+    let mut other = Hall::new(top_speeds, [0; 4]);
+    let meshes = [&hall.small, &hall.large];
+    let route = hall.routes[0].clone();
+    let one = hall
+        .crowd
+        .move_group(&meshes, &hall.ids, route.clone(), &hall.spots)
+        .unwrap();
+    let layered = other
+        .crowd
+        .move_group_by_layer(&meshes, &other.ids, &[(0, route)], &other.spots)
+        .unwrap();
+    assert_eq!(one, layered);
+    assert_eq!(looks(&hall.crowd), looks(&other.crowd));
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    let mut said = 0;
+    for tick in 0..600 {
+        hall.crowd.tick(&meshes, &mut a);
+        other.crowd.tick(&meshes, &mut b);
+        assert_eq!(a, b, "tick {tick}");
+        assert_eq!(looks(&hall.crowd), looks(&other.crowd), "tick {tick}");
+        said += a
+            .iter()
+            .filter(|&&event| event == Event::GroupArrived(one))
+            .count();
+    }
+    // The run was worth comparing: the group arrived, once.
+    assert_eq!(said, 1);
+    for (id, home) in hall.ids.iter().map(|&id| (id, hall.crowd.home(id))) {
+        assert_eq!(other.crowd.home(id), home);
+    }
+}
+
+#[test]
+#[should_panic(expected = "walks on layer 1, but move_group_by_layer was given 1 meshes")]
+fn a_member_whose_layer_is_not_in_the_meshes_is_a_mistake_in_a_call_by_layer() {
+    let mut hall = Hall::standard();
+    let routes = hall.by_layer();
+    let ids = hall.ids.clone();
+    let spots = hall.spots.clone();
+    hall.crowd
+        .move_group_by_layer(&[&hall.small], &ids, &routes, &spots);
+}
+
+#[test]
+#[should_panic(expected = "walks on layer 1, but move_group was given 1 meshes")]
+fn a_member_whose_layer_is_not_in_the_meshes_is_a_mistake_in_a_call_with_one_route() {
+    let mut hall = Hall::standard();
+    let route = hall.routes[1].clone();
+    let ids = hall.ids.clone();
+    let spots = hall.spots.clone();
+    hall.crowd.move_group(&[&hall.small], &ids, route, &spots);
+}

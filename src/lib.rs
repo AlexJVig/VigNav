@@ -204,6 +204,12 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
+//! One route is for units that walk on one mesh. A group of more than one class
+//! of unit, each class on its own mesh, is sent with
+//! [`Crowd::move_group_by_layer`], which takes a route for each layer and makes
+//! the same group: one speed, the slowest member's, and one
+//! [`Event::GroupArrived`].
+//!
 //! The README carries the limits and the roadmap.
 
 pub mod angle;

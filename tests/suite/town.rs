@@ -1,7 +1,8 @@
 //! A town of blocks and streets, made from a seed, and one order across it:
 //! 60 units of two classes (small ones 2 m in radius, large ones 3.5 m), sent
-//! as one group for each class from a start near one corner to a goal near the
-//! opposite one, for 5000 ticks (250 s at 20 ticks a second).
+//! as one group, with a route for each class's mesh (`move_group_by_layer`),
+//! from a start near one corner to a goal near the opposite one, for 5000
+//! ticks (250 s at 20 ticks a second).
 //!
 //! This is the measure of Milestone 7, big groups. Each town runs twice: with
 //! no new routes, where the events are only counted, and with new routes,
@@ -201,7 +202,7 @@ fn town_1_with_no_new_routes() {
 
 #[test]
 fn town_1_with_new_routes() {
-    with_new_routes(1, 54, 182, 6);
+    with_new_routes(1, 52, 185, 8);
 }
 
 #[test]
@@ -211,7 +212,7 @@ fn town_2_with_no_new_routes() {
 
 #[test]
 fn town_2_with_new_routes() {
-    with_new_routes(2, 55, 187, 5);
+    with_new_routes(2, 53, 207, 7);
 }
 
 #[test]
@@ -221,13 +222,13 @@ fn town_3_with_no_new_routes() {
 
 #[test]
 fn town_3_with_new_routes() {
-    with_new_routes(3, 56, 165, 4);
+    with_new_routes(3, 52, 199, 8);
 }
 
 #[test]
 fn the_members_first_head_for_the_start_of_their_routes() {
     // Right after the order is given, the units that cannot see the second
-    // point of their group's route from where they stand first head for its
+    // point of their layer's route from where they stand first head for its
     // start, and the others for the second point. Of the 60 units, for each of
     // seeds 1 to 3: those that head for the start, then those that head for
     // the second point. (The first leg of a route is 50 to 70 m.)

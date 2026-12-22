@@ -60,9 +60,12 @@ file formats with it.
 - **Group.** `NavMesh::spots_round` gives a spot for each unit of a group round
   a goal, `assign` shares the spots out so that no walk is longer than it need
   be and none cross, and `Crowd::move_group` sends the units: one route for the
-  group, the speed of its slowest member, and each member to its own spot. The
-  crowd says `GroupArrived` once each has reached its spot. Members that have
-  arrived can still be pushed off their spots by others: see Groups below.
+  group, the speed of its slowest member, and each member to its own spot. A
+  group of more than one class of unit, each class on its own mesh, goes with
+  `Crowd::move_group_by_layer`, which takes a route for each layer and makes the
+  same group. The crowd says `GroupArrived` once each has reached its spot.
+  Members that have arrived can still be pushed off their spots by others: see
+  Groups below.
 
 ```rust
 use vignav::geom::grow_convex;
@@ -443,6 +446,41 @@ let group = crowd.move_group(&[&mesh], &units, route, &mine).unwrap();
 // ... and every tick, `Event::GroupArrived(group)` says they are all in place.
 ```
 
+A route is found on one mesh, and units of different classes walk on different
+meshes, so one route is right for one class only. A group with members of more
+than one class goes with `move_group_by_layer`, which takes a route for each
+layer. It is one group all the same: one `GroupId`, one speed (the slowest
+member's, of whatever class), one band and one `GroupArrived`. The spots are
+made on the mesh of the widest class, which as a rule has the least ground, and
+each narrower member's spot is moved onto its own mesh with `nearest`, which
+leaves it where it is if that is on the mesh and moves it onto the ground
+nearby if it is not (where a thing blocks the narrower class only):
+
+```rust
+// With `small` and `large` the meshes of layers 0 and 1, `units` the ids of the
+// group and `layers[k]` the layer of `units[k]`; `lead` is the place of the first
+// large unit, and `first_small` and `first_large` the places of the first unit of
+// each class.
+let meshes = [&small, &large];
+let spots = large.spots_round(lead, goal, units.len(), 8_000);
+let here: Vec<Point> = units.iter().map(|&id| crowd.agent(id).unwrap().at.point).collect();
+let there: Vec<Point> = spots.iter().map(|spot| spot.point).collect();
+let mine: Vec<Location> = assign(&here, &there)
+    .iter()
+    .zip(&layers)
+    .map(|(&k, &layer)| match layer {
+        0 => small.nearest(spots[k].point, 10_000).unwrap(),
+        _ => spots[k],
+    })
+    .collect();
+// A route for each layer, each found on its own mesh.
+let routes = [
+    (0, small.find_path_toward(first_small, goal, 3_000)?),
+    (1, large.find_path_toward(first_large, goal, 3_000)?),
+];
+let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
+```
+
 - **Spots.** `spots_round(from, goal, count, spacing)` takes the point of
   ordinary ground nearest to `goal` that a unit at `from` can reach, within
   100 m, as the centre, and then the places of a square lattice of side
@@ -470,7 +508,15 @@ let group = crowd.move_group(&[&mesh], &units, route, &mine).unwrap();
   nothing dearer between it and the second point, heads straight for it, as it
   does where there is no cost area. The members' top speeds are all lowered to
   the slowest member's, in their steering and in their steps; acceleration,
-  braking and turn stay their own.
+  braking and turn stay their own. With `move_group_by_layer` a member follows
+  the route of its own layer exactly as a member follows the one route of
+  `move_group`, all of it over its own mesh, and the speed is the slowest
+  member's of all the layers. The start of a route is found on the member's
+  own mesh: the first polygon of the route's corridor is used for it only if
+  the start is in that polygon on that mesh, because a route found on another
+  mesh names that mesh's polygons. The call gives `None`, and changes nothing,
+  where `move_group` does, and if a member's layer has no route or a layer is
+  named twice; a route for a layer that no member walks on is not used.
 - **Leaving.** A member leaves its group, and the speed of the rest goes up if
   it was the slowest, when it is given its own route with `set_route`, is
   stopped, is removed, or is put in another group. `disband` ends a group and
@@ -489,7 +535,11 @@ let group = crowd.move_group(&[&mesh], &units, route, &mine).unwrap();
   same spots arrive 348 of 480.
 - **Holding a spot, and going back to it.** A member that has arrived does not
   give way to a member of its group that has not in separation: the one still
-  walking, or going back to its spot, takes the whole push. In avoidance it
+  walking, or going back to its spot, takes the whole push. This holds between
+  classes: in a group of more than one class, an arrived member holds its spot
+  against a mate of any class, so a light member in its spot is not pushed off
+  it by a heavier mate that is still walking, where a unit of another group, or
+  of none, pushes it by weight. In avoidance it
   gives way as any unit at rest does, to the members that come after it and to
   units passing, so when a group arrives its members are near their spots and
   not always on them: in the groups of 10, 42 of the 50 members of the 5
@@ -544,8 +594,12 @@ let group = crowd.move_group(&[&mesh], &units, route, &mine).unwrap();
   would give up, asks a mate to swap homes with it. Mates are the units of its
   *band*: the group it was last sent with, kept until it is given a route or
   stopped, also after the group is gone, so units sent alone have none and
-  never swap. A mate is one at rest, not going home, with a home, whose home
-  the unit is nearer to than its own, and such that the two together are
+  never swap. A mate is one that walks on the same layer as the unit (a home
+  is a point, and a point of one class's ground need not be ground for another
+  class: a unit that took the home of a mate of another layer could have no
+  sight of it over its own mesh, and would wait for ever), at rest, not going
+  home, with a home, whose home the unit is nearer to than its own, and such
+  that the two together are
   nearer their homes after the swap than before (the squares of the distances
   sum to less); of these the unit takes the one whose home is nearest to it.
   The mate, now away from home, goes there when it is quiet, and may swap in
@@ -749,7 +803,8 @@ let group = crowd.move_group(&[&mesh], &units, route, &mine).unwrap();
   by units in their places, which the straight walk home cannot get round, or
   wait on busy ground. A unit's weight is all that tells who gives way.
 - **Groups.** A group keeps no shape on the way: members go at the slowest
-  member's speed, along one route, and each takes its spot only at the end.
+  member's speed, along one route (one for each layer, in a group of more than
+  one class), and each takes its spot only at the end.
   A member pushed off its spot after it arrives goes back when it is quiet,
   which can take some seconds (see below). Spots are on a square lattice in
   sight of the goal, so a goal in a small room has room for few, and a group
@@ -876,8 +931,8 @@ The suite lives in `tests/suite/`, one module per flow:
 | `avoidance` | Crowds: units passing head on, a gap one unit wide, eight swapping places, heavy against light, a unit at rest that gives way and one that holds its place, a goal that touches a unit at rest, separation, a wall laid in front of a unit, and routes given in a different order |
 | `random` | Random maps, checked against independent searches, units that follow routes across them, units put out of sight of their corner, and crowds and groups that cross open ground and mazes, with and without sending a stalled unit again |
 | `homing` | A unit going home: its home from where it starts, from a route's end, from `place` and with none while it is on a route; a unit pushed aside that waits for quiet and goes back; one that never gets quiet; no event while it goes; no sight of home; a crowd passing; members after their group is gone; giving up and taking its place; and two runs the same |
-| `groups` | Spots round a goal on open ground, in corners, round walls, on islands, in blocked and avoided ground; `assign` against hand-worked answers and brute force, with no two walks crossing; eight units through a gap with one slower than the rest; two groups crossing; members leaving by `set_route`, `stop`, `remove` and a new group; `spot` and `set_member_route`; `disband`; calls that cannot be made; and the order of calls |
-| `town` | Towns generated from a seed (blocks and streets, open squares, lots joined across a street, dead ends, props on the small units' mesh only): the same town twice and different towns for different seeds, a way across for both classes of unit, and each town as generated. One order of 60 units of two classes across each town (one group a class, 5000 ticks), with no new routes and with a new route for each unit that reports `Stalled` or `NeedsRoute`: the units that arrive, the new routes given, the units that report in the first 300 ticks, the units still moving at the end, and the members that first head for the start of their group's route; and no unit off its mesh |
+| `groups` | Spots round a goal on open ground, in corners, round walls, on islands, in blocked and avoided ground; `assign` against hand-worked answers and brute force, with no two walks crossing; eight units through a gap with one slower than the rest; two groups crossing; members leaving by `set_route`, `stop`, `remove` and a new group; `spot` and `set_member_route`; `disband`; calls that cannot be made; and the order of calls. A group of two classes on two meshes of one hall, where a fence blocks the small class only: with one route for both classes (`move_group`) the small members report and do not arrive, and with a route for each layer (`move_group_by_layer`) every member arrives and the group says so once, after the last of either class; the speed of the slowest member of either class; a member whose layer has no route, a layer named twice and a layer that no member walks on; one layer and one route run tick for tick as `move_group` runs them; and a member whose layer is not among the meshes |
+| `town` | Towns generated from a seed (blocks and streets, open squares, lots joined across a street, dead ends, props on the small units' mesh only): the same town twice and different towns for different seeds, a way across for both classes of unit, and each town as generated. One order of 60 units of two classes across each town (one group of both classes with a route for each layer, 5000 ticks), with no new routes and with a new route for each unit that reports `Stalled` or `NeedsRoute`: the units that arrive, the new routes given, the units that report in the first 300 ticks, the units still moving at the end, and the members that first head for the start of their layer's route; and no unit off its mesh |
 | `determinism` | Recorded fingerprints of routes, of routes over cost areas, of generated meshes, of movement, of followers and a crowd on cost areas, of steering, of groups and of a town order, which must match on every platform |
 
 Swapping homes is tested in `src/crowd.rs`, on lattices of units built by
@@ -926,8 +981,9 @@ allocations too: in these runs a tick of a crowd allocates nothing after the
 tenth tick, when its buffers have grown, but for a unit's first fetch of its
 walls, which allocates the list once: in the 500 standing still, four units
 that went home do it. A last line runs the order of the `town` tests on town 1:
-60 units of two classes sent across a generated town as a group for each class,
-each unit that reports given a new route to its spot every time, with no limit.
+60 units of two classes sent across a generated town as one group with a route
+for each layer, each unit that reports given a new route to its spot every
+time, with no limit.
 
 ## License
 

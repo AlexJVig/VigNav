@@ -23,9 +23,13 @@
 //!   route for all of them, the slowest member's top speed, and an end on
 //!   each member's own spot. The crowd keeps the group until every member
 //!   has arrived and then says so with [`Event::GroupArrived`](crate::Event).
+//!   [`Crowd::move_group_by_layer`](crate::Crowd::move_group_by_layer) is the
+//!   same group for units of more than one class, each class on its own
+//!   mesh: a route for each layer, in place of one route.
 //!
 //! What stays the game's: choosing the goal, planning the route (from near
-//! the members to the goal), and what to do with a member that reports
+//! the members to the goal; for each layer, in a group of more than one
+//! class), and what to do with a member that reports
 //! [`Stalled`](crate::Event::Stalled) or [`NeedsRoute`](crate::Event::NeedsRoute).
 
 use crate::follow::Follow;
@@ -376,6 +380,12 @@ fn on_walk(a: Point, b: Point, p: Point) -> bool {
 /// says what is wrong. A route of one point is a goal at the start, and its
 /// second point is itself.
 ///
+/// The start is a place on `mesh`: in the first polygon of the route's
+/// corridor if the start is in that polygon on `mesh`, and otherwise the
+/// nearest ground of `mesh` within [`CONVEX_SLACK`]. A route found on another
+/// mesh names that mesh's polygons, and the same id on this one can be other
+/// ground: it is what a group of two classes sent with one route gets.
+///
 /// A member that can see the second point, but not as a follower sees (see
 /// [`Follow::update`]: the straight walk steps onto ground that costs more than
 /// the ground it steps from, as when a cost area lies across it), would undo
@@ -396,10 +406,16 @@ pub(crate) fn member_route(mesh: &NavMesh, at: Location, route: &Path, spot: Poi
         match mesh.line_of_sight(at, ahead) {
             None => {
                 let start = route.points[0];
+                // The route's first polygon is a polygon of the mesh it was
+                // found on, which may not be this one: it is used only if the
+                // start is in it on this mesh, and otherwise the start is
+                // found here.
                 let there = route
                     .corridor
                     .first()
-                    .filter(|poly| poly.index() < mesh.polygon_count())
+                    .filter(|&&poly| {
+                        poly.index() < mesh.polygon_count() && mesh.contains(poly, start)
+                    })
                     .map(|&poly| Location { poly, point: start })
                     .or_else(|| mesh.nearest(start, CONVEX_SLACK as Coord));
                 if let Some(path) = there.and_then(|there| mesh.find_path_between(at, there)) {
@@ -432,6 +448,7 @@ pub(crate) fn member_route(mesh: &NavMesh, at: Location, route: &Path, spot: Poi
 mod tests {
     use super::*;
     use crate::live::ObstacleKind;
+    use crate::mesh::PolyId;
 
     fn p(x: Coord, y: Coord) -> Point {
         Point::new(x, y)
@@ -658,6 +675,90 @@ mod tests {
             straight.push(spot);
             assert_eq!(points == straight, seen, "{here:?}: {points:?}");
         }
+    }
+
+    /// Two halves of a 100 m square side by side, as two polygons. The left
+    /// half is polygon `left` and the right half is the other one.
+    fn halves(left: u32) -> NavMesh {
+        let corners = [
+            p(0, 0),
+            p(50_000, 0),
+            p(100_000, 0),
+            p(0, 100_000),
+            p(50_000, 100_000),
+            p(100_000, 100_000),
+        ];
+        let (l, r) = ([0, 1, 4, 3], [1, 2, 5, 4]);
+        let polygons = if left == 0 { [l, r] } else { [r, l] };
+        NavMesh::from_polygons(&corners, &polygons).unwrap()
+    }
+
+    #[test]
+    fn a_route_from_another_mesh_does_not_name_the_start_by_a_polygon_that_is_other_ground() {
+        // The members' mesh has the left half as polygon 0 and the right half
+        // as polygon 1. The route was found on another mesh of the same ground,
+        // where the halves are the other way round: the start, on the left, is
+        // in polygon 1 there, and the route's corridor begins with polygon 1.
+        let own = {
+            let mut mesh = halves(0);
+            let shape = |x0, y0, x1, y1| [p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y1)];
+            // A wall on the left, between the member and the route's start,
+            // 1 m thick and from 40 m to 55 m up, and a wall on the right,
+            // across the way from the member to the route's second point.
+            let near = shape(30_000, 40_000, 31_000, 55_000);
+            mesh.add_obstacle(&near, ObstacleKind::Blocked).unwrap();
+            let far = shape(60_000, 30_000, 61_000, 70_000);
+            mesh.add_obstacle(&far, ObstacleKind::Blocked).unwrap();
+            mesh
+        };
+        let other = halves(1);
+        let (start, goal, spot) = (p(20_000, 50_000), p(90_000, 50_000), p(91_000, 50_000));
+        let route = other.find_path(start, goal, 0).unwrap();
+        assert_eq!(route.points, [start, goal]);
+        assert_eq!(route.corridor.first(), Some(&PolyId(1)));
+
+        // Polygon 1 is a polygon of the members' mesh, but the start is not
+        // in it: it is in polygon 0.
+        assert!(PolyId(1).index() < own.polygon_count());
+        assert!(!own.contains(PolyId(1), start));
+        assert!(own.contains(PolyId(0), start));
+        // Before: the member's route began with that polygon and the start,
+        // `find_path_between` was given a place that is not on its polygon and
+        // found no way, and the member kept to the one point it was at and
+        // headed straight for the second point, `goal`, behind the right
+        // wall, where it would stand until it said `Stalled`.
+        let off = Location {
+            poly: PolyId(1),
+            point: start,
+        };
+        assert!(
+            own.find_path_between(standing(&own, p(40_000, 50_000)), off)
+                .is_none()
+        );
+
+        // Worked out by hand. The member stands at (40 m, 50 m), on the left
+        // half, and cannot see `goal` for the right wall. The start is 20 m
+        // to its left, and the left wall, from (30 m, 40 m) to (31 m, 55 m),
+        // is across the way. The shortest way is over the top of the wall:
+        // pulled tight, it bends at the wall's top right corner, (31 m, 55 m),
+        // and top left corner, (30 m, 55 m), and ends at the start. Under the
+        // wall it is longer, as the wall reaches down to 40 m. Then the
+        // route's points after the first, `goal`, and the spot.
+        let here = p(40_000, 50_000);
+        let at = standing(&own, here);
+        assert!(own.line_of_sight(at, goal).is_none());
+        let follow = member_route(&own, at, &route, spot);
+        assert_eq!(
+            follow.points(),
+            [
+                here,
+                p(31_000, 55_000),
+                p(30_000, 55_000),
+                start,
+                goal,
+                spot
+            ]
+        );
     }
 
     #[test]
