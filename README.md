@@ -57,6 +57,10 @@ file formats with it.
   it (`avoid::choose`, sampled velocity obstacles), steps, and is pushed off
   any unit it still overlaps. A heavy unit holds its line and a light one
   gives way; two units that meet head on both keep to the right.
+  `CrowdSettings::wait_ticks` (off by default) lets a unit that waits behind
+  units on their way leave those ticks out of its count toward `Stalled`, and
+  `CrowdSettings::for_radius` gives the default settings with four distances
+  made to fit a bigger unit.
 - **Group.** `NavMesh::spots_round` gives a spot for each unit of a group round
   a goal, `assign` shares the spots out so that no walk is longer than it need
   be and none cross, and `Crowd::move_group` sends the units: one route for the
@@ -64,6 +68,8 @@ file formats with it.
   group of more than one class of unit, each class on its own mesh, goes with
   `Crowd::move_group_by_layer`, which takes a route for each layer and makes the
   same group. The crowd says `GroupArrived` once each has reached its spot.
+  `CrowdSettings::spot_swap_after` (off by default) lets a member that is kept
+  out of its spot by mates that have arrived swap spots with one of them.
   Members that have arrived can still be pushed off their spots by others: see
   Groups below.
 
@@ -358,9 +364,15 @@ for _ in 0..200 {
 }
 ```
 
-One tick goes in this order, and every decision in steps 2 to 4 reads what the
-units were at the start of it, so the order the units were added or given
-routes in does not change what happens, but for two things, in steps 1 and 7:
+One tick goes in this order. Every decision in steps 2 to 4 reads what the
+units were at the start of it, so the order in which the units are visited, or
+given routes, changes nothing there. The order in which they were added does,
+a little: it makes the ids, and an id sets the ticks on which a unit checks its
+sight (`follow.sight_every`, step 7) and fetches its walls (`wall_refresh`,
+step 3), and settles ties between units at exactly the same distance (step 2),
+in exactly the same place, or with weights whose shares of a push add up to 9
+eighths, such as 7 and 9 (step 6). Two steps also depend on the order in which
+the units are visited, 1 and 7:
 
 1. **Snapshot.** Each unit at rest decides whether it is going home (see
    Going home below). Units that are going home and getting nowhere then swap
@@ -1009,6 +1021,63 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   a member swaps allocates. Members ask in ascending
   id order, each reading the crowd as the members before it left it, and the
   answer depends on that order where two ask in one tick.
+- **Big groups.** The measure of a big group is one order that sends 60 units
+  of two classes, 2 m and 3.5 m in radius, across a town that a seed makes (the
+  `town` tests: three towns, 5000 ticks at 20 a second). It is run twice on
+  each, with no new routes, and with a new route from its own place for each
+  unit that reports `Stalled` or `NeedsRoute`, as a game does. Before, the
+  order was one group for each class, with the default settings. Now it is one
+  group with a route for each layer, in a crowd with
+  `CrowdSettings::for_radius(3500)`, `wait_ticks` 300 and `spot_swap_after` 20.
+  The figures are for seeds 1, 2 and 3 in turn:
+
+  | | Before | Now |
+  |---|---|---|
+  | No new routes: units that arrive | 18, 20, 23 | 38, 33, 48 |
+  | No new routes: units that report in the first 300 ticks | 32, 31, 33 | 10, 8, 0 |
+  | New routes: units that arrive | 54, 55, 56 | 57, 58, 57 |
+  | New routes: new routes given | 182, 187, 165 | 78, 74, 65 |
+  | New routes: units still moving at tick 5000 | 6, 5, 4 | 3, 2, 3 |
+
+  The aim, all 60 units arriving when a new route is given to each that
+  reports, is not met: 3, 2 and 3 are still moving at the end, on the last
+  route they were given. With no new routes 12 to 27 of the 60 report and
+  stop, so a game still has to plan again for a unit that reports; the crowd
+  does not plan. On the three towns together (180 units), with each part
+  added to those before it, the waiting rule took the units that report in the
+  first 300 ticks from 96 to 21 and the new routes from 591 to 412; swapping
+  spots took the units that arrive with new routes from 160 to 171 and the new
+  routes from 412 to 331; and `for_radius` took the units that arrive with no
+  new routes from 96 to 119 and the new routes from 331 to 217. One group
+  with a route for each layer did not by itself bring more units in on these
+  towns: with the default settings 165 arrived with new routes as two groups
+  and 157 as one, because a member that has arrived holds its spot against a
+  mate of the other class as well (see Groups). It is there because a route
+  found on one class's mesh can cross ground that is blocked for the other
+  (tested, in a hall with a fence that blocks the small class only). The two
+  settings that are off by default stay off: what each costs is said under
+  Avoiding and Swapping spots above. For the distances, see Distances and the
+  size of a unit under Crowds, and One set of distances above. The towns are
+  generated, and these figures say how this crowd does on them, not on a
+  game's maps.
+- **Where a group starts.** A member that cannot see the second point of the
+  route from where it stands first walks to the route's start (see Groups), so
+  every member of a layer that starts without sight of that point heads for
+  the same place: in the order above 44, 44 and 48 of the 60 do (tested). A
+  rule by which such a member gets a route of its own to the second point, and
+  none walks to the start, was built, measured and dropped; the old rule was
+  its fallback where there is no such route. It was measured with `wait_ticks`
+  300, before `spot_swap_after` and `for_radius` were added. On the three towns
+  together (180 units) it brought no more units in: with no new routes 92
+  arrived with the old rule and 87 with the new, and 21 and 45 reported in the
+  first 300 ticks; with new routes 160 arrived with 412 new routes and 159
+  with 432. It also broke a bar of the tests, that no two units stay
+  overlapped by more than 100 mm for 11 ticks running: in
+  `random::groups_half_a_gap_wide_given_new_routes_to_their_spots_mostly_arrive_through_random_mazes`
+  two units of different groups stayed overlapped by 146 mm with the new rule
+  and by 82 mm with the old. And the recorded run of groups lost whole
+  groups, 4 to 2. No variant that was tried kept the bar and the gain, so the
+  old rule stays.
 - **Ground only.** A unit moves over one mesh, on the surface it is on. It
   does not climb or fall between surfaces that overlap.
 - **Generation.** The input is a grid of square cells; blocked ground follows
@@ -1067,7 +1136,24 @@ Rust 1.98 or newer, edition 2024; the toolchain is pinned in
    only by such a step gets a route of its own. Straight walks, moves,
    steering, spots and going home do not read the cost: see Kinds of ground
    under Limits.
-7. **Later.** Heights; a minimum turning radius; provably shortest routes;
+7. **Big groups.** Done, within the limits above. A group of more than one
+   class of unit is sent as one group with a route for each layer
+   (`Crowd::move_group_by_layer`). A crowd can leave the ticks that a unit
+   waits behind units on their way out of its stall count (`wait_ticks`), let
+   a member that mates have kept out of its spot swap spots with one of them
+   (`spot_swap_after`), and take distances that fit a bigger unit
+   (`CrowdSettings::for_radius`); `wait_ticks` and `spot_swap_after` are 0,
+   which is off, by default. On the generated towns of the tests, an order of
+   60 units of two classes arrives 38, 33 and 48 with no new routes, where it
+   was 18, 20 and 23, and 57, 58 and 57 when each unit that reports is given a
+   new route, where it was 54, 55 and 56, with 78, 74 and 65 new routes where
+   it was 182, 187 and 165. The aim, all 60, is not met: 3, 2 and 3 units are
+   still moving at the end, and a game still plans again for each unit that
+   reports. Scaling all eight distances of the settings with the radius, and
+   a start rule by which no member walks to the route's start, were built,
+   measured and dropped: see Distances and the size of a unit under Crowds,
+   and Where a group starts under Limits.
+8. **Later.** Heights; a minimum turning radius; provably shortest routes;
    links along part of an edge; tiles, streaming and serialisation; jump and
    point-to-point links; generation from arbitrary 3D geometry; flying and
    swimming volumes; debug tooling; ORCA as a second avoider; formations that
@@ -1100,7 +1186,7 @@ The suite lives in `tests/suite/`, one module per flow:
 | `corners` | The walls at each corner of a route: worked out by hand on an L, a building passed on each hand, ground to be avoided and a winding corridor; ground that overlaps; routes that are stale or nonsense; and on random maps, the walls against `walls_near`, the hand of each wall worked out again, and the same answers when a map is built twice or moved |
 | `motion` | Angles, limits, `cast`, `move_along`, `walls_near` and `Mover`, with known answers and on random maps; and two obstacles that meet at a point, which no move passes: a move through the point, a move to it and a slide along a wall into it, a `Mover` driven at it and one pushed at it, obstacles at an angle, a point in the middle of an edge of the ground, two polygons that touch at a corner, and random grids of blocks laid corner to corner, where no move ends further off by route than it is long |
 | `following` | One unit on a route: a run worked out by hand, corners, a unit put off its route, a stuck unit, a heavy one, units on overlapping surfaces, and a route that is cut: a unit put behind a wall that goes on as it did, a first leg that cannot be walked, a wall laid across the leg in front of a unit, across a later leg, between its anchor and the goal, behind it and while it is out of sight, an obstacle laid elsewhere, and the same run when a map is moved or a unit copied; and a unit on the corner where two walls meet, which a route planned by its point leaves stalled and one planned from its own place takes round |
-| `avoidance` | Crowds: units passing head on, a gap one unit wide, eight swapping places, heavy against light, a unit at rest that gives way and one that holds its place, a goal that touches a unit at rest, separation, a wall laid in front of a unit, and routes given in a different order. Waiting (`wait_ticks`): a block of 24 units at a gap one unit wide, three of which report `Stalled` with no wait and none with it; two columns that meet head on in a lane one unit wide, which still report, the fronts at the same tick as with no wait and every unit within `wait_ticks + stall_ticks` of its last progress; a unit behind a unit at rest, which reports at the same tick; a queue pressed against a dead end, where the units report at the ticks worked out by hand, the longest wait being exactly `wait_ticks`; units added in other orders, which make the same run; and a wait of 0, which is the default and the run of the default settings. `CrowdSettings::for_radius`: the default for 500 and for any radius below it (zero and negative included), the four distances it scales (`follow.corner_reach`, `follow.lost_reach`, `follow.arrive_reach` and `home_reach`) each times the radius over 500 for 2000 and 3500, compared whole against settings made by hand, rounded down for 753, 999 and 501, the other four distances (`reach`, `wall_reach`, `home_quiet_reach` and `follow.stall_progress`) and every other field left as the default has them, the biggest radius without overflow (and a crowd that runs with it), and the order of the distances kept, none falling, over a sweep of radii |
+| `avoidance` | Crowds: units passing head on, a gap one unit wide, eight swapping places, heavy against light, a unit at rest that gives way and one that holds its place, a goal that touches a unit at rest, separation, a wall laid in front of a unit, and routes given in a different order. Waiting (`wait_ticks`): a block of 24 units at a gap one unit wide, three of which report `Stalled` with no wait and none with it; two columns that meet head on in a lane one unit wide, which still report, the fronts at the same tick as with no wait and every unit within `wait_ticks + stall_ticks` of its last progress; a unit behind a unit at rest, which reports at the same tick; a queue pressed against a dead end, where the units report at the ticks worked out by hand, the longest wait being exactly `wait_ticks`; units added in other orders, which make the same run where the ids cannot matter, with a sight check and a wall fetch on every tick (an id staggers both: see Crowds) and no two units at one distance from another; and a wait of 0, which is the default and the run of the default settings. `CrowdSettings::for_radius`: the default for 500 and for any radius below it (zero and negative included), the four distances it scales (`follow.corner_reach`, `follow.lost_reach`, `follow.arrive_reach` and `home_reach`) each times the radius over 500 for 2000 and 3500, compared whole against settings made by hand, rounded down for 753, 999 and 501, the other four distances (`reach`, `wall_reach`, `home_quiet_reach` and `follow.stall_progress`) and every other field left as the default has them, the biggest radius without overflow (and a crowd that runs with it), and the order of the distances kept, none falling, over a sweep of radii |
 | `random` | Random maps, checked against independent searches, units that follow routes across them, units put out of sight of their corner, and crowds and groups that cross open ground and mazes, with and without sending a stalled unit again |
 | `homing` | A unit going home: its home from where it starts, from a route's end, from `place` and with none while it is on a route; a unit pushed aside that waits for quiet and goes back; one that never gets quiet; no event while it goes; no sight of home; a crowd passing; members after their group is gone; giving up and taking its place; and two runs the same |
 | `groups` | Spots round a goal on open ground, in corners, round walls, on islands, in blocked and avoided ground; `assign` against hand-worked answers and brute force, with no two walks crossing; eight units through a gap with one slower than the rest; two groups crossing; members leaving by `set_route`, `stop`, `remove` and a new group; `spot` and `set_member_route`; `disband`; calls that cannot be made; and the order of calls. A group of two classes on two meshes of one hall, where a fence blocks the small class only: with one route for both classes (`move_group`) the small members report and do not arrive, and with a route for each layer (`move_group_by_layer`) every member arrives and the group says so once, after the last of either class; the speed of the slowest member of either class; a member whose layer has no route, a layer named twice and a layer that no member walks on; one layer and one route run tick for tick as `move_group` runs them; and a member whose layer is not among the meshes. Swapping spots (`spot_swap_after`): a pocket of nine units 1 m across on open ground, on spots 1100 mm apart, where the member for the middle spot finds it closed in by the eight others, which have arrived: it swaps with the mate whose spot is nearest, at the tick worked out by hand from where the two stand, and the group arrives, once, after it, 129 ticks before it does with swaps off; a pocket where the mates are too heavy to push, where a member that cannot swap reports `Stalled` and one that swaps in the tick it would report does not; a mate of another layer, which is never the partner, with every layer holding its own spots on every tick; a unit of no group in the way, which is left as it is; units sent alone, which run tick for tick as with the setting off; the same pocket with the units added the other way round; and a lattice of 5 by 5 where a member swaps twice and each swap brings the two nearer |
@@ -1165,8 +1251,11 @@ that went home do it. A last line runs the order of the `town` tests on town 1:
 for each layer, in a crowd with the settings of `CrowdSettings::for_radius(3500)`,
 `wait_ticks` 300 and `spot_swap_after` 20 (the crowd lines before it have the
 default settings), each unit that reports given a new route to its spot every
-time, with no limit. A swap of spots finds a route, so this line allocates in
-the ticks in which members swap, and the others do not.
+time, with no limit. It takes a median tick of 0.06 ms (measured at a load of
+3 to 8), and 57 of the 60 units arrive, with 78 new routes. A swap of spots
+finds a route, so this line allocates in the ticks in which members swap, and
+the others do not: 0.03 allocations a tick after the tenth, and at most 10 in
+a tick.
 
 ## License
 

@@ -210,6 +210,14 @@
 //! the same group: one speed, the slowest member's, and one
 //! [`Event::GroupArrived`].
 //!
+//! A crowd of bigger units, or a bigger group, can be set up for it.
+//! [`CrowdSettings::for_radius`] makes four distances fit a bigger unit,
+//! [`wait_ticks`](CrowdSettings::wait_ticks) leaves the ticks that a unit waits
+//! behind units on their way out of its stall count, and
+//! [`spot_swap_after`](CrowdSettings::spot_swap_after) lets a member that mates
+//! keep out of its spot swap spots with a mate that has arrived. The last two
+//! are off by default.
+//!
 //! The README carries the limits and the roadmap.
 
 pub mod angle;

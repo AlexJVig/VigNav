@@ -20,7 +20,13 @@
 //! Every decision reads a snapshot taken at the start of the tick, so what
 //! happens does not depend on the order the units are visited, and units are
 //! visited in id order only because events come out that way. Two things do
-//! depend on it, one in step 1 and one in step 7, and are said there.
+//! depend on it, one in step 1 and one in step 7, and are said there. The
+//! order the units were added in is another matter: it makes the ids, and an
+//! id sets the ticks of a unit's sight checks and wall fetches (steps 7 and 3)
+//! and settles ties between units at exactly the same distance (step 2), in
+//! exactly the same place or with weights whose shares of a push add up to 9
+//! eighths (step 6), so the same units added in another order can make another
+//! run.
 //!
 //! 1. **Snapshot.** Each unit at rest decides whether it is going home (see
 //!    [Going home](#going-home)). Units that are going home and getting
