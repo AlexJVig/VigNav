@@ -78,7 +78,9 @@ struct Obstacle {
     kind: ObstacleKind,
     lo: Point,
     hi: Point,
-    /// The polygons its bounding box touches.
+    /// The polygons it is laid on: those its bounding box touches and, for an
+    /// obstacle with a range on a mesh with heights, whose ground under the
+    /// shape is in the range.
     polygons: Vec<u32>,
 }
 
@@ -484,24 +486,84 @@ impl ObstacleEdit<'_> {
     /// below [`ORDINARY_COST`] is refused with
     /// [`MeshError::CostBelowOrdinary`]. Nothing is laid when this returns an
     /// error.
+    ///
+    /// The obstacle cuts every surface it lies over, whatever the height of
+    /// the ground: on a mesh with heights, a crate on a road cuts the deck
+    /// that passes over the road too. To cut only the surfaces at the height
+    /// of the obstacle, use [`add_between`](ObstacleEdit::add_between).
     pub fn add(&mut self, corners: &[Point], kind: ObstacleKind) -> Result<ObstacleId, MeshError> {
-        if let ObstacleKind::Costly(cost) = kind
-            && cost < ORDINARY_COST
-        {
-            return Err(MeshError::CostBelowOrdinary { cost });
+        check_obstacle(corners, kind)?;
+        Ok(self.mesh.place(corners, kind, None))
+    }
+
+    /// Lays an obstacle over the surfaces of the mesh that are in a range of
+    /// heights, so that a crate on a road does not cut the deck that passes
+    /// over it. `low` is the bottom of the obstacle and `high` its top, in
+    /// millimetres.
+    ///
+    /// All the checks of [`add`](ObstacleEdit::add) are made first, in the
+    /// same order. Then a `low` above `high` is refused with
+    /// [`MeshError::HeightsOutOfOrder`]. Nothing is laid when this returns an
+    /// error.
+    ///
+    /// The obstacle is laid on a polygon only if the ground of the polygon
+    /// under the shape is in the range, `low` and `high` included. The part of
+    /// the polygon under the shape is found on the polygon as it was built,
+    /// whole, before any obstacle is cut from it: it is cut down to the shape
+    /// as the obstacle itself would cut it. If nothing is left, the obstacle
+    /// is not laid on the polygon. Otherwise the height of the ground is read
+    /// (see [`NavMesh::height_at`]) at each corner of that part, and the
+    /// obstacle is laid on the polygon if the least of those heights is at
+    /// most `high` and the greatest at least `low`. For a polygon that is flat,
+    /// or tilted as a plane, that is every point of the part, so the obstacle
+    /// is laid if any ground under the shape is in the range. A polygon that is
+    /// not a plane is judged at the corners of the part only: ground inside the
+    /// part that lies above or below all of its corners is not read.
+    ///
+    /// The polygon is judged as it was built, and never as the pieces other
+    /// obstacles left of it, so the ground depends only on which obstacles
+    /// are down, whatever the order in which they were laid.
+    ///
+    /// Give a range that reaches down to the ground the obstacle stands on, or
+    /// a little below it: a `low` that is a millimetre above the ground misses
+    /// it, and the obstacle is not laid there.
+    ///
+    /// A mesh with no heights does not read the range: an obstacle laid with
+    /// `add_between` there is laid exactly as one laid with
+    /// [`add`](ObstacleEdit::add) is, for any `low` that is not above `high`.
+    pub fn add_between(
+        &mut self,
+        corners: &[Point],
+        kind: ObstacleKind,
+        low: Coord,
+        high: Coord,
+    ) -> Result<ObstacleId, MeshError> {
+        check_obstacle(corners, kind)?;
+        if low > high {
+            return Err(MeshError::HeightsOutOfOrder { low, high });
         }
-        if let Some(vertex) = corners.iter().position(|v| !v.in_range()) {
-            return Err(MeshError::CoordinateOutOfRange { vertex });
-        }
-        let order: Vec<u32> = (0..corners.len() as u32).collect();
-        check_polygon(corners, 0, &order)?;
-        Ok(self.mesh.place(corners, kind))
+        Ok(self.mesh.place(corners, kind, Some((low, high))))
     }
 
     /// Takes an obstacle away again. Returns whether it was there.
     pub fn remove(&mut self, id: ObstacleId) -> bool {
         self.mesh.lift(id)
     }
+}
+
+/// Checks an obstacle as [`ObstacleEdit::add`] does, in its order: the cost,
+/// then the coordinates, then the shape.
+fn check_obstacle(corners: &[Point], kind: ObstacleKind) -> Result<(), MeshError> {
+    if let ObstacleKind::Costly(cost) = kind
+        && cost < ORDINARY_COST
+    {
+        return Err(MeshError::CostBelowOrdinary { cost });
+    }
+    if let Some(vertex) = corners.iter().position(|v| !v.in_range()) {
+        return Err(MeshError::CoordinateOutOfRange { vertex });
+    }
+    let order: Vec<u32> = (0..corners.len() as u32).collect();
+    check_polygon(corners, 0, &order)
 }
 
 impl Drop for ObstacleEdit<'_> {
@@ -519,6 +581,18 @@ impl NavMesh {
         kind: ObstacleKind,
     ) -> Result<ObstacleId, MeshError> {
         self.edit_obstacles().add(corners, kind)
+    }
+
+    /// Lays one obstacle over the surfaces of the mesh that are in a range of
+    /// heights; see [`ObstacleEdit::add_between`].
+    pub fn add_obstacle_between(
+        &mut self,
+        corners: &[Point],
+        kind: ObstacleKind,
+        low: Coord,
+        high: Coord,
+    ) -> Result<ObstacleId, MeshError> {
+        self.edit_obstacles().add_between(corners, kind, low, high)
     }
 
     /// Takes one obstacle away again. Returns whether it was there.
@@ -691,8 +765,15 @@ impl NavMesh {
         )
     }
 
-    /// Records a checked obstacle and marks the polygons under it.
-    fn place(&mut self, corners: &[Point], kind: ObstacleKind) -> ObstacleId {
+    /// Records a checked obstacle and marks the polygons under it. `levels` is
+    /// the range of heights it was laid with, if any; a mesh with no heights
+    /// does not read it.
+    fn place(
+        &mut self,
+        corners: &[Point],
+        kind: ObstacleKind,
+        levels: Option<(Coord, Coord)>,
+    ) -> ObstacleId {
         let shape = Piece::new(corners.to_vec(), Vec::new(), false, ORDINARY_COST);
         let (lo, hi) = (shape.lo, shape.hi);
         let mut polygons = Vec::new();
@@ -712,6 +793,11 @@ impl NavMesh {
                 let (box_lo, box_hi) = self.box_of(polygon as usize);
                 box_lo.x < hi.x && lo.x < box_hi.x && box_lo.y < hi.y && lo.y < box_hi.y
             });
+            if let Some((low, high)) = levels
+                && self.has_heights()
+            {
+                polygons.retain(|&polygon| self.reaches(polygon as usize, corners, low, high));
+            }
         }
         let id = self.live.next_id;
         self.live.next_id += 1;
@@ -731,6 +817,41 @@ impl NavMesh {
             },
         );
         ObstacleId(id)
+    }
+
+    /// Whether an obstacle with the range `low..=high`, both ends included, is
+    /// laid on a polygon: whether the ground of the polygon under `shape`
+    /// reaches into the range.
+    ///
+    /// The part of the polygon under the shape is the polygon as built, whole,
+    /// cut down to the shape by peeling it along each edge of the shape in
+    /// turn and keeping what is on the left, as [`cut_out`] does. If nothing is
+    /// left, the answer is no. Otherwise the height of the ground is read at
+    /// each corner of the part, and the answer is yes if the least of them is
+    /// at most `high` and the greatest at least `low`.
+    ///
+    /// It reads the polygon as built and never the pieces other obstacles have
+    /// left of it, so it does not depend on what else is down, or on the order
+    /// in which the obstacles were laid.
+    fn reaches(&self, polygon: usize, shape: &[Point], low: Coord, high: Coord) -> bool {
+        let whole = self.whole(polygon);
+        let mut inside = Some((whole.corners, whole.tags));
+        for side in 0..shape.len() {
+            let Some((corners, tags)) = inside.take() else {
+                return false;
+            };
+            let (a, b) = (shape[side], shape[(side + 1) % shape.len()]);
+            // The tag of the cut is not read here.
+            inside = split(&corners, &tags, a, b, Tag::Cut(0, side as u32)).0;
+        }
+        let Some((part, _)) = inside else {
+            return false;
+        };
+        let heights = part.iter().map(|&corner| self.height_in(polygon, corner));
+        let (least, greatest) = heights.fold((Coord::MAX, Coord::MIN), |(least, greatest), h| {
+            (least.min(h), greatest.max(h))
+        });
+        least <= high && greatest >= low
     }
 
     /// Forgets an obstacle and marks the polygons that were under it.

@@ -5,7 +5,9 @@
 //! class. A mesh may also carry a height for each vertex, so that it can say
 //! how high its ground is at a place. `locate_at`, `nearest_at` and
 //! `nearest_reachable_at` take a height too, and choose the surface nearest to
-//! it where one passes over another; nothing else reads heights yet.
+//! it where one passes over another. Routes record heights, followers keep their
+//! level, and an obstacle can be laid on the surfaces in a range of heights
+//! only (see [`NavMesh::add_obstacle_between`]).
 
 use std::fmt;
 use std::ops::{Range, RangeInclusive};
@@ -124,6 +126,14 @@ pub enum MeshError {
         /// Index of the vertex.
         vertex: usize,
     },
+    /// The bottom of an obstacle's range of heights is above its top. Nothing
+    /// is laid.
+    HeightsOutOfOrder {
+        /// The bottom that was given, in millimetres.
+        low: Coord,
+        /// The top that was given, in millimetres.
+        high: Coord,
+    },
 }
 
 impl fmt::Display for MeshError {
@@ -174,6 +184,9 @@ impl fmt::Display for MeshError {
             }
             Self::HeightOutOfRange { vertex } => {
                 write!(f, "the height of vertex {vertex} is beyond the limit")
+            }
+            Self::HeightsOutOfOrder { low, high } => {
+                write!(f, "the bottom {low} of the range is above its top {high}")
             }
         }
     }

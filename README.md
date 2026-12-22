@@ -45,7 +45,10 @@ file formats with it.
   open ground, gets `None`. A stretch that is the edge of ground to be avoided
   is marked.
 - **Obstruct.** `add_obstacle` and `remove_obstacle` lay a convex shape over
-  the mesh and lift it again. `edit_obstacles` changes many at once.
+  the mesh and lift it again. `edit_obstacles` changes many at once. On a mesh
+  with heights, `add_obstacle_between` (`add_between` in an edit) lays a shape
+  with a range of heights, so that a crate on a road does not cut the deck that
+  passes over it.
   `geom::grow_convex` grows a shape by a unit's clearance. A shape can also
   be a cost area, ground that costs more to cross, and `cost_at` reads the
   cost back. Routes pay it, and followers keep to what their routes chose;
@@ -232,6 +235,25 @@ obstacles leave.
   cut (a unit's place, home and spot are polygon ids and points, and a
   `Follow` keeps points of its own route), but it keeps these lists of walls,
   and takes the nearest `max_walls` of the stretches in them.
+- **By height.** On a mesh with heights, an obstacle laid with `add_obstacle`
+  cuts every surface it lies over: a crate on a road cuts the deck over the
+  road too. `add_obstacle_between(corners, kind, low, high)` (`add_between` in
+  an edit) gives the obstacle a bottom and a top, in millimetres, and lays it
+  only on the polygons whose ground under the shape is in that range. For each
+  polygon, take the part of the polygon as built that lies under the shape, and
+  read the height of the ground at each corner of that part: the obstacle is
+  laid on the polygon if the least of them is at most `high` and the greatest
+  at least `low`, both ends included. The polygon is judged as built, never by
+  the pieces other obstacles have left of it, so the ground still depends only
+  on which obstacles are down. A ramp that the shape lies over only in part is
+  judged by that part and not by the whole ramp. Give a range that reaches down
+  to the ground the obstacle stands on, or a little below it: a bottom one
+  millimetre over the ground misses it. A polygon that is not flat is judged at
+  the corners of the part only. A `low` above `high` is refused with
+  `MeshError::HeightsOutOfOrder`, after the other checks of `add`, and nothing
+  is laid. A mesh with no heights does not read the range: there the obstacle
+  is laid exactly as `add_obstacle` lays it. Obstacles laid with `add_obstacle`
+  are as they were: the recorded fingerprints did not change.
 - **Per unit class.** Lay an obstacle on the mesh of every class that cannot
   cross it, grown by that class's clearance, and leave it off the meshes of
   classes that crush it.
@@ -840,10 +862,15 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   has no heights and is judged by the plan, and can be reported arrived on the
   surface under or over its goal. So are the routes of the members of a group,
   which a crowd makes with `Follow::through`. (`set_member_route` takes a
-  `Path` and keeps its heights.) Obstacles and crowds still judge by the plan,
-  and an obstacle cuts every surface it lies over. A follower cannot put a unit
-  on another surface: a unit that comes to a corner several surfaces share on
-  the wrong one goes on over that surface and is stalled under its goal.
+  `Path` and keeps its heights.) Crowds still judge by the plan. An obstacle
+  laid with `add_obstacle` cuts every surface it lies over; one laid with
+  `add_obstacle_between` cuts only the surfaces whose ground under it is in its
+  range of heights (see By height under Obstacles). A polygon that is not flat
+  is judged at the corners of the part under the shape only, so ground between
+  them that is higher or lower than all of them is not read. A follower
+  cannot put a unit on another surface: a unit that comes to a corner several
+  surfaces share on the wrong one goes on over that surface and is stalled
+  under its goal.
   `nearest_at` limits the distance on the plan, and the height chooses among
   what is within it. It judges each piece of ground at its point nearest on
   the plan, not at its best point, so on a ramp a place further up can suit the
@@ -1255,7 +1282,7 @@ The suite lives in `tests/suite/`, one module per flow:
 | `build` | Both ways of building a mesh, and every way they refuse bad input |
 | `generation` | Meshes built from terrain: clearance, cut corners, gaps, steep ground, footprints, pockets |
 | `lookup` | `locate`, `nearest` and `contains` |
-| `heights` | Heights on a mesh: `height_at` at corners, along shared edges and inside flat polygons, checked against a plane; no change when obstacles are laid or lifted; linking by height; and block maps of two storeys that join only at ramps, with nothing in the two cells at the sides of a ramp and no two surfaces within 2 m of one height that lie on two sides of an edge of a cell and do not join. Lookups by height (`locate_at`, `nearest_at`, `nearest_reachable_at`, `spots_round_at`): each height of a flyover and a platform gets its own surface, with the polygons numbered either way round, ties to the lowest id, a deck beside the point taken only within reach on the plan; on block maps, `locate_at` against `locate_all` and `height_at`, and `nearest_at` and `nearest_reachable_at` against a search of every polygon (no obstacles) and against sampled places (obstacles of three kinds laid); a height beyond the limit and the largest distances, with no overflow; on meshes with no heights, the same answers as the plain lookups, for random points, heights, reaches, counts and spacings; and groups stood on a platform or a deck by the height of their centre |
+| `heights` | Heights on a mesh: `height_at` at corners, along shared edges and inside flat polygons, checked against a plane; no change when obstacles are laid or lifted; linking by height; and block maps of two storeys that join only at ramps, with nothing in the two cells at the sides of a ramp and no two surfaces within 2 m of one height that lie on two sides of an edge of a cell and do not join. Lookups by height (`locate_at`, `nearest_at`, `nearest_reachable_at`, `spots_round_at`): each height of a flyover and a platform gets its own surface, with the polygons numbered either way round, ties to the lowest id, a deck beside the point taken only within reach on the plan; on block maps, `locate_at` against `locate_all` and `height_at`, and `nearest_at` and `nearest_reachable_at` against a search of every polygon (no obstacles) and against sampled places (obstacles of three kinds laid); a height beyond the limit and the largest distances, with no overflow; on meshes with no heights, the same answers as the plain lookups, for random points, heights, reaches, counts and spacings; and groups stood on a platform or a deck by the height of their centre. Obstacles with a range of heights (`add_obstacle_between`): a crate on the road of the flyover with a range that takes the road leaves the deck over it whole (its route is still 2 points and 40,000 mm, where `add_obstacle` makes it 4 points and 40,053 mm), and a crate with a range that takes the deck leaves the road; both ends of a range included, and a bottom a millimetre over the ground missing it; the same on the flyover with its polygons numbered the other way round; a range that takes both surfaces giving the ground `add_obstacle` gives; a ramp judged by the ground under the shape (8333 mm to 11,667 mm) and not by the whole ramp (0 to 20 m); a polygon judged as built, whatever is laid before or after the obstacle; on block maps of seeds 1 to 20, 30 obstacles of all three kinds, axis-aligned and slanted, with and without ranges, that leave the same ground laid in one order or the reverse, in one edit or one at a time, and with ten more laid and lifted; a ranged wall laid on each polygon exactly where an independent working out of the part under it says (with the pairs on ramps and on decks counted); on meshes with no heights, a range that is not read; a range the wrong way round refused after the errors of `add`, with nothing laid and the next id unchanged; and lifting, with the second lift returning `false` |
 | `paths` | Routes with known answers, on hand-made meshes and maps drawn as text |
 | `obstacles` | Laying, lifting and routing round obstacles of both kinds |
 | `costs` | Cost areas: read back with `cost_at`; the largest cost where they overlap, in either order; `Avoid` and `Blocked` laid over them; lifting and changing them; an area that sticks out past the walls; costs below 1000 refused; a corridor they do not cut; random maps and which places connect. Routes that pay the cost: round a dear area and straight over a cheap one, and where the two cost the same; a goal or a start inside an area, and a start that leaves it by a corner; a strip with no way round; the largest cost where areas overlap; `Avoid` laid over an area; the same routes from a mesh built twice and from one moved; random maps with all three kinds of obstacle; and the price of routes on random cell maps against the cheapest route over the cells of a grid |

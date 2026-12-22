@@ -2218,3 +2218,978 @@ fn a_group_is_put_on_the_deck_or_on_the_ground_by_the_height_of_its_centre_on_bl
         "{grounds} cells with ground under a deck checked"
     );
 }
+
+// Obstacles with a range of heights
+
+use vignav::ObstacleEdit;
+
+/// A crate 2 m square on the road of the flyover, under the span of its deck.
+fn the_crate() -> [Point; 4] {
+    rect(29, 2, 31, 4)
+}
+
+/// A place on the span of the deck of the flyover, polygon 8, at `y` metres.
+fn on_the_span(y: i32) -> Location {
+    Location {
+        poly: PolyId(8),
+        point: p(30 * M, y * M),
+    }
+}
+
+/// The route along the span of the deck, from 20 m south of the road to 20 m
+/// north of it, over the crate's place.
+fn along_the_deck(mesh: &NavMesh) -> Path {
+    mesh.find_path_between(on_the_span(-20), on_the_span(20))
+        .expect("a route along the deck")
+}
+
+/// The ends of a route along the road, from polygon 0 to polygon 2, past the
+/// crate's place.
+fn road_ends() -> (Location, Location) {
+    (
+        Location {
+            poly: PolyId(0),
+            point: p(3 * M, 3 * M),
+        },
+        Location {
+            poly: PolyId(2),
+            point: p(50 * M, 3 * M),
+        },
+    )
+}
+
+fn along_the_road(mesh: &NavMesh) -> Path {
+    let (from, to) = road_ends();
+    mesh.find_path_between(from, to)
+        .expect("a route along the road")
+}
+
+/// How many points a route has, and how long it is in millimetres.
+fn size_of(path: &Path) -> (usize, i64) {
+    (path.points.len(), path.length())
+}
+
+/// Every polygon of the bare mesh under each point of a lattice, `step` mm
+/// apart (a multiple of 100), from `from` (whole metres) to `to`, set 331 mm off
+/// the lines of whole metres, so that no place is on the edge of a polygon of a
+/// mesh drawn on them.
+fn places(bare: &NavMesh, from: Point, to: Point, step: usize) -> Vec<Location> {
+    let mut places = Vec::new();
+    for x in (from.x..to.x).step_by(step) {
+        for y in (from.y..to.y).step_by(step) {
+            let point = p(x + 331, y + 331);
+            for poly in bare.locate_all(point) {
+                places.push(Location { poly, point });
+            }
+        }
+    }
+    places
+}
+
+/// What a mesh says of its ground at each place: whether the polygon has
+/// ground there, and the cost of it.
+fn ground(mesh: &NavMesh, places: &[Location]) -> Vec<(bool, Option<u16>)> {
+    places
+        .iter()
+        .map(|&at| {
+            (
+                mesh.locate_all(at.point).contains(&at.poly),
+                mesh.cost_at(at),
+            )
+        })
+        .collect()
+}
+
+/// `count` pairs of places, from a seed.
+fn pairs_of(places: &[Location], seed: u64, count: usize) -> Vec<(Location, Location)> {
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    (0..count)
+        .map(|_| {
+            (
+                places[rng.below(places.len())],
+                places[rng.below(places.len())],
+            )
+        })
+        .collect()
+}
+
+/// The route between each pair of places.
+fn routes(mesh: &NavMesh, pairs: &[(Location, Location)]) -> Vec<Option<Path>> {
+    pairs
+        .iter()
+        .map(|&(from, to)| mesh.find_path_between(from, to))
+        .collect()
+}
+
+/// Whether a route between each pair of places arrives at the goal as given,
+/// and not on the edge of ground to avoid: `None` where no route leads.
+fn arrivals(mesh: &NavMesh, pairs: &[(Location, Location)]) -> Vec<Option<bool>> {
+    routes(mesh, pairs)
+        .into_iter()
+        .zip(pairs)
+        .map(|(path, &(_, to))| path.map(|path| path.points.last() == Some(&to.point)))
+        .collect()
+}
+
+/// Whether `q` is within 4 mm of the boundary of a convex shape: near enough
+/// that the rounding of a cut along a slanted side could put it on either side.
+fn near_the_edge(shape: &[Point], q: Point) -> bool {
+    let depth = (0..shape.len())
+        .map(|i| {
+            let (a, b) = (shape[i], shape[(i + 1) % shape.len()]);
+            cross(a, b, q) as f64 / (dist_sq(a, b) as f64).sqrt()
+        })
+        .fold(f64::MAX, f64::min);
+    depth.abs() <= 4.0
+}
+
+/// An obstacle of a random test: its shape, its kind, and its range of
+/// heights if it has one.
+struct Laid {
+    shape: Vec<Point>,
+    kind: ObstacleKind,
+    range: Option<(Coord, Coord)>,
+}
+
+/// A random obstacle over a map of `width` by `height` millimetres: half the
+/// time an axis-aligned rectangle with whole-millimetre corners, and otherwise
+/// the hull of a few points, which has slanted sides. Its kind is any of the
+/// three, and half of them have the range that `range_of` makes.
+fn random_laid(
+    rng: &mut Rng,
+    (width, height): (usize, usize),
+    range_of: fn(&mut Rng) -> (Coord, Coord),
+) -> Laid {
+    let (x, y) = (rng.below(width) as i32, rng.below(height) as i32);
+    let shape = if rng.below(2) == 0 {
+        let (w, h) = (500 + rng.below(7_000) as i32, 500 + rng.below(7_000) as i32);
+        vec![p(x, y), p(x + w, y), p(x + w, y + h), p(x, y + h)]
+    } else {
+        let size = 500 + rng.below(4_500);
+        loop {
+            let near = |c: i32, rng: &mut Rng| c - size as i32 + rng.below(2 * size) as i32;
+            let spots: Vec<Point> = (0..3 + rng.below(4))
+                .map(|_| p(near(x, rng), near(y, rng)))
+                .collect();
+            let hull = convex_hull(&spots);
+            if hull.len() >= 3 {
+                break hull;
+            }
+        }
+    };
+    let cost = COSTS[rng.below(COSTS.len())];
+    let kind = [
+        ObstacleKind::Blocked,
+        ObstacleKind::Avoid,
+        ObstacleKind::Costly(cost),
+    ][rng.below(3)];
+    let range = (rng.below(2) == 0).then(|| range_of(rng));
+    Laid { shape, kind, range }
+}
+
+/// A range for an obstacle on a block map, whose storeys are at 0 and
+/// `BlockMap::RISE`: now and then with an end at one of them or beside one, and
+/// otherwise anywhere from below the ground to above the deck.
+fn range_on_a_block_map(rng: &mut Rng) -> (Coord, Coord) {
+    let at = [
+        -1,
+        0,
+        1,
+        BlockMap::RISE - 1,
+        BlockMap::RISE,
+        BlockMap::RISE + 1,
+    ];
+    let pick = |rng: &mut Rng| {
+        if rng.below(3) == 0 {
+            at[rng.below(at.len())]
+        } else {
+            rng.below(14_001) as i32 - 4_000
+        }
+    };
+    let (a, b) = (pick(rng), pick(rng));
+    (a.min(b), a.max(b))
+}
+
+/// A range for an obstacle on a mesh with no heights, where every height is 0:
+/// below 0, above 0, or round it, whole or with an end on it.
+fn range_round_zero(rng: &mut Rng) -> (Coord, Coord) {
+    let (a, b) = (rng.below(6_000) as i32 + 1, rng.below(6_000) as i32 + 1);
+    match rng.below(6) {
+        0 => (-a - b, -a),
+        1 => (a, a + b),
+        2 => (-a, b),
+        3 => (0, b),
+        4 => (-a, 0),
+        _ => (0, 0),
+    }
+}
+
+/// Lays an obstacle in an edit, with its range if it has one.
+fn lay_in(edit: &mut ObstacleEdit<'_>, laid: &Laid) -> ObstacleId {
+    match laid.range {
+        Some((low, high)) => edit.add_between(&laid.shape, laid.kind, low, high),
+        None => edit.add(&laid.shape, laid.kind),
+    }
+    .unwrap()
+}
+
+/// Lays an obstacle on its own, with its range if it has one.
+fn lay_one(mesh: &mut NavMesh, laid: &Laid) -> ObstacleId {
+    match laid.range {
+        Some((low, high)) => mesh.add_obstacle_between(&laid.shape, laid.kind, low, high),
+        None => mesh.add_obstacle(&laid.shape, laid.kind),
+    }
+    .unwrap()
+}
+
+/// Lays obstacles in one edit, in the order given.
+fn lay_together(mesh: &mut NavMesh, all: &[&Laid]) -> Vec<ObstacleId> {
+    let mut edit = mesh.edit_obstacles();
+    all.iter().map(|laid| lay_in(&mut edit, laid)).collect()
+}
+
+/// Lifts obstacles in one edit.
+fn lift_together(mesh: &mut NavMesh, ids: &[ObstacleId]) {
+    let mut edit = mesh.edit_obstacles();
+    for &id in ids {
+        assert!(edit.remove(id));
+    }
+}
+
+#[test]
+fn a_crate_laid_with_a_range_that_takes_the_road_leaves_the_deck_over_it_whole() {
+    let at = over_the_road();
+    let bare = flyover();
+    assert_eq!(bare.locate_all(at), [PolyId(1), PolyId(8)]);
+    assert_eq!(size_of(&along_the_deck(&bare)), (2, 40_000));
+    assert_eq!(size_of(&along_the_road(&bare)), (2, 47_000));
+
+    // The range reaches the road, which is at 0, and not the deck, at 20 m.
+    let mut mesh = flyover();
+    mesh.add_obstacle_between(&the_crate(), ObstacleKind::Blocked, 0, 3_000)
+        .unwrap();
+    assert_eq!(mesh.obstacle_count(), 1);
+    assert_eq!(size_of(&along_the_deck(&mesh)), (2, 40_000));
+    assert_eq!(mesh.locate_all(at), [PolyId(8)]);
+    let (from, to) = road_ends();
+    let road = along_the_road(&mesh);
+    assert!(road.points.len() > 2, "{:?}", road.points);
+    check_route(&mesh, &road, from.point, to.point);
+    assert!(
+        samples(&road)
+            .iter()
+            .all(|&q| !deep_inside(&the_crate(), q))
+    );
+
+    // Laid with `add_obstacle` the crate cuts the deck as well.
+    let mut plain = flyover();
+    plain
+        .add_obstacle(&the_crate(), ObstacleKind::Blocked)
+        .unwrap();
+    assert_eq!(size_of(&along_the_deck(&plain)), (4, 40_053));
+    assert!(plain.locate_all(at).is_empty());
+    assert!(along_the_road(&plain).points.len() > 2);
+}
+
+#[test]
+fn a_crate_laid_with_a_range_that_takes_the_deck_leaves_the_road_under_it_whole() {
+    let at = over_the_road();
+    let mut mesh = flyover();
+    mesh.add_obstacle_between(
+        &the_crate(),
+        ObstacleKind::Blocked,
+        FLYOVER_DECK,
+        FLYOVER_DECK + 3_000,
+    )
+    .unwrap();
+    assert_eq!(mesh.locate_all(at), [PolyId(1)]);
+    assert_eq!(size_of(&along_the_road(&mesh)), (2, 47_000));
+    let deck = along_the_deck(&mesh);
+    assert!(deck.points.len() > 2, "{:?}", deck.points);
+    let (from, to) = (on_the_span(-20), on_the_span(20));
+    check_route(&mesh, &deck, from.point, to.point);
+    assert!(
+        samples(&deck)
+            .iter()
+            .all(|&q| !deep_inside(&the_crate(), q))
+    );
+    // The same route as round a crate laid on the deck by `add_obstacle` on a
+    // mesh whose road is not there to cut.
+    let mut plain = flyover();
+    plain
+        .add_obstacle(&the_crate(), ObstacleKind::Blocked)
+        .unwrap();
+    assert_eq!(deck.points, along_the_deck(&plain).points);
+}
+
+#[test]
+fn a_range_includes_both_its_ends_and_a_bottom_a_millimetre_over_the_ground_misses_it() {
+    let at = over_the_road();
+    let both = [PolyId(1), PolyId(8)];
+    let cut_by = |low: Coord, high: Coord| {
+        let mut mesh = flyover();
+        mesh.add_obstacle_between(&the_crate(), ObstacleKind::Blocked, low, high)
+            .unwrap();
+        mesh.locate_all(at)
+    };
+    // An end on the ground takes it, at either end of the range.
+    assert_eq!(cut_by(0, 0), [PolyId(8)]);
+    assert_eq!(cut_by(-5_000, 0), [PolyId(8)]);
+    assert_eq!(cut_by(0, 5_000), [PolyId(8)]);
+    assert_eq!(cut_by(FLYOVER_DECK, FLYOVER_DECK), [PolyId(1)]);
+    assert_eq!(cut_by(FLYOVER_DECK, FLYOVER_DECK + 9), [PolyId(1)]);
+    assert_eq!(cut_by(FLYOVER_DECK - 9, FLYOVER_DECK), [PolyId(1)]);
+    // A millimetre past it, on either side, misses it.
+    assert_eq!(cut_by(1, 3_000), both);
+    assert_eq!(cut_by(-3_000, -1), both);
+    assert_eq!(cut_by(1, FLYOVER_DECK - 1), both);
+    assert_eq!(cut_by(FLYOVER_DECK + 1, FLYOVER_DECK + 3_000), both);
+    // Between the road and the deck there is nothing to cut.
+    assert_eq!(cut_by(5_000, 15_000), both);
+    // A range that takes both cuts both.
+    assert!(cut_by(0, FLYOVER_DECK).is_empty());
+    assert!(cut_by(i32::MIN, i32::MAX).is_empty());
+    // A range of one height is a range.
+    assert_eq!(cut_by(7, 7), both);
+}
+
+#[test]
+fn the_range_does_not_depend_on_the_numbering_of_the_polygons() {
+    // In the reversed flyover the deck's span is polygon 0 and the road under
+    // it polygon 7.
+    let at = over_the_road();
+    for (low, high, left) in [
+        (0, 3_000, PolyId(0)),
+        (FLYOVER_DECK, FLYOVER_DECK + 3_000, PolyId(7)),
+    ] {
+        let mut mesh = flyover_reversed();
+        assert_eq!(mesh.locate_all(at), [PolyId(0), PolyId(7)]);
+        mesh.add_obstacle_between(&the_crate(), ObstacleKind::Blocked, low, high)
+            .unwrap();
+        assert_eq!(mesh.locate_all(at), [left], "{low} to {high}");
+    }
+}
+
+#[test]
+fn a_range_that_takes_both_surfaces_gives_the_ground_add_obstacle_gives() {
+    let shapes = [
+        (the_crate().to_vec(), ObstacleKind::Blocked),
+        (rect(55, 8, 59, 28).to_vec(), ObstacleKind::Avoid),
+        (rect(28, 10, 32, 28).to_vec(), ObstacleKind::Costly(3_000)),
+        (rect(34, 31, 53, 35).to_vec(), ObstacleKind::Blocked),
+        (rect(20, -5, 40, 10).to_vec(), ObstacleKind::Avoid),
+        (rect(26, -40, 34, 40).to_vec(), ObstacleKind::Costly(1_500)),
+        (
+            vec![p(10 * M, M), p(14 * M, 2 * M), p(12 * M, 5 * M)],
+            ObstacleKind::Blocked,
+        ),
+    ];
+    let bare = flyover();
+    let spots = places(&bare, p(0, -30 * M), p(60 * M, 36 * M), 1_700);
+    let pairs = pairs_of(&spots, 3, 300);
+
+    let (mut plain, mut ranged) = (flyover(), flyover());
+    let mut edit = plain.edit_obstacles();
+    for (shape, kind) in &shapes {
+        edit.add(shape, *kind).unwrap();
+    }
+    drop(edit);
+    let mut edit = ranged.edit_obstacles();
+    for (shape, kind) in &shapes {
+        edit.add_between(shape, *kind, 0, FLYOVER_DECK).unwrap();
+    }
+    drop(edit);
+
+    assert_eq!(ranged.obstacle_count(), shapes.len());
+    assert_eq!(ground(&ranged, &spots), ground(&plain, &spots));
+    assert_eq!(routes(&ranged, &pairs), routes(&plain, &pairs));
+    // The obstacles do cut: the ground is not the bare ground, and routes
+    // between places are found among them.
+    assert_ne!(ground(&ranged, &spots), ground(&bare, &spots));
+    let found = routes(&ranged, &pairs).iter().flatten().count();
+    assert!(found > 100, "{found} routes");
+}
+
+#[test]
+fn a_ramp_is_judged_by_the_ground_under_the_shape_and_not_by_the_whole_ramp() {
+    let ramp = PolyId(4);
+    let bare = flyover();
+    // The ramp climbs from 0 at y = 6 m to 20 m at y = 30 m.
+    assert_eq!(
+        (
+            bare.corner_heights(ramp).min().unwrap(),
+            bare.corner_heights(ramp).max().unwrap()
+        ),
+        (0, FLYOVER_DECK)
+    );
+    // The shape lies over it from y = 16 m to y = 20 m, and its part of the
+    // ramp runs from 8333 mm up to 11667 mm.
+    let shape = rect(53, 16, 61, 20);
+    let (bottom, top) = (
+        height_at(&bare, ramp, p(54 * M, 16 * M)),
+        height_at(&bare, ramp, p(60 * M, 20 * M)),
+    );
+    assert_eq!((bottom, top), (8_333, 11_667));
+    for corner in [p(54 * M, 20 * M), p(60 * M, 16 * M)] {
+        assert!([bottom, top].contains(&height_at(&bare, ramp, corner)));
+    }
+
+    let under = p(57 * M, 18 * M);
+    assert_eq!(bare.locate_all(under), [ramp]);
+    let cuts = |low: Coord, high: Coord| {
+        let mut mesh = flyover();
+        mesh.add_obstacle_between(&shape, ObstacleKind::Blocked, low, high)
+            .unwrap();
+        let cut = mesh.locate_all(under).is_empty();
+        // Cut where the shape is, and nowhere else on the ramp.
+        let beyond = [p(57 * M, 15 * M), p(57 * M, 21 * M), p(57 * M, 7 * M)];
+        for q in beyond {
+            assert_eq!(mesh.locate_all(q), [ramp], "{low} to {high}: {q:?}");
+        }
+        assert_eq!(mesh.locate_all(p(57 * M, 16_500)).is_empty(), cut);
+        assert_eq!(mesh.locate_all(p(57 * M, 19_500)).is_empty(), cut);
+        cut
+    };
+    // Below the part, and above it: not cut, though the whole ramp is in range.
+    assert!(!cuts(0, 8_000));
+    assert!(!cuts(11_700, 30_000));
+    assert!(!cuts(0, bottom - 1));
+    assert!(!cuts(top + 1, 30_000));
+    // Reaching into it: cut, to the millimetre.
+    assert!(cuts(0, 8_400));
+    assert!(cuts(11_600, 30_000));
+    assert!(cuts(0, bottom));
+    assert!(cuts(top, 30_000));
+    // Inside it, and over it.
+    assert!(cuts(9_000, 10_000));
+    assert!(cuts(bottom, top));
+    assert!(cuts(0, 30_000));
+}
+
+#[test]
+fn an_obstacle_is_judged_on_the_polygon_as_built_whatever_is_laid_before_it() {
+    let ramp = PolyId(4);
+    // A wall over the upper half of the stretch of the ramp under the shape.
+    let wall = rect(53, 18, 61, 31);
+    let shape = rect(53, 16, 61, 20);
+    // On the ramp as built, the shape's part runs from 8333 mm up to 11667 mm,
+    // so a range from 10500 mm reaches it. The piece the wall leaves of the
+    // ramp, under the shape, runs only up to 10000 mm.
+    let (low, high) = (10_500, 30_000);
+    let (near, far) = (p(57 * M, 17 * M), p(57 * M, 19 * M));
+    for walls_first in [true, false] {
+        let mut mesh = flyover();
+        let mut edit = mesh.edit_obstacles();
+        if walls_first {
+            edit.add(&wall, ObstacleKind::Blocked).unwrap();
+        }
+        edit.add_between(&shape, ObstacleKind::Blocked, low, high)
+            .unwrap();
+        if !walls_first {
+            edit.add(&wall, ObstacleKind::Blocked).unwrap();
+        }
+        drop(edit);
+        assert!(mesh.locate_all(near).is_empty(), "{walls_first}");
+        assert!(mesh.locate_all(far).is_empty(), "{walls_first}");
+        assert_eq!(mesh.locate_all(p(57 * M, 15 * M)), [ramp]);
+    }
+    // And in the other direction: a range that misses the ramp as built
+    // misses it whatever else is laid.
+    let mut mesh = flyover();
+    mesh.add_obstacle(&wall, ObstacleKind::Blocked).unwrap();
+    mesh.add_obstacle_between(&shape, ObstacleKind::Blocked, 0, 8_000)
+        .unwrap();
+    assert_eq!(mesh.locate_all(near), [ramp]);
+}
+
+#[test]
+fn the_ground_with_ranged_obstacles_down_does_not_depend_on_how_they_were_laid() {
+    let mut changed_by_ranges = 0;
+    let (mut cut, mut costly, mut walked, mut avoided) = (0, 0, 0, 0);
+    for seed in 1..=20 {
+        let map = BlockMap::new(seed);
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let size = (48_000, 40_000);
+        let obstacles: Vec<Laid> = (0..30)
+            .map(|_| random_laid(&mut rng, size, range_on_a_block_map))
+            .collect();
+        let extras: Vec<Laid> = (0..10)
+            .map(|_| random_laid(&mut rng, size, range_on_a_block_map))
+            .collect();
+        let (all, back): (Vec<&Laid>, Vec<&Laid>) =
+            (obstacles.iter().collect(), obstacles.iter().rev().collect());
+        let (more, spare): (Vec<&Laid>, Vec<&Laid>) =
+            (extras.iter().collect(), extras.iter().rev().collect());
+
+        // Places clear of every edge, where rounding cannot matter.
+        let spots: Vec<Location> = places(&map.mesh, p(0, 0), p(48 * M, 40 * M), 1_700)
+            .into_iter()
+            .filter(|at| {
+                !obstacles
+                    .iter()
+                    .any(|laid| near_the_edge(&laid.shape, at.point))
+            })
+            .collect();
+        let pairs = pairs_of(&spots, seed, 150);
+        let look = |mesh: &NavMesh| (ground(mesh, &spots), arrivals(mesh, &pairs));
+
+        let mut together = map.mesh.clone();
+        lay_together(&mut together, &all);
+        let expected = look(&together);
+        assert_eq!(together.obstacle_count(), 30);
+
+        let mut reversed = map.mesh.clone();
+        lay_together(&mut reversed, &back);
+        assert_eq!(look(&reversed), expected, "seed {seed}: reverse order");
+
+        let mut each = map.mesh.clone();
+        all.iter().for_each(|&laid| _ = lay_one(&mut each, laid));
+        assert_eq!(look(&each), expected, "seed {seed}: one edit each");
+
+        let mut each_back = map.mesh.clone();
+        back.iter()
+            .for_each(|&laid| _ = lay_one(&mut each_back, laid));
+        assert_eq!(
+            look(&each_back),
+            expected,
+            "seed {seed}: one edit each, reversed"
+        );
+
+        // Ten more laid before them and lifted again, and ten more laid after
+        // them, one at a time, and lifted again.
+        let mut around = map.mesh.clone();
+        let ids = lay_together(&mut around, &more);
+        lay_together(&mut around, &back);
+        lift_together(&mut around, &ids);
+        assert_eq!(around.obstacle_count(), 30);
+        assert_eq!(look(&around), expected, "seed {seed}: extras round them");
+
+        let mut after = map.mesh.clone();
+        lay_together(&mut after, &all);
+        let ids: Vec<ObstacleId> = spare
+            .iter()
+            .map(|&laid| lay_one(&mut after, laid))
+            .collect();
+        for id in ids.into_iter().rev() {
+            assert!(after.remove_obstacle(id));
+        }
+        assert_eq!(after.obstacle_count(), 30);
+        assert_eq!(look(&after), expected, "seed {seed}: extras laid after");
+
+        // The ranges matter: laid with none, the same shapes make other ground.
+        let mut plain = map.mesh.clone();
+        let flat: Vec<Laid> = obstacles
+            .iter()
+            .map(|laid| Laid {
+                shape: laid.shape.clone(),
+                kind: laid.kind,
+                range: None,
+            })
+            .collect();
+        lay_together(&mut plain, &flat.iter().collect::<Vec<_>>());
+        changed_by_ranges += usize::from(look(&plain) != expected);
+
+        cut += expected
+            .0
+            .iter()
+            .filter(|&&(_, cost)| cost.is_none())
+            .count();
+        costly += expected
+            .0
+            .iter()
+            .filter(|&&(_, cost)| cost.is_some_and(|cost| cost > 1_000))
+            .count();
+        walked += expected.1.iter().flatten().count();
+        avoided += expected.1.iter().filter(|&&a| a == Some(false)).count();
+    }
+    assert!(
+        changed_by_ranges >= 18,
+        "{changed_by_ranges} seeds changed by the ranges"
+    );
+    assert!(cut > 250 && costly > 250, "{cut} cut, {costly} dear");
+    assert!(
+        walked > 1_500 && avoided > 50,
+        "{walked} walks, {avoided} to avoided ground"
+    );
+}
+
+/// Whether the rule lays an obstacle with the range `low..=high`, of a
+/// rectangle with sides along the axes, on a polygon of a mesh whose polygons
+/// are rectangles with sides along the axes too, worked out from the corners
+/// of the part of the polygon under the shape: where the two overlap, a
+/// rectangle.
+fn rule_lays_a_rectangle(
+    mesh: &NavMesh,
+    poly: PolyId,
+    shape: &[Point; 4],
+    (low, high): (Coord, Coord),
+) -> bool {
+    let corners: Vec<Point> = mesh.corners(poly).collect();
+    let (left, right) = (
+        corners.iter().map(|c| c.x).min().unwrap().max(shape[0].x),
+        corners.iter().map(|c| c.x).max().unwrap().min(shape[2].x),
+    );
+    let (bottom, top) = (
+        corners.iter().map(|c| c.y).min().unwrap().max(shape[0].y),
+        corners.iter().map(|c| c.y).max().unwrap().min(shape[2].y),
+    );
+    if left >= right || bottom >= top {
+        return false;
+    }
+    let heights = [(left, bottom), (right, bottom), (right, top), (left, top)]
+        .map(|(x, y)| height_at(mesh, poly, p(x, y)));
+    heights.iter().min().unwrap() <= &high && heights.iter().max().unwrap() >= &low
+}
+
+#[test]
+fn a_ranged_wall_is_laid_on_a_polygon_exactly_where_the_ground_under_it_reaches_the_range() {
+    let (mut laid, mut missed) = (0, 0);
+    let (mut laid_on_ramps, mut missed_on_ramps) = (0, 0);
+    let (mut laid_on_decks, mut missed_on_decks) = (0, 0);
+    for seed in 1..=20 {
+        let map = BlockMap::new(seed);
+        let bare = &map.mesh;
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        for trial in 0..30 {
+            // Every other shape over a ramp, where the ground is not flat.
+            let (x, y) = if trial % 2 == 0 {
+                let ramp = map.ramps()[rng.below(map.ramps().len())];
+                let foot = bare.corners(ramp).next().unwrap();
+                (
+                    foot.x - 3_000 + rng.below(8_000) as i32,
+                    foot.y - 3_000 + rng.below(8_000) as i32,
+                )
+            } else {
+                (rng.below(48_000) as i32, rng.below(40_000) as i32)
+            };
+            let (width, height) = (2 + rng.below(7_000) as i32, 2 + rng.below(7_000) as i32);
+            let shape = [
+                p(x, y),
+                p(x + width, y),
+                p(x + width, y + height),
+                p(x, y + height),
+            ];
+            let range = range_on_a_block_map(&mut rng);
+            let mut mesh = bare.clone();
+            mesh.add_obstacle_between(&shape, ObstacleKind::Blocked, range.0, range.1)
+                .unwrap();
+
+            for _ in 0..12 {
+                // A point strictly inside the shape, to the millimetre.
+                let q = p(
+                    x + 1 + rng.below(width as usize - 1) as i32,
+                    y + 1 + rng.below(height as usize - 1) as i32,
+                );
+                let after = mesh.locate_all(q);
+                for poly in bare.locate_all(q) {
+                    let rule = rule_lays_a_rectangle(bare, poly, &shape, range);
+                    assert_eq!(
+                        !after.contains(&poly),
+                        rule,
+                        "seed {seed}, {shape:?} over {range:?}: polygon {poly:?} at {q:?}"
+                    );
+                    let on_a_ramp = map.ramps().contains(&poly);
+                    let on_a_deck = !on_a_ramp && bare.height_at(Location { poly, point: q }) != 0;
+                    match (rule, on_a_ramp, on_a_deck) {
+                        (true, true, _) => laid_on_ramps += 1,
+                        (false, true, _) => missed_on_ramps += 1,
+                        (true, _, true) => laid_on_decks += 1,
+                        (false, _, true) => missed_on_decks += 1,
+                        _ => {}
+                    }
+                    if rule {
+                        laid += 1;
+                    } else {
+                        missed += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        laid > 1_500 && missed > 1_500,
+        "{laid} laid, {missed} missed"
+    );
+    assert!(
+        laid_on_ramps > 150 && missed_on_ramps > 150,
+        "{laid_on_ramps} laid on ramps, {missed_on_ramps} missed"
+    );
+    assert!(
+        laid_on_decks > 150 && missed_on_decks > 150,
+        "{laid_on_decks} laid on decks, {missed_on_decks} missed"
+    );
+}
+
+#[test]
+fn on_a_mesh_with_no_heights_a_range_is_not_read() {
+    let (mut cut, mut costly, mut found) = (0, 0, 0);
+    for seed in 1..=10_u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let map = Map::random(&mut rng, 20, 14, 22);
+        let (mut plain, mut ranged) = (map.navmesh(), map.navmesh());
+        assert!(!plain.has_heights() && !ranged.has_heights());
+
+        // Eighteen obstacles of the three kinds, each given a range: below 0,
+        // above 0, or round it.
+        let mut obstacles: Vec<Laid> = (0..18)
+            .map(|_| random_laid(&mut rng, (20_000, 14_000), range_round_zero))
+            .collect();
+        for laid in &mut obstacles {
+            laid.range.get_or_insert_with(|| range_round_zero(&mut rng));
+        }
+        let ranges: Vec<(Coord, Coord)> = obstacles.iter().flat_map(|laid| laid.range).collect();
+        assert!(ranges.iter().any(|&(_, high)| high < 0));
+        assert!(ranges.iter().any(|&(low, _)| low > 0));
+        assert!(ranges.iter().any(|&(low, high)| low <= 0 && high >= 0));
+
+        // One mesh gets them with `add_obstacle`, a copy of each with its
+        // range laid in one edit on the other.
+        for laid in &obstacles {
+            plain.add_obstacle(&laid.shape, laid.kind).unwrap();
+        }
+        let mut edit = ranged.edit_obstacles();
+        for laid in &obstacles {
+            lay_in(&mut edit, laid);
+        }
+        drop(edit);
+
+        let spots = places(&map.navmesh(), p(0, 0), p(20 * M, 14 * M), 700);
+        let pairs = pairs_of(&spots, seed, 200);
+        assert_eq!(
+            ground(&ranged, &spots),
+            ground(&plain, &spots),
+            "seed {seed}"
+        );
+        let walks = routes(&ranged, &pairs);
+        assert_eq!(walks, routes(&plain, &pairs), "seed {seed}");
+        for _ in 0..40 {
+            let (start, goal) = (
+                p(rng.below(20_000) as i32, rng.below(14_000) as i32),
+                p(rng.below(20_000) as i32, rng.below(14_000) as i32),
+            );
+            assert_eq!(
+                ranged.find_path(start, goal, 1_500),
+                plain.find_path(start, goal, 1_500),
+                "seed {seed}"
+            );
+        }
+
+        let after = ground(&ranged, &spots);
+        cut += after.iter().filter(|&&(_, cost)| cost.is_none()).count();
+        costly += after
+            .iter()
+            .filter(|&&(_, cost)| cost.is_some_and(|cost| cost > 1_000))
+            .count();
+        found += walks.iter().flatten().count();
+    }
+    assert!(cut > 600 && costly > 400, "{cut} cut, {costly} dear");
+    assert!(found > 800, "{found} routes");
+}
+
+#[test]
+fn a_range_that_is_the_wrong_way_round_is_refused_after_the_checks_of_add() {
+    let (low, high) = (3_000, 0);
+    let refused = Err(MeshError::HeightsOutOfOrder { low, high });
+    // On a mesh with heights, and on one with none.
+    let meshes = [
+        (flyover(), the_crate(), p(0, -30 * M), p(60 * M, 36 * M)),
+        (field(), rect(8, 8, 12, 12), p(0, 0), p(20 * M, 20 * M)),
+    ];
+    for (mut mesh, shape, from, to) in meshes {
+        let spots = places(&mesh, from, to, 1_700);
+        let before = ground(&mesh, &spots);
+        assert_eq!(
+            mesh.add_obstacle_between(&shape, ObstacleKind::Blocked, low, high),
+            refused
+        );
+        assert_eq!(mesh.obstacle_count(), 0);
+        assert_eq!(ground(&mesh, &spots), before);
+        // Nothing was laid, and the next id is the one it would have been.
+        let first = mesh
+            .add_obstacle_between(&shape, ObstacleKind::Blocked, 0, 3_000)
+            .unwrap();
+        let mut fresh = if mesh.has_heights() {
+            flyover()
+        } else {
+            field()
+        };
+        assert_eq!(
+            first,
+            fresh
+                .add_obstacle_between(&shape, ObstacleKind::Blocked, 0, 3_000)
+                .unwrap()
+        );
+        assert_eq!(mesh.obstacle_count(), 1);
+        assert_ne!(ground(&mesh, &spots), before);
+    }
+
+    // Two heights the same are not the wrong way round.
+    let mut mesh = flyover();
+    assert!(
+        mesh.add_obstacle_between(&the_crate(), ObstacleKind::Blocked, 7, 7)
+            .is_ok()
+    );
+    // One apart, and the furthest apart.
+    for (low, high) in [(1, 0), (0, -1), (i32::MAX, i32::MIN), (FLYOVER_DECK, 0)] {
+        assert_eq!(
+            mesh.add_obstacle_between(&the_crate(), ObstacleKind::Blocked, low, high),
+            Err(MeshError::HeightsOutOfOrder { low, high })
+        );
+    }
+    assert_eq!(mesh.obstacle_count(), 1);
+
+    // The errors of `add` come first, in their order: the cost, the
+    // coordinates, then the shape.
+    let clockwise = [p(M, M), p(M, 2 * M), p(2 * M, 2 * M), p(2 * M, M)];
+    let far = [p(0, 0), p(i32::MAX, 0), p(0, M)];
+    let costly = ObstacleKind::Costly(999);
+    let blocked = ObstacleKind::Blocked;
+    let wrong = |mesh: &mut NavMesh, shape: &[Point], kind| {
+        mesh.add_obstacle_between(shape, kind, low, high)
+    };
+    assert_eq!(
+        wrong(&mut mesh, &far, costly),
+        Err(MeshError::CostBelowOrdinary { cost: 999 })
+    );
+    assert_eq!(
+        wrong(&mut mesh, &clockwise, costly),
+        Err(MeshError::CostBelowOrdinary { cost: 999 })
+    );
+    assert_eq!(
+        wrong(&mut mesh, &far, blocked),
+        Err(MeshError::CoordinateOutOfRange { vertex: 1 })
+    );
+    assert_eq!(
+        wrong(&mut mesh, &clockwise, blocked),
+        Err(MeshError::NotCounterClockwise { polygon: 0 })
+    );
+    assert_eq!(
+        wrong(&mut mesh, &clockwise[..2], blocked),
+        Err(MeshError::TooFewCorners { polygon: 0 })
+    );
+    assert_eq!(wrong(&mut mesh, &the_crate(), blocked), refused);
+    assert_eq!(mesh.obstacle_count(), 1);
+    // With a range the right way round, the same errors as `add` gives.
+    for (shape, kind) in [
+        (&far[..], costly),
+        (&clockwise[..], blocked),
+        (&far[..], blocked),
+    ] {
+        assert_eq!(
+            mesh.add_obstacle_between(shape, kind, 0, 3_000),
+            mesh.add_obstacle(shape, kind)
+        );
+        assert!(mesh.add_obstacle(shape, kind).is_err());
+    }
+    assert_eq!(mesh.obstacle_count(), 1);
+
+    // The line that says so.
+    assert_eq!(
+        MeshError::HeightsOutOfOrder { low, high }.to_string(),
+        "the bottom 3000 of the range is above its top 0"
+    );
+
+    // In an edit, one that is refused leaves the others as they were.
+    let mut mesh = flyover();
+    let mut edit = mesh.edit_obstacles();
+    edit.add(&rect(1, 1, 2, 2), ObstacleKind::Blocked).unwrap();
+    assert_eq!(
+        edit.add_between(&the_crate(), ObstacleKind::Blocked, 5, 4),
+        Err(MeshError::HeightsOutOfOrder { low: 5, high: 4 })
+    );
+    edit.add_between(&the_crate(), ObstacleKind::Blocked, 0, 4)
+        .unwrap();
+    drop(edit);
+    assert_eq!(mesh.obstacle_count(), 2);
+    assert_eq!(mesh.locate_all(over_the_road()), [PolyId(8)]);
+}
+
+#[test]
+fn an_obstacle_with_a_range_is_lifted_and_leaves_the_ground_as_it_was() {
+    let (low, high) = (0, 3_000);
+    let bare = flyover();
+    let spots = places(&bare, p(0, -30 * M), p(60 * M, 36 * M), 1_700);
+    let pairs = pairs_of(&spots, 9, 300);
+    let (ground_before, routes_before) = (ground(&bare, &spots), routes(&bare, &pairs));
+
+    // One at a time, with each kind and each range.
+    let ranges = [
+        (low, high),
+        (FLYOVER_DECK, FLYOVER_DECK + 3_000),
+        (0, FLYOVER_DECK),
+        (7, 8),
+    ];
+    for (k, &(low, high)) in ranges.iter().enumerate() {
+        for kind in [
+            ObstacleKind::Blocked,
+            ObstacleKind::Avoid,
+            ObstacleKind::Costly(2_500),
+        ] {
+            let mut mesh = flyover();
+            let shape = rect(26, 1, 34 + k as i32, 5);
+            let id = mesh.add_obstacle_between(&shape, kind, low, high).unwrap();
+            let laid =
+                ground(&mesh, &spots) != ground_before || routes(&mesh, &pairs) != routes_before;
+            // A range that misses both surfaces lays nothing to lift.
+            assert_eq!(laid, (low, high) != (7, 8), "{kind:?} {low} to {high}");
+            assert!(mesh.remove_obstacle(id));
+            assert!(!mesh.remove_obstacle(id));
+            assert_eq!(mesh.obstacle_count(), 0);
+            assert_eq!(ground(&mesh, &spots), ground_before);
+            assert_eq!(routes(&mesh, &pairs), routes_before);
+        }
+    }
+
+    // Together, with plain ones among them, lifted together and a second time.
+    let mut mesh = flyover();
+    let mut edit = mesh.edit_obstacles();
+    let ids = [
+        edit.add_between(&the_crate(), ObstacleKind::Blocked, low, high)
+            .unwrap(),
+        edit.add(&rect(55, 8, 59, 28), ObstacleKind::Avoid).unwrap(),
+        edit.add_between(
+            &rect(28, 10, 32, 28),
+            ObstacleKind::Costly(3_000),
+            FLYOVER_DECK,
+            FLYOVER_DECK,
+        )
+        .unwrap(),
+        edit.add_between(&rect(54, 8, 60, 12), ObstacleKind::Blocked, 100, 900)
+            .unwrap(),
+    ];
+    drop(edit);
+    assert_ne!(ground(&mesh, &spots), ground_before);
+    let mut edit = mesh.edit_obstacles();
+    for &id in ids.iter().rev() {
+        assert!(edit.remove(id));
+    }
+    for &id in &ids {
+        assert!(!edit.remove(id));
+    }
+    drop(edit);
+    assert_eq!(mesh.obstacle_count(), 0);
+    assert_eq!(ground(&mesh, &spots), ground_before);
+    assert_eq!(routes(&mesh, &pairs), routes_before);
+
+    // On block maps: ranged obstacles of every kind, lifted in another order.
+    for seed in 1..=5 {
+        let map = BlockMap::new(seed);
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let obstacles: Vec<Laid> = (0..20)
+            .map(|_| random_laid(&mut rng, (48_000, 40_000), range_on_a_block_map))
+            .collect();
+        let spots = places(&map.mesh, p(0, 0), p(48 * M, 40 * M), 1_700);
+        let pairs = pairs_of(&spots, seed, 150);
+        let (before, walks) = (ground(&map.mesh, &spots), routes(&map.mesh, &pairs));
+        let mut mesh = map.mesh.clone();
+        let ids = lay_together(&mut mesh, &obstacles.iter().collect::<Vec<_>>());
+        assert_ne!(ground(&mesh, &spots), before, "seed {seed}");
+        for &id in ids.iter().step_by(2).chain(ids.iter().skip(1).step_by(2)) {
+            assert!(mesh.remove_obstacle(id));
+            assert!(!mesh.remove_obstacle(id));
+        }
+        assert_eq!(mesh.obstacle_count(), 0);
+        assert_eq!(ground(&mesh, &spots), before, "seed {seed}");
+        assert_eq!(routes(&mesh, &pairs), walks, "seed {seed}");
+    }
+}
