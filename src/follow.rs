@@ -20,18 +20,40 @@
 //! which way a route goes and nothing else: how a unit moves, and whether its
 //! route is found cut, do not read it.
 //!
+//! Where one surface passes over another, a route that has heights (see
+//! [`Path::heights`]) is followed by level. A point of the route is seen,
+//! passed or arrived at only on its own level: a straight walk to it that
+//! reaches a piece with the point on it, but at another height, goes on and may
+//! arrive on the right surface, and a unit is on a point's level when its height
+//! differs from the point's by no more than `level_gap` plus its distance from
+//! the point on the plan. So a unit on a plaza does not take the platform over
+//! it to be a point in sight, or arrive at a goal on the platform while it is
+//! under it. Only these checks read heights: how near the unit is to its route
+//! (`lost_reach`), its progress, and what it wants are judged by the plan. A
+//! route with no heights, or a mesh with none, is judged by the plan throughout,
+//! as it always was.
+//!
+//! A follower judges and does not move the unit. A [`Mover`] goes over the links
+//! of the polygon it is on and does not read heights, so a unit that reaches a
+//! corner that several surfaces share (the foot of a ramp, reached over the
+//! plaza beside it) on the wrong one goes on over that one. A follower that
+//! keeps its level does not call that arrival: the unit is stalled under its
+//! goal.
+//!
 //! A [`Follow`] decides what the unit wants; a [`Mover`] carries it out. A
 //! game calls [`Follow::want`], then [`Mover::step`], then
 //! [`Follow::update`] each tick, and plans a new route when `update` says to:
 //! from the unit's own [`Mover::at`], with
 //! [`find_path_between`](NavMesh::find_path_between).
 
+use std::cell::Cell;
+
 use crate::angle::Angle;
-use crate::cut;
+use crate::cut::{self, Levels};
 use crate::geom::{Coord, Point, dist};
 use crate::mesh::{Location, NavMesh};
 use crate::motion::{Kinematics, Mover, Velocity};
-use crate::path::Path;
+use crate::path::{Path, same_level};
 
 /// The most corners a sight check skips at once.
 const MOST_SKIPPED: usize = 4;
@@ -63,6 +85,20 @@ pub struct FollowSettings {
     /// How much nearer the goal, along the route and in millimetres, the unit
     /// must get to have made progress.
     pub stall_progress: Coord,
+    /// How far apart in height, in millimetres, two places may be and still
+    /// be on one level, beyond their distance on the plan: two places are on
+    /// different levels when their heights differ by more than `level_gap`
+    /// plus their distance on the plan. At one point of the plan that is
+    /// simply heights more than `level_gap` apart. A negative value is taken
+    /// as 0.
+    ///
+    /// It applies only to a route that has heights (see
+    /// [`Path::heights`](crate::Path::heights)), followed on a mesh that has
+    /// them: a point of the route is seen, passed or arrived at only by a unit
+    /// on its level, so a unit does not take the platform over its head for
+    /// the goal that lies on it. A gap as great as the height between two
+    /// surfaces that pass over each other takes them for one level.
+    pub level_gap: Coord,
 }
 
 impl Default for FollowSettings {
@@ -70,7 +106,8 @@ impl Default for FollowSettings {
     /// metre is reached, a unit that cannot see where it is going and is
     /// more than 6 m from its route is lost, sight is checked every 4 ticks,
     /// and a unit that gets no half metre nearer in 40 ticks (2 s at 20
-    /// ticks a second) is stalled.
+    /// ticks a second) is stalled. Two places 2 m apart in height or less,
+    /// over and above their distance on the plan, are on one level.
     fn default() -> Self {
         Self {
             corner_reach: 500,
@@ -79,6 +116,7 @@ impl Default for FollowSettings {
             sight_every: 4,
             stall_ticks: 40,
             stall_progress: 500,
+            level_gap: 2000,
         }
     }
 }
@@ -107,6 +145,9 @@ pub enum Status {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Follow {
     points: Vec<Point>,
+    /// The height of the ground at each point: one for each, or none if the
+    /// route has no heights.
+    heights: Vec<Coord>,
     /// The point it steers for now. The first point is where the route
     /// starts, so this begins at 1.
     next: usize,
@@ -136,9 +177,16 @@ pub struct Follow {
 }
 
 impl Follow {
-    /// Follows a route found by the mesh.
+    /// Follows a route found by the mesh, with the heights it records (see
+    /// [`Path::heights`]): on a mesh with heights, a point of the route is seen,
+    /// passed or arrived at only on its own level (see
+    /// [`FollowSettings::level_gap`]).
+    ///
+    /// # Panics
+    ///
+    /// If `path.heights` is neither empty nor one for each of `path.points`.
     pub fn new(path: Path) -> Self {
-        Self::through(path.points)
+        Self::through_at(path.points, path.heights)
     }
 
     /// Follows a route from another planner: the points in order, the first
@@ -149,9 +197,34 @@ impl Follow {
     /// that is so only once the unit has seen its point, and a wall laid across
     /// the way is found from where it saw it.
     ///
+    /// The route has no heights, so it is judged by the plan: on a mesh where
+    /// one surface passes over another, a unit that takes a point to be in
+    /// sight, or the goal to be arrived at, may be on the surface under or over
+    /// it. [`through_at`](Follow::through_at) takes heights.
+    ///
     /// A route of one point, or of none, is arrived at at once: the first
     /// [`update`](Follow::update) reports [`Status::Arrived`].
     pub fn through(points: Vec<Point>) -> Self {
+        Self::through_at(points, Vec::new())
+    }
+
+    /// Follows a route from another planner that knows its heights: the points
+    /// in order, as for [`through`](Follow::through), and the height of the
+    /// ground at each, in millimetres, on the surface the route is on there. On
+    /// a mesh with heights a point is then seen, passed or arrived at only on its
+    /// own level (see [`FollowSettings::level_gap`]). With no heights it is
+    /// `through` exactly, and so it is on a mesh with none, whatever the heights.
+    ///
+    /// # Panics
+    ///
+    /// If `heights` is neither empty nor one for each of `points`.
+    pub fn through_at(points: Vec<Point>, heights: Vec<Coord>) -> Self {
+        assert!(
+            heights.is_empty() || heights.len() == points.len(),
+            "a route has a height for each point or for none: {} heights for {} points",
+            heights.len(),
+            points.len()
+        );
         let mut to_go = vec![0; points.len()];
         for i in (0..points.len().saturating_sub(1)).rev() {
             to_go[i] = to_go[i + 1] + dist(points[i], points[i + 1]);
@@ -173,6 +246,7 @@ impl Follow {
         }
         Self {
             points,
+            heights,
             next: 1,
             since: 0,
             to_go,
@@ -361,6 +435,39 @@ impl Follow {
     ///    and nothing is remembered between checks but the anchor.
     /// 4. `stall_ticks` ticks without the distance left falling by
     ///    `stall_progress` are [`Stalled`](Status::Stalled).
+    ///
+    /// **Levels.** A route that has heights (see [`Path::heights`]), followed
+    /// on a mesh that has them, adds the level of each point to these steps.
+    /// The unit is on a point's level when its height, the height of the ground
+    /// under it, differs from the point's by no more than
+    /// [`level_gap`](FollowSettings::level_gap) plus its distance from the
+    /// point on the plan.
+    ///
+    /// - A sight, in steps 1 and 3, is a straight walk that arrives only on a
+    ///   piece that has the point on it and whose ground there is on the
+    ///   point's level. A walk that reaches a piece with the point on it at
+    ///   another height goes on, and may arrive on the right one. So a unit
+    ///   under a deck does not see the point on the deck over it, to skip to it
+    ///   or to note it as its anchor, nor take itself to be near it.
+    /// - The plane that bisects a turn passes a corner in step 1 only for a
+    ///   unit on the corner's level.
+    /// - The goal in step 2 is arrived at only on its level as well as within
+    ///   `arrive_reach` of it on the plan. A unit that is under its goal goes on
+    ///   steering for it, and is reported stalled if the mover cannot get it
+    ///   onto the right surface. (A [`Mover`] moves over the links of the
+    ///   polygon it is on and does not read heights, so a unit that arrives at
+    ///   a corner several surfaces share on the wrong one stays on it.)
+    /// - The walks of a route that may be cut, in step 3, arrive on the level
+    ///   of the point they go to: each point of the route at its own height, the
+    ///   anchor at the height of the ground where the unit stood when it saw the
+    ///   point.
+    ///
+    /// The unit's own height is read at most once in an update, and only when a
+    /// check needs it. How near the unit is to its route (`lost_reach`), its
+    /// progress and what it [wants](Follow::want) are judged by the plan. A
+    /// route that has no heights, as one made with [`Follow::through`] has not,
+    /// is judged by the plan throughout, and can be reported arrived on the
+    /// surface under or over its goal.
     pub fn update(
         &mut self,
         mesh: &NavMesh,
@@ -398,10 +505,18 @@ impl Follow {
             return Some(self.finish(Status::Arrived));
         }
         let here = mover.exact();
+        // A route with heights, on a mesh with heights, is judged by level: the
+        // gap, and the height of the ground under the unit, which is read the
+        // first time a check asks. Otherwise nothing here reads a height.
+        let levels = !self.heights.is_empty() && mesh.has_heights();
+        let gap = levels.then_some(settings.level_gap);
+        let under = Under::new(mesh, mover.at);
 
         // Corners passed. Never the goal, which is arrived at instead.
         let before = self.next;
-        while self.next + 1 < self.points.len() && self.passed(mesh, mover, here, settings) {
+        while self.next + 1 < self.points.len()
+            && self.passed(mesh, mover, here, settings, levels.then_some(&under))
+        {
             self.since = self.next;
             self.next += 1;
         }
@@ -412,7 +527,10 @@ impl Follow {
         let goal = self.points[self.next];
         if self.next + 1 == self.points.len() {
             let reach = i128::from(settings.arrive_reach) * 1000;
-            if apart(here, goal) <= reach * reach {
+            if apart(here, goal) <= reach * reach
+                && (!levels
+                    || under.is_level_with(self.heights[self.next], goal, settings.level_gap))
+            {
                 return Some(self.finish(Status::Arrived));
             }
         }
@@ -421,10 +539,9 @@ impl Follow {
         if (tick + u64::from(self.stagger)).is_multiple_of(every) {
             let before = self.next;
             for _ in 0..MOST_SKIPPED {
-                let Some(&after) = self.points.get(self.next + 1) else {
-                    break;
-                };
-                if mesh.sight_no_dearer(mover.at, after).is_none() {
+                if self.next + 1 >= self.points.len()
+                    || !self.in_sight(mesh, mover.at, self.next + 1, gap, true)
+                {
                     break;
                 }
                 self.next += 1;
@@ -432,10 +549,7 @@ impl Follow {
             if self.next != before {
                 self.forget();
             }
-            if mesh
-                .line_of_sight(mover.at, self.points[self.next])
-                .is_some()
-            {
+            if self.in_sight(mesh, mover.at, self.next, gap, false) {
                 self.anchor = Some(mover.at);
             } else if !self.on_route(here, settings)
                 || cut::is_cut(
@@ -443,6 +557,10 @@ impl Follow {
                     mover.at,
                     self.anchor,
                     &self.points,
+                    gap.map(|gap| Levels {
+                        heights: &self.heights,
+                        gap,
+                    }),
                     self.since,
                     self.next,
                 )
@@ -489,6 +607,13 @@ impl Follow {
         &self.points
     }
 
+    /// The height of the ground at each point of the route, in millimetres, as
+    /// [`points`](Follow::points) lists them: one for each, or none, if the
+    /// route has no heights.
+    pub fn heights(&self) -> &[Coord] {
+        &self.heights
+    }
+
     /// Where the follower stands.
     pub fn status(&self) -> Status {
         self.status
@@ -525,21 +650,47 @@ impl Follow {
             .any(|leg| near_leg(here, leg[0], leg[1], near))
     }
 
+    /// Whether the point at `index` is in sight of `at`: by the walk that never
+    /// steps onto ground that costs more than the ground it steps from if
+    /// `no_dearer`, and by [`line_of_sight`](NavMesh::line_of_sight) if not.
+    /// With a `gap`, the walk arrives only on the point's own level (see
+    /// [`FollowSettings::level_gap`]).
+    fn in_sight(
+        &self,
+        mesh: &NavMesh,
+        at: Location,
+        index: usize,
+        gap: Option<Coord>,
+        no_dearer: bool,
+    ) -> bool {
+        let point = self.points[index];
+        match (gap, no_dearer) {
+            (None, true) => mesh.sight_no_dearer(at, point),
+            (None, false) => mesh.line_of_sight(at, point),
+            (Some(gap), true) => mesh.sight_no_dearer_at(at, point, self.heights[index], gap),
+            (Some(gap), false) => mesh.line_of_sight_at(at, point, self.heights[index], gap),
+        }
+        .is_some()
+    }
+
     /// Whether the mover, at `here` in micrometres, has passed the point it
-    /// steers for, which is not the last.
+    /// steers for, which is not the last. With `under`, which is there for a
+    /// route with heights on a mesh with heights, the point after it must be in
+    /// sight on its own level, and the unit that has crossed the plane must be
+    /// on the corner's level.
     fn passed(
         &self,
         mesh: &NavMesh,
         mover: &Mover,
         here: (i64, i64),
         settings: &FollowSettings,
+        under: Option<&Under>,
     ) -> bool {
         let corner = self.points[self.next];
         let near = i128::from(settings.corner_reach) * 1000;
+        let gap = under.map(|_| settings.level_gap);
         if apart(here, corner) <= near * near
-            && mesh
-                .sight_no_dearer(mover.at, self.points[self.next + 1])
-                .is_some()
+            && self.in_sight(mesh, mover.at, self.next + 1, gap, true)
         {
             return true;
         }
@@ -570,7 +721,46 @@ impl Follow {
             i128::from(here.0 - i64::from(corner.x) * 1000),
             i128::from(here.1 - i64::from(corner.y) * 1000),
         );
+        // Across the plane, and, with heights, not under or over the corner.
         dx * nx + dy * ny >= 0
+            && under.is_none_or(|under| {
+                under.is_level_with(self.heights[self.next], corner, settings.level_gap)
+            })
+    }
+}
+
+/// The place of a unit, and the height of the ground under it, which is read
+/// the first time a check asks for it and no more than once in an update.
+struct Under<'a> {
+    mesh: &'a NavMesh,
+    at: Location,
+    height: Cell<Option<Coord>>,
+}
+
+impl<'a> Under<'a> {
+    fn new(mesh: &'a NavMesh, at: Location) -> Self {
+        Self {
+            mesh,
+            at,
+            height: Cell::new(None),
+        }
+    }
+
+    /// The height of the ground under the unit, or `None` for a unit that is on
+    /// no polygon of the mesh, which is on no level.
+    fn height(&self) -> Option<Coord> {
+        if self.height.get().is_none() && self.at.poly.index() < self.mesh.polygon_count() {
+            self.height.set(Some(self.mesh.height_at(self.at)));
+        }
+        self.height.get()
+    }
+
+    /// Whether the unit is on the level of `point`, whose ground is at `height`:
+    /// the heights differ by no more than `gap` plus the distance from the
+    /// unit to the point on the plan.
+    fn is_level_with(&self, height: Coord, point: Point, gap: Coord) -> bool {
+        self.height()
+            .is_some_and(|ours| same_level(ours, height, gap, dist(self.at.point, point)))
     }
 }
 
@@ -749,8 +939,9 @@ mod tests {
         // 2500 to go: it neither arrives nor is blocked.
         let at = mesh.nearest(start, 0).unwrap();
         let root = mesh.piece_in(at.poly.index(), start).unwrap();
-        let (arrived, pieces) =
-            mesh.leg_walk(root, start, goal, |end, trail| (end.is_some(), trail.len()));
+        let (arrived, pieces) = mesh.leg_walk(root, start, goal, None, |end, trail| {
+            (end.is_some(), trail.len())
+        });
         assert_eq!((arrived, pieces), (false, TRAIL_LIMIT));
 
         // So the goal is out of sight from the start, and the route is not

@@ -240,6 +240,7 @@ fn a_point_with_ground_all_round_it_or_inside_the_ground_has_no_wall() {
     let bent = Path {
         points: vec![map.corner(0, 0), map.corner(1, 1), map.corner(2, 0)],
         corridor: vec![PolyId(0), PolyId(1)],
+        heights: Vec::new(),
     };
     assert_eq!(mesh.wall_corners(&bent), [None]);
 
@@ -248,6 +249,7 @@ fn a_point_with_ground_all_round_it_or_inside_the_ground_has_no_wall() {
     let inside = Path {
         points: vec![p(M, M), p(10 * M, 10 * M), p(19 * M, M)],
         corridor: vec![PolyId(0)],
+        heights: Vec::new(),
     };
     assert_eq!(mesh.wall_corners(&inside), [None]);
 
@@ -257,6 +259,7 @@ fn a_point_with_ground_all_round_it_or_inside_the_ground_has_no_wall() {
     let along = Path {
         points: vec![p(M, 0), p(10 * M, 0), p(19 * M, 0)],
         corridor: vec![PolyId(0)],
+        heights: Vec::new(),
     };
     let wall = wall_corner(
         Side::Right,
@@ -269,6 +272,7 @@ fn a_point_with_ground_all_round_it_or_inside_the_ground_has_no_wall() {
     let back = Path {
         points: along.points.iter().rev().copied().collect(),
         corridor: vec![PolyId(0)],
+        heights: Vec::new(),
     };
     assert_eq!(
         mesh.wall_corners(&back),
@@ -310,6 +314,7 @@ fn ground_that_overlaps_gives_the_walls_of_the_surface_the_route_is_on() {
     let through_the_square = Path {
         points: path.points.clone(),
         corridor: vec![PolyId(0)],
+        heights: Vec::new(),
     };
     assert_eq!(mesh.wall_corners(&through_the_square), [None]);
 }
@@ -321,6 +326,7 @@ fn a_path_that_is_nonsense_gets_an_answer_and_no_panic() {
     let route = |points: &[Point], corridor: &[PolyId]| Path {
         points: points.to_vec(),
         corridor: corridor.to_vec(),
+        heights: Vec::new(),
     };
     let far = p(i32::MAX, i32::MIN);
     let nonsense = [

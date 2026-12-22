@@ -98,7 +98,7 @@ impl NavMesh {
             let arrived = roots
                 .iter()
                 .filter(|_| walkable)
-                .find_map(|&root| self.leg_walk(root, from, at, |end, _| end));
+                .find_map(|&root| self.leg_walk(root, from, at, None, |end, _| end));
             let fan = arrived.map(|piece| self.fan(piece, at));
             corners.push(fan.as_ref().and_then(|fan| fan.corner(from, at, next)));
             roots = fan.map_or_else(Vec::new, |fan| fan.pieces);

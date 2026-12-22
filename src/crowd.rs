@@ -574,8 +574,9 @@ impl CrowdSettings {
     /// says), and `home_reach` no less than `follow.arrive_reach`.
     ///
     /// **What it does not scale.** Everything else is the default's: the other
-    /// distances `reach` (8 m), `wall_reach` (6 m), `home_quiet_reach` (4 m)
-    /// and `follow.stall_progress` (500 mm); the counts (`max_neighbours`,
+    /// distances `reach` (8 m), `wall_reach` (6 m), `home_quiet_reach` (4 m),
+    /// `follow.stall_progress` (500 mm) and `follow.level_gap` (2 m, a height
+    /// between surfaces and not the size of a unit); the counts (`max_neighbours`,
     /// `max_walls`, `home_swaps`, and the samples `avoid.directions` and
     /// `avoid.rings`); the times (`wall_refresh`, `wait_ticks`,
     /// `spot_swap_after`, `home_quiet`, `home_patience`, `home_swap_after`,

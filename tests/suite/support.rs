@@ -1406,7 +1406,61 @@ pub fn flyover_reversed() -> NavMesh {
 /// the plaza's west side. The plaza is at height 0 and the platform at
 /// [`PLATFORM_TOP`]. Polygon 3 is the plaza under the platform, 4 the ramp and
 /// 5 the platform.
+///
+/// The ramp is 2 m wide, and the gap in the plaza and the platform that it
+/// runs through is 4 m: a mesh is shrunk by the radius of its unit, so every
+/// wall of it has a thickness, and the ramp has a wall 1 m thick on each side.
+/// Polygon 0, the west part of the plaza, has the edges (10 m, 8 m) to
+/// (10 m, 9 m) and (10 m, 11 m) to (10 m, 12 m) as walls, and joins the ramp only
+/// along (10 m, 9 m) to (10 m, 11 m); the platform has walls along (20 m, 8 m)
+/// to (20 m, 9 m) and (20 m, 11 m) to (20 m, 12 m), and joins the ramp along
+/// (20 m, 9 m) to (20 m, 11 m). A route to the platform from the plaza turns at
+/// the end of the wall, (10 m, 8 m), and at the foot of the ramp, (10 m, 9 m).
+/// For a ramp that lies flush against the plaza, with a wall of no thickness
+/// between, see [`platform_with_a_flush_ramp`].
 pub fn platform() -> NavMesh {
+    const TOP: i32 = PLATFORM_TOP / M;
+    mesh_in_metres(&[
+        &[
+            (0, 0, 0),
+            (10, 0, 0),
+            (10, 8, 0),
+            (10, 9, 0),
+            (10, 11, 0),
+            (10, 12, 0),
+            (10, 20, 0),
+            (0, 20, 0),
+        ],
+        &[(10, 0, 0), (40, 0, 0), (40, 8, 0), (16, 8, 0), (10, 8, 0)],
+        &[
+            (10, 12, 0),
+            (16, 12, 0),
+            (40, 12, 0),
+            (40, 20, 0),
+            (10, 20, 0),
+        ],
+        &[(16, 8, 0), (40, 8, 0), (40, 12, 0), (16, 12, 0)],
+        &[(10, 9, 0), (20, 9, TOP), (20, 11, TOP), (10, 11, 0)],
+        &[
+            (20, 8, TOP),
+            (38, 8, TOP),
+            (38, 12, TOP),
+            (20, 12, TOP),
+            (20, 11, TOP),
+            (20, 9, TOP),
+        ],
+    ])
+}
+
+/// [`platform`] with its ramp as wide as the gap it runs through, 4 m, so that
+/// the ramp lies flush against the plaza on each side with a wall between that
+/// has no thickness: the plaza polygons 1 and 2 end on the lines (10 m, 8 m) to
+/// (16 m, 8 m) and (10 m, 12 m) to (16 m, 12 m), which the ramp's sides lie on,
+/// and the platform ends on the lines of the ramp's sides too. A mesh shrunk by
+/// the radius of its unit has no such wall (see "One point, two polygons" under
+/// Limits in the README). The polygons and their order are those of
+/// [`platform`], and the ramp is polygon 4.
+pub fn platform_with_a_flush_ramp() -> NavMesh {
     const TOP: i32 = PLATFORM_TOP / M;
     mesh_in_metres(&[
         &[
@@ -1438,6 +1492,10 @@ struct BlockCell {
     deck: bool,
     /// The way a ramp climbs, as a step in cells, if the cell is a ramp.
     ramp: Option<(i32, i32)>,
+    /// Whether the cell is the ground at the foot of a ramp, which must stay.
+    landing: bool,
+    /// Whether the cell is beside a ramp, and must hold nothing.
+    beside: bool,
 }
 
 /// A map of two storeys on a grid of square cells, made from a seed.
@@ -1450,9 +1508,19 @@ struct BlockCell {
 /// The storeys are joined only by ramps, because the mesh links edges by
 /// position and height.
 ///
+/// The two cells beside a ramp, to the left and to the right of the way it
+/// climbs, hold nothing: no ground, no deck and no ramp. A mesh is shrunk by
+/// the radius of its unit, so every wall of it has a thickness, and the walls
+/// at the sides of a ramp are a cell thick. Ground, a deck or another ramp
+/// against the side of a ramp would be a wall with no thickness between two
+/// surfaces that are at about one height and do not join, and a route can turn
+/// round the end of such a wall in one point, where a unit may be on the
+/// polygon that does not lead on. A ramp at the edge of the grid has no cell on
+/// that side.
+///
 /// A seed makes ground on most cells and two or three straight decks, each a
 /// run of cells that passes over the ground, with a ramp at each end down to
-/// ground.
+/// ground and the cells beside each ramp cleared.
 pub struct BlockMap {
     pub mesh: NavMesh,
     ground: Vec<Option<PolyId>>,
@@ -1460,6 +1528,8 @@ pub struct BlockMap {
     ramp: Vec<Option<PolyId>>,
     ramps: Vec<PolyId>,
     landings: Vec<(usize, usize)>,
+    /// The cells beside the ramps that are on the grid.
+    beside: Vec<(usize, usize)>,
 }
 
 impl BlockMap {
@@ -1505,9 +1575,25 @@ impl BlockMap {
         row * Self::COLS + col
     }
 
+    /// The cells on the grid beside the cell `(col, row)` of a ramp that
+    /// climbs along `along`: to its left and to its right.
+    fn beside(col: i32, row: i32, along: (i32, i32)) -> Vec<(usize, usize)> {
+        let across = (along.1.abs(), along.0.abs());
+        [-1, 1]
+            .into_iter()
+            .map(|side| (col + side * across.0, row + side * across.1))
+            .filter(|&(c, r)| {
+                (0..Self::COLS as i32).contains(&c) && (0..Self::ROWS as i32).contains(&r)
+            })
+            .map(|(c, r)| (c as usize, r as usize))
+            .collect()
+    }
+
     /// Lays one straight deck of 4 to 7 cells, the first and the last of them
-    /// ramps, with a cell of ground beyond each end. `None` if it finds no
-    /// place for it.
+    /// ramps, with a cell of ground beyond each end, and clears the cells beside
+    /// the ramps. `None` if it finds no place for it: a place is refused if it
+    /// needs a cell that another deck's ramp has cleared, or clears a cell
+    /// that holds a deck or a ramp, or the ground at the foot of a ramp.
     fn lay_deck(rng: &mut Rng, cells: &mut [BlockCell]) -> Option<()> {
         for _ in 0..Self::PLACES {
             let along: (i32, i32) = if rng.below(2) == 0 { (1, 0) } else { (0, 1) };
@@ -1525,16 +1611,39 @@ impl BlockMap {
             let last = length as i32 - 1;
             let landings = [at(-1), at(last + 1)];
             let ramps = [at(0), at(last)];
+            // The cells beside the two ramps.
+            let sides: Vec<usize> = [(0, along), (last, (-along.0, -along.1))]
+                .into_iter()
+                .flat_map(|(k, step)| {
+                    let (col, row) = (start.0 as i32 + k * along.0, start.1 as i32 + k * along.1);
+                    Self::beside(col, row, step)
+                })
+                .map(|(col, row)| Self::index(col, row))
+                .collect();
             let free = landings.iter().all(|&i| cells[i].ground)
-                && ramps
-                    .iter()
-                    .all(|&i| cells[i].ramp.is_none() && !cells[i].deck)
-                && (1..last).all(|k| cells[at(k)].ramp.is_none());
+                && ramps.iter().all(|&i| {
+                    cells[i].ramp.is_none()
+                        && !cells[i].deck
+                        && !cells[i].landing
+                        && !cells[i].beside
+                })
+                && (1..last).all(|k| cells[at(k)].ramp.is_none() && !cells[at(k)].beside)
+                && sides.iter().all(|&i| {
+                    let cell = cells[i];
+                    !cell.deck && cell.ramp.is_none() && !cell.landing && !landings.contains(&i)
+                });
             if free {
                 cells[at(0)].ramp = Some(along);
                 cells[at(last)].ramp = Some((-along.0, -along.1));
                 for i in ramps {
                     cells[i].ground = false;
+                }
+                for i in sides {
+                    cells[i].ground = false;
+                    cells[i].beside = true;
+                }
+                for i in landings {
+                    cells[i].landing = true;
                 }
                 for k in 1..last {
                     cells[at(k)].deck = true;
@@ -1546,8 +1655,9 @@ impl BlockMap {
     }
 
     /// Turns a layout into a mesh. `None` if a rule is broken: a ramp that
-    /// has no ground below it or no deck above it, a deck that cannot be
-    /// reached from the ground, or no cell with both storeys.
+    /// has no ground below it or no deck above it, a ramp with ground, a deck
+    /// or a ramp in a cell beside it, a deck that cannot be reached from the
+    /// ground, or no cell with both storeys.
     fn build(cells: &[BlockCell]) -> Option<Self> {
         let mut vertices = Vec::new();
         let mut heights = Vec::new();
@@ -1567,7 +1677,7 @@ impl BlockMap {
         };
         let none = vec![None; cells.len()];
         let (mut ground, mut deck, mut ramp) = (none.clone(), none.clone(), none);
-        let (mut ramps, mut landings) = (Vec::new(), Vec::new());
+        let (mut ramps, mut landings, mut beside) = (Vec::new(), Vec::new(), Vec::new());
         for row in 0..Self::ROWS {
             for col in 0..Self::COLS {
                 let (i, cell) = (Self::index(col, row), cells[Self::index(col, row)]);
@@ -1605,6 +1715,14 @@ impl BlockMap {
                     return None;
                 }
                 landings.push(below);
+                // And the cells beside it must hold nothing.
+                for (c, r) in Self::beside(col as i32, row as i32, step) {
+                    let side = cells[Self::index(c, r)];
+                    if side.ground || side.deck || side.ramp.is_some() {
+                        return None;
+                    }
+                    beside.push((c, r));
+                }
             }
         }
         let mesh = NavMesh::from_polygons_with_heights(&vertices, &heights, &polygons).ok()?;
@@ -1629,6 +1747,7 @@ impl BlockMap {
             ramp,
             ramps,
             landings,
+            beside,
         })
     }
 
@@ -1657,6 +1776,74 @@ impl BlockMap {
     /// the order of [`BlockMap::ramps`].
     pub fn landings(&self) -> &[(usize, usize)] {
         &self.landings
+    }
+
+    /// The cells beside the ramps, to the left and to the right of the way each
+    /// climbs, that are on the grid, in the order of the ramps. They hold
+    /// nothing.
+    pub fn beside_ramps(&self) -> &[(usize, usize)] {
+        &self.beside
+    }
+
+    /// The pairs of polygons that lie on the two sides of one edge of a cell,
+    /// do not join, and are within `gap` millimetres of each other in height
+    /// at some point of the edge: where a unit on one is at about the height of
+    /// the other and a wall with no thickness is between them.
+    pub fn walls_without_thickness(&self, gap: Coord) -> Vec<(PolyId, PolyId)> {
+        let mesh = &self.mesh;
+        let polygons = |col: usize, row: usize| {
+            [
+                self.ground(col, row),
+                self.deck(col, row),
+                self.ramp(col, row),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+        };
+        let height = |poly, point| i64::from(mesh.height_at(Location { poly, point }));
+        let mut found = Vec::new();
+        for row in 0..Self::ROWS {
+            for col in 0..Self::COLS {
+                // The cell to the east, and the one to the north, with the
+                // two ends of the edge they share.
+                let (x, y) = (col as i32 * Self::CELL, row as i32 * Self::CELL);
+                let across = [
+                    (col + 1 < Self::COLS).then(|| {
+                        (
+                            (col + 1, row),
+                            p(x + Self::CELL, y),
+                            p(x + Self::CELL, y + Self::CELL),
+                        )
+                    }),
+                    (row + 1 < Self::ROWS).then(|| {
+                        (
+                            (col, row + 1),
+                            p(x, y + Self::CELL),
+                            p(x + Self::CELL, y + Self::CELL),
+                        )
+                    }),
+                ];
+                for ((other_col, other_row), end, start) in across.into_iter().flatten() {
+                    for a in polygons(col, row) {
+                        for b in polygons(other_col, other_row) {
+                            if mesh.neighbors(a).any(|across| across == Some(b)) {
+                                continue;
+                            }
+                            let (d0, d1) = (
+                                height(a, end) - height(b, end),
+                                height(a, start) - height(b, start),
+                            );
+                            let near = d0 * d1 <= 0 || d0.abs().min(d1.abs()) <= i64::from(gap);
+                            if near {
+                                found.push((a, b));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        found
     }
 
     /// Every cell that holds both ground and a deck over it.

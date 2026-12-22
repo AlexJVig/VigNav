@@ -104,6 +104,7 @@ fn moving_the_map_moves_the_routes_and_nothing_else() {
             let expected = near.map(|path| Path {
                 points: path.points.iter().map(moved).collect(),
                 corridor: path.corridor,
+                heights: Vec::new(),
             });
             assert_eq!(far, expected, "seed {seed}, cell {from} to cell {to}");
         }

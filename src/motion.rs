@@ -528,7 +528,7 @@ impl NavMesh {
             };
             return Ok((at, root));
         }
-        self.straight_walk(root, from.point, to, |end, trail| match end {
+        self.straight_walk(root, from.point, to, None, |end, trail| match end {
             Some(node) => {
                 let at = Location {
                     poly: PolyId(node.0),

@@ -31,6 +31,16 @@ pub struct Path {
     /// The polygons the route crosses or touches, in order. Each opens onto
     /// the next.
     pub corridor: Vec<PolyId>,
+    /// The height of the ground at each point of `points`, in millimetres, on
+    /// the surface the route is on there: where one surface passes over
+    /// another, the point may lie over a polygon that is not the one the route
+    /// walks. On a mesh with heights there is one for each point; on a mesh
+    /// with no heights the list is empty. The heights are taken from the
+    /// polygons the route is made from, never found again from the plan.
+    ///
+    /// A [`Follow`](crate::Follow) made from the route keeps them, and counts a
+    /// point as seen, passed or arrived at only on its own level.
+    pub heights: Vec<Coord>,
 }
 
 impl Path {
@@ -175,6 +185,42 @@ enum Ground {
     Any,
 }
 
+/// The level of a point that a walk is trying to get to: the height of the
+/// route's ground there, and how far from it the ground that the walk arrives
+/// on may be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Level {
+    /// The height of the point, in millimetres.
+    pub(crate) height: Coord,
+    /// The most the ground may differ from `height` and still be on the point's
+    /// level, at the point itself. A negative gap is taken as 0.
+    pub(crate) gap: Coord,
+}
+
+impl Level {
+    /// Whether ground at `ground` millimetres is on this level at the point.
+    fn holds(self, ground: Coord) -> bool {
+        same_level(ground, self.height, self.gap, 0)
+    }
+
+    /// Whether the ground of the polygon of `node` at `point` is on this level.
+    pub(crate) fn holds_at(self, mesh: &NavMesh, node: Node, point: Point) -> bool {
+        self.holds(mesh.height_in(node.0 as usize, point))
+    }
+}
+
+/// Whether two places are on one level: their heights, `a` and `b`, differ by
+/// no more than `gap` plus `apart`, their distance on the plan. A negative
+/// `gap` is taken as 0. Where the two are at one point on the plan, `apart` is
+/// 0 and the heights must be within `gap` of each other.
+///
+/// Heights are within the coordinate limit, so the difference fits an `i64`
+/// with room to spare. The distance is rounded down, which changes nothing:
+/// the difference and the gap are whole.
+pub(crate) fn same_level(a: Coord, b: Coord, gap: Coord, apart: i64) -> bool {
+    i64::from(a).abs_diff(i64::from(b)) <= (i64::from(gap.max(0)) + apart) as u64
+}
+
 /// Where a straight walk is trying to get to.
 #[derive(Clone, Copy)]
 enum Arrive {
@@ -182,16 +228,34 @@ enum Arrive {
     At(Node),
     /// Any piece with this point in or on it.
     Around(Point),
+    /// Any piece with this point in or on it whose polygon's ground there is on
+    /// this level. A walk that reaches a piece with the point on it at another
+    /// level, a deck over a road, goes on, and may arrive on the right one.
+    Level(Point, Level),
+}
+
+impl Arrive {
+    /// To any piece with `to` on it, and on `level` if there is one.
+    fn around(to: Point, level: Option<Level>) -> Self {
+        match level {
+            Some(level) => Self::Level(to, level),
+            None => Self::Around(to),
+        }
+    }
 }
 
 impl Path {
-    fn straight(start: Point, goal: Point, corridor: Vec<PolyId>) -> Self {
+    fn straight(start: Point, goal: Point, corridor: Vec<PolyId>, heights: Vec<Coord>) -> Self {
         let points = if start == goal {
             vec![start]
         } else {
             vec![start, goal]
         };
-        Self { points, corridor }
+        Self {
+            points,
+            corridor,
+            heights,
+        }
     }
 }
 
@@ -366,7 +430,22 @@ impl NavMesh {
     /// Touching a wall or a corner is allowed; squeezing between two
     /// obstacles that meet at a point is not.
     pub fn line_of_sight(&self, from: Location, to: Point) -> Option<Location> {
-        self.sight(from, to, Ground::Ordinary)
+        self.sight(from, to, Ground::Ordinary, None)
+    }
+
+    /// [`line_of_sight`](NavMesh::line_of_sight) to a point on a given level: the
+    /// walk arrives only on a piece that has `to` on it and whose polygon's
+    /// ground there is within `gap` of `height` (see [`same_level`]), and goes
+    /// on past a piece with `to` on it at another level. Not public: a
+    /// [`Follow`](crate::Follow) with a route that has heights sees by it.
+    pub(crate) fn line_of_sight_at(
+        &self,
+        from: Location,
+        to: Point,
+        height: Coord,
+        gap: Coord,
+    ) -> Option<Location> {
+        self.sight(from, to, Ground::Ordinary, Some(Level { height, gap }))
     }
 
     /// Whether a unit at `from` can walk straight to `to` without stepping
@@ -387,19 +466,39 @@ impl NavMesh {
     /// only over ordinary ground. Not public: the straight walks of the
     /// crate's users stay blind to the cost.
     pub(crate) fn sight_no_dearer(&self, from: Location, to: Point) -> Option<Location> {
-        self.sight(from, to, Ground::NoDearer)
+        self.sight(from, to, Ground::NoDearer, None)
+    }
+
+    /// [`sight_no_dearer`](NavMesh::sight_no_dearer) to a point on a given
+    /// level, as [`line_of_sight_at`](NavMesh::line_of_sight_at) is to
+    /// [`line_of_sight`](NavMesh::line_of_sight).
+    pub(crate) fn sight_no_dearer_at(
+        &self,
+        from: Location,
+        to: Point,
+        height: Coord,
+        gap: Coord,
+    ) -> Option<Location> {
+        self.sight(from, to, Ground::NoDearer, Some(Level { height, gap }))
     }
 
     /// The walk behind [`line_of_sight`](NavMesh::line_of_sight) and
     /// [`sight_no_dearer`](NavMesh::sight_no_dearer), over the ground `ground`
-    /// allows.
-    fn sight(&self, from: Location, to: Point, ground: Ground) -> Option<Location> {
+    /// allows, to a piece with `to` on it, on `level` if there is one.
+    fn sight(
+        &self,
+        from: Location,
+        to: Point,
+        ground: Ground,
+        level: Option<Level>,
+    ) -> Option<Location> {
         let root = self.piece_in(from.poly.index(), from.point)?;
         if !to.in_range() {
             return None;
         }
         SCRATCH.with_borrow_mut(|scratch| {
-            let end = self.walk(scratch, root, from.point, to, Arrive::Around(to), ground)?;
+            let arrive = Arrive::around(to, level);
+            let end = self.walk(scratch, root, from.point, to, arrive, ground)?;
             Some(Location {
                 poly: PolyId(scratch.trail[end].0.0),
                 point: to,
@@ -410,7 +509,8 @@ impl NavMesh {
     /// Walks the straight line from `s`, on the piece `root`, to `t`, over any
     /// ground, and hands what it found to `then`: the piece the walk
     /// arrived on, if it did, and every piece it reached, each with the place
-    /// in the list of the piece it was reached from.
+    /// in the list of the piece it was reached from. With a `level`, the walk
+    /// arrives only on a piece whose polygon's ground at `t` is on it.
     ///
     /// A walk that reaches more than `TRAIL_LIMIT` pieces gives up, as it
     /// does for [`line_of_sight`](NavMesh::line_of_sight).
@@ -419,9 +519,10 @@ impl NavMesh {
         root: Node,
         s: Point,
         t: Point,
+        level: Option<Level>,
         then: impl FnOnce(Option<Node>, &[(Node, u32)]) -> R,
     ) -> R {
-        self.walk_around(root, s, t, Ground::Any, then)
+        self.walk_around(root, s, t, Ground::Any, level, then)
     }
 
     /// Walks one leg of a route as [`shorten`](NavMesh::shorten) walks it: from
@@ -432,33 +533,35 @@ impl NavMesh {
     /// reached, each with the place in the list of the piece it was reached
     /// from.
     ///
-    /// The piece arrived on has `t` in it or on it. A point on a corner of the
-    /// mesh is on several pieces, and the walk of the next leg, which starts
-    /// there, may have to start on another of them. `then` must not start
-    /// another walk.
+    /// The piece arrived on has `t` in it or on it, and is on `level` if there
+    /// is one. A point on a corner of the mesh is on several pieces, and the
+    /// walk of the next leg, which starts there, may have to start on another
+    /// of them. `then` must not start another walk.
     pub(crate) fn leg_walk<R>(
         &self,
         root: Node,
         s: Point,
         t: Point,
+        level: Option<Level>,
         then: impl FnOnce(Option<Node>, &[(Node, u32)]) -> R,
     ) -> R {
-        self.walk_around(root, s, t, Ground::Ordinary, then)
+        self.walk_around(root, s, t, Ground::Ordinary, level, then)
     }
 
     /// The walk behind [`straight_walk`](NavMesh::straight_walk) and
-    /// [`leg_walk`](NavMesh::leg_walk): to any piece with `t` in or on it,
-    /// over the ground `ground` allows.
+    /// [`leg_walk`](NavMesh::leg_walk): to any piece with `t` in or on it, on
+    /// `level` if there is one, over the ground `ground` allows.
     fn walk_around<R>(
         &self,
         root: Node,
         s: Point,
         t: Point,
         ground: Ground,
+        level: Option<Level>,
         then: impl FnOnce(Option<Node>, &[(Node, u32)]) -> R,
     ) -> R {
         SCRATCH.with_borrow_mut(|scratch| {
-            let end = self.walk(scratch, root, s, t, Arrive::Around(t), ground);
+            let end = self.walk(scratch, root, s, t, Arrive::around(t, level), ground);
             then(end.map(|at| scratch.trail[at].0), &scratch.trail)
         })
     }
@@ -503,9 +606,16 @@ impl NavMesh {
             let (islands, ground) = self.outlets(from);
             if last.avoid && !ground.contains(&to) {
                 // The goal is on ground this route may not enter: stop at
-                // the nearest ordinary ground instead.
+                // the nearest ordinary ground instead. On a mesh with heights
+                // that is the nearest to the goal's own surface too, so that a
+                // goal on a deck does not end on the road beneath it.
                 let open = |piece: &Piece| !piece.avoid && islands.contains(&piece.island);
-                self.nearest_piece(goal, Coord::MAX, open)?
+                if self.has_heights() {
+                    let height = self.height_in(to.0 as usize, goal);
+                    self.nearest_piece_at(goal, height, Coord::MAX, open)?
+                } else {
+                    self.nearest_piece(goal, Coord::MAX, open)?
+                }
             } else if !last.avoid && !islands.contains(&last.island) {
                 return None;
             } else {
@@ -517,7 +627,8 @@ impl NavMesh {
             (to, goal)
         };
         if from == to {
-            return Some(Path::straight(start, goal, vec![PolyId(from.0)]));
+            let heights = self.straight_heights(from, start, to, goal);
+            return Some(Path::straight(start, goal, vec![PolyId(from.0)], heights));
         }
         SCRATCH.with_borrow_mut(|scratch| {
             // The straight line first, but only where it is over ordinary
@@ -526,12 +637,47 @@ impl NavMesh {
             {
                 let mut corridor = Vec::new();
                 extend_corridor(&mut corridor, &scratch.trail, end);
-                return Some(Path::straight(start, goal, corridor));
+                let heights = self.straight_heights(from, start, to, goal);
+                return Some(Path::straight(start, goal, corridor, heights));
             }
             let (gates, chain) = self.search(scratch, from, start, to, goal)?;
-            let points = pull_taut(start, goal, &gates);
-            Some(self.shorten(scratch, points, chain))
+            let (points, heights) = if self.has_heights() {
+                // Each corner is the end of a gate between two pieces of the
+                // chain: read its height from the first of them. The funnel
+                // says which gate each point came from (the start from none,
+                // the goal from the last).
+                let mut at = vec![0];
+                let points = funnel(start, goal, &gates, |gate| at.push(gate));
+                let heights = points
+                    .iter()
+                    .zip(&at)
+                    .map(|(&point, &gate)| {
+                        let piece = chain[gate.saturating_sub(1)];
+                        self.height_in(piece.0 as usize, point)
+                    })
+                    .collect();
+                (points, heights)
+            } else {
+                (pull_taut(start, goal, &gates), Vec::new())
+            };
+            Some(self.shorten(scratch, points, heights, chain))
         })
+    }
+
+    /// The heights of a straight route from `start` on the piece `from` to
+    /// `goal` on the piece `to`: the start from the polygon of the one, the goal
+    /// from the polygon of the other, and one height for a route of one point.
+    /// Empty on a mesh with no heights.
+    fn straight_heights(&self, from: Node, start: Point, to: Node, goal: Point) -> Vec<Coord> {
+        if !self.has_heights() {
+            return Vec::new();
+        }
+        let first = self.height_in(from.0 as usize, start);
+        if start == goal {
+            vec![first]
+        } else {
+            vec![first, self.height_in(to.0 as usize, goal)]
+        }
     }
 
     /// Follows the straight line from `s`, on the piece `root`, to `t`,
@@ -553,6 +699,12 @@ impl NavMesh {
     /// [`Ground::NoDearer`] it does not step through a link onto a piece that
     /// costs more than the piece it leaves, and starts on any piece. The cost
     /// of ground is read nowhere else in a walk.
+    ///
+    /// With [`Arrive::Level`] the walk arrives on a piece that has the point on
+    /// it only if the ground of the piece's polygon there is on the point's
+    /// level; on any other it goes on, through the links it would have taken, so
+    /// that it can still arrive on a piece of another surface that has the
+    /// point on it. Only a piece that has the point on it reads a height.
     fn walk(
         &self,
         scratch: &mut Scratch,
@@ -575,6 +727,9 @@ impl NavMesh {
             let there = match arrive {
                 Arrive::At(goal) => node == goal,
                 Arrive::Around(point) => piece.contains(point),
+                Arrive::Level(point, level) => {
+                    piece.contains(point) && level.holds_at(self, node, point)
+                }
             };
             if there {
                 return Some(head);
@@ -735,7 +890,8 @@ impl NavMesh {
 
     /// Drops every corner of a taut route that the corner before it can see
     /// past over ordinary ground ([`Ground::Cheap`]), and lists the polygons
-    /// the result crosses.
+    /// the result crosses. `taut_heights` are the heights of the taut route's
+    /// points, empty on a mesh with no heights.
     ///
     /// The taut route is the shortest inside the corridor A* chose. Where a
     /// straight line reaches further than the corridor allowed, the corridor
@@ -746,12 +902,28 @@ impl NavMesh {
     /// kept where the line past it would cross ground that costs more, even
     /// where that would be cheaper than the way round: the search weighs
     /// that, and a line is not weighed against it.
-    fn shorten(&self, scratch: &mut Scratch, taut: Vec<Point>, chain: Vec<Node>) -> Path {
+    ///
+    /// A route that has lost a corner is walked again, leg by leg, and each of
+    /// its points is read from the polygon of the piece that walk arrived on,
+    /// the first from the start piece: a point may lie over a polygon of the
+    /// corridor that the route does not walk there. Where the route falls back
+    /// to the taut one, so do its heights.
+    fn shorten(
+        &self,
+        scratch: &mut Scratch,
+        taut: Vec<Point>,
+        taut_heights: Vec<Coord>,
+        chain: Vec<Node>,
+    ) -> Path {
         let (from, to) = (chain[0], chain[chain.len() - 1]);
-        let as_found = |points: Vec<Point>| {
+        let as_found = |points: Vec<Point>, heights: Vec<Coord>| {
             let mut corridor: Vec<PolyId> = chain.iter().map(|node| PolyId(node.0)).collect();
             corridor.dedup();
-            Path { points, corridor }
+            Path {
+                points,
+                corridor,
+                heights,
+            }
         };
         let arrive = |points: &[Point], k: usize| {
             if k + 1 == points.len() {
@@ -790,11 +962,17 @@ impl NavMesh {
             }
         }
         if !dropped {
-            return as_found(taut);
+            return as_found(taut, taut_heights);
         }
 
         // The route has left the corridor, so find what it crosses now.
         let mut corridor = vec![PolyId(from.0)];
+        let mut heights = Vec::new();
+        let tracking = self.has_heights();
+        if tracking {
+            heights.reserve_exact(points.len());
+            heights.push(self.height_in(from.0 as usize, points[0]));
+        }
         let mut root = from;
         for i in 0..points.len() - 1 {
             let next = arrive(&points, i + 1);
@@ -808,12 +986,19 @@ impl NavMesh {
             ) else {
                 // Every leg was walked once already. If rounding now says
                 // otherwise, keep the route as A* found it.
-                return as_found(taut);
+                return as_found(taut, taut_heights);
             };
             root = scratch.trail[end].0;
+            if tracking {
+                heights.push(self.height_in(root.0 as usize, points[i + 1]));
+            }
             extend_corridor(&mut corridor, &scratch.trail, end);
         }
-        Path { points, corridor }
+        Path {
+            points,
+            corridor,
+            heights,
+        }
     }
 }
 
@@ -838,15 +1023,30 @@ fn extend_corridor(corridor: &mut Vec<PolyId>, trail: &[(Node, u32)], end: usize
 /// passes through every portal in order. Each portal is `(left, right)` as
 /// seen by someone walking the route.
 fn pull_taut(start: Point, goal: Point, portals: &[(Point, Point)]) -> Vec<Point> {
+    funnel(start, goal, portals, |_| {})
+}
+
+/// [`pull_taut`], and `note` is called, as each point after the first is added
+/// to the route, with the gate it came from. The start is gate 0, the portal `k`
+/// of `portals` is gate `k + 1`, and the goal is the last gate. A corner is an
+/// end of a portal, so it is noted as that portal's gate; the goal is noted as
+/// the last.
+fn funnel(
+    start: Point,
+    goal: Point,
+    portals: &[(Point, Point)],
+    mut note: impl FnMut(usize),
+) -> Vec<Point> {
     let mut gates = Vec::with_capacity(portals.len() + 2);
     gates.push((start, start));
     gates.extend_from_slice(portals);
     gates.push((goal, goal));
 
     let mut points = vec![start];
-    let mut push = |p: Point| {
+    let mut push = |p: Point, gate: usize| {
         if points.last() != Some(&p) {
             points.push(p);
+            note(gate);
         }
     };
 
@@ -864,7 +1064,7 @@ fn pull_taut(start: Point, goal: Point, portals: &[(Point, Point)]) -> Vec<Point
                 right = new_right;
                 right_at = i;
             } else {
-                push(left);
+                push(left, left_at);
                 apex = left;
                 i = left_at + 1;
                 (left, right, left_at, right_at) = (apex, apex, left_at, left_at);
@@ -877,7 +1077,7 @@ fn pull_taut(start: Point, goal: Point, portals: &[(Point, Point)]) -> Vec<Point
                 left = new_left;
                 left_at = i;
             } else {
-                push(right);
+                push(right, right_at);
                 apex = right;
                 i = right_at + 1;
                 (left, right, left_at, right_at) = (apex, apex, right_at, right_at);
@@ -887,12 +1087,12 @@ fn pull_taut(start: Point, goal: Point, portals: &[(Point, Point)]) -> Vec<Point
 
         i += 1;
     }
-    push(goal);
+    push(goal, gates.len() - 1);
     points
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::live::ObstacleKind;
 
@@ -915,6 +1115,63 @@ mod tests {
             mesh.add_obstacle(&shape, kind).unwrap();
         }
         mesh
+    }
+
+    /// A plaza with a platform over part of it, and a ramp up to it that lies
+    /// flush against the plaza at each side. Polygons 0 (the strip west of the
+    /// ramp), 1 (south), 2 (north) and 3 (under the platform) are at height 0; 4
+    /// is the ramp, from its foot on the edge x = 10 m between 0 and 4 up to 6 m
+    /// at x = 20 m; 5 is the platform at 6 m. The foot of the ramp, (10 m, 8 m),
+    /// is a corner of polygons 0, 1 and 4.
+    pub(crate) fn plaza_and_platform() -> NavMesh {
+        let polygons: [&[(i32, i32, i32)]; 6] = [
+            &[
+                (0, 0, 0),
+                (10, 0, 0),
+                (10, 8, 0),
+                (10, 12, 0),
+                (10, 20, 0),
+                (0, 20, 0),
+            ],
+            &[(10, 0, 0), (40, 0, 0), (40, 8, 0), (16, 8, 0), (10, 8, 0)],
+            &[
+                (10, 12, 0),
+                (16, 12, 0),
+                (40, 12, 0),
+                (40, 20, 0),
+                (10, 20, 0),
+            ],
+            &[(16, 8, 0), (40, 8, 0), (40, 12, 0), (16, 12, 0)],
+            &[(10, 8, 0), (20, 8, 6), (20, 12, 6), (10, 12, 0)],
+            &[(20, 8, 6), (38, 8, 6), (38, 12, 6), (20, 12, 6)],
+        ];
+        let (mut vertices, mut heights, mut lists) = (Vec::new(), Vec::new(), Vec::new());
+        for corners in polygons {
+            let first = vertices.len() as u32;
+            for &(x, y, height) in corners {
+                vertices.push(p(x * 1000, y * 1000));
+                heights.push(height * 1000);
+            }
+            lists.push((first..vertices.len() as u32).collect::<Vec<u32>>());
+        }
+        NavMesh::from_polygons_with_heights(&vertices, &heights, &lists).unwrap()
+    }
+
+    fn at(poly: u32, point: Point) -> Location {
+        Location {
+            poly: PolyId(poly),
+            point,
+        }
+    }
+
+    /// Whether a straight walk from `s` to `t` over any ground, starting on the
+    /// piece `s` is on, arrives where `arrive` says, and on which polygon.
+    fn walks_to(mesh: &NavMesh, s: Location, t: Point, arrive: Arrive) -> Option<u32> {
+        let root = mesh.piece_in(s.poly.index(), s.point).unwrap();
+        SCRATCH.with_borrow_mut(|scratch| {
+            let head = mesh.walk(scratch, root, s.point, t, arrive, Ground::Any)?;
+            Some(scratch.trail[head].0.0)
+        })
     }
 
     /// Whether a straight walk over `ground` from `s` to `t` arrives, starting
@@ -1061,7 +1318,10 @@ mod tests {
     /// at `along`, and gives the points that are left.
     fn shortened(mesh: &NavMesh, taut: &[Point], along: &[Point]) -> Vec<Point> {
         let chain: Vec<Node> = along.iter().map(|&q| mesh.piece_at(q).unwrap()).collect();
-        SCRATCH.with_borrow_mut(|scratch| mesh.shorten(scratch, taut.to_vec(), chain).points)
+        SCRATCH.with_borrow_mut(|scratch| {
+            mesh.shorten(scratch, taut.to_vec(), Vec::new(), chain)
+                .points
+        })
     }
 
     #[test]
@@ -1158,5 +1418,146 @@ mod tests {
         let portals = [(hub, p(10, 0)), (hub, p(20, 10)), (hub, p(10, 20))];
         let route = pull_taut(p(0, 5), p(0, 15), &portals);
         assert_eq!(route, [p(0, 5), hub, p(0, 15)]);
+    }
+
+    const ON_TOP: Point = Point::new(30_000, 10_000);
+    const FOOT: Point = Point::new(10_000, 8_000);
+
+    #[test]
+    fn a_walk_that_must_arrive_on_a_level_does_not_arrive_on_another() {
+        let mesh = plaza_and_platform();
+        let under = at(3, p(20_000, 10_000));
+        let at_level = |height, gap| Arrive::Level(ON_TOP, Level { height, gap });
+        // By the plan, from under the platform, it arrives on the plaza.
+        assert_eq!(
+            walks_to(&mesh, under, ON_TOP, Arrive::Around(ON_TOP)),
+            Some(3)
+        );
+        // On the level of the plaza, it does too.
+        assert_eq!(walks_to(&mesh, under, ON_TOP, at_level(0, 2_000)), Some(3));
+        // On the level of the platform it does not: the walk reaches the only
+        // piece with the point on it, which is on the other level, and there is
+        // nowhere to go on to.
+        assert_eq!(walks_to(&mesh, under, ON_TOP, at_level(6_000, 2_000)), None);
+        // Nor 2 m short of it, and not at all with no gap at the rim.
+        assert_eq!(walks_to(&mesh, under, ON_TOP, at_level(2_001, 0)), None);
+        assert_eq!(walks_to(&mesh, under, ON_TOP, at_level(2_000, 0)), None);
+        // But it does with a gap as wide as the platform is high.
+        assert_eq!(
+            walks_to(&mesh, under, ON_TOP, at_level(6_000, 6_000)),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn a_walk_up_the_ramp_arrives_on_the_platform_and_only_there() {
+        let mesh = plaza_and_platform();
+        let strip = at(0, p(5_000, 10_000));
+        let at_level = |height| Arrive::Level(ON_TOP, Level { height, gap: 2_000 });
+        assert_eq!(
+            walks_to(&mesh, strip, ON_TOP, Arrive::Around(ON_TOP)),
+            Some(5)
+        );
+        assert_eq!(walks_to(&mesh, strip, ON_TOP, at_level(6_000)), Some(5));
+        assert_eq!(walks_to(&mesh, strip, ON_TOP, at_level(0)), None);
+        // A point on the ramp itself, halfway up, is on the level of the ramp
+        // there.
+        let halfway = p(15_000, 10_000);
+        let ramp = |height| Arrive::Level(halfway, Level { height, gap: 0 });
+        assert_eq!(walks_to(&mesh, strip, halfway, ramp(3_000)), Some(4));
+        assert_eq!(walks_to(&mesh, strip, halfway, ramp(0)), None);
+    }
+
+    #[test]
+    fn a_level_is_judged_by_the_gap_plus_the_distance_on_the_plan() {
+        assert!(same_level(0, 2_000, 2_000, 0));
+        assert!(!same_level(0, 2_001, 2_000, 0));
+        assert!(same_level(2_001, 0, 2_000, 1));
+        assert!(!same_level(2_002, 0, 2_000, 1));
+        assert!(same_level(6_000, 0, 0, 6_000));
+        // A negative gap is none.
+        assert!(same_level(5, 5, -1, 0));
+        assert!(!same_level(5, 6, -1, 0));
+        assert!(!same_level(5, 6, Coord::MIN, 0));
+        assert!(same_level(5, 6, Coord::MIN, 1));
+        // The extremes do not overflow.
+        assert!(!same_level(Coord::MIN, Coord::MAX, Coord::MAX, 0));
+        assert!(same_level(
+            Coord::MIN,
+            Coord::MAX,
+            Coord::MAX,
+            i64::from(u32::MAX) / 2 + 1
+        ));
+        assert!(same_level(Coord::MIN, Coord::MIN, 0, 0));
+    }
+
+    #[test]
+    fn a_route_records_the_height_of_each_of_its_points() {
+        let mesh = plaza_and_platform();
+        // Straight, on the plaza.
+        let route = mesh
+            .find_path_between(at(1, p(35_000, 2_000)), at(2, p(20_000, 18_000)))
+            .unwrap();
+        assert_eq!(route.points.len(), route.heights.len());
+        assert!(route.heights.iter().all(|&height| height == 0));
+        // Straight, from the strip up the ramp to the platform.
+        let route = mesh
+            .find_path_between(at(0, p(5_000, 10_000)), at(5, ON_TOP))
+            .unwrap();
+        assert_eq!(route.points, [p(5_000, 10_000), ON_TOP]);
+        assert_eq!(route.heights, [0, 6_000]);
+        // Taut: round the foot of the ramp, from the plaza.
+        let route = mesh
+            .find_path_between(at(1, p(35_000, 2_000)), at(5, ON_TOP))
+            .unwrap();
+        assert_eq!(route.points, [p(35_000, 2_000), FOOT, ON_TOP]);
+        assert_eq!(route.corridor, [PolyId(1), PolyId(0), PolyId(4), PolyId(5)]);
+        assert_eq!(route.heights, [0, 0, 6_000]);
+        // A place that is the goal: one point, one height, on the polygon asked.
+        let route = mesh
+            .find_path_between(at(5, ON_TOP), at(5, ON_TOP))
+            .unwrap();
+        assert_eq!(route.points, [ON_TOP]);
+        assert_eq!(route.heights, [6_000]);
+        let route = mesh
+            .find_path_between(at(3, ON_TOP), at(3, ON_TOP))
+            .unwrap();
+        assert_eq!(route.heights, [0]);
+    }
+
+    #[test]
+    fn a_route_on_a_mesh_without_heights_has_none() {
+        let mesh = square_with(&[]);
+        let route = mesh
+            .find_path(p(1_000, 1_000), p(19_000, 15_000), 0)
+            .unwrap();
+        assert!(route.heights.is_empty());
+        let route = mesh.find_path(p(1_000, 1_000), p(1_000, 1_000), 0).unwrap();
+        assert_eq!(route.points.len(), 1);
+        assert!(route.heights.is_empty());
+    }
+
+    #[test]
+    fn a_shortened_route_reads_each_height_from_the_piece_it_arrived_on() {
+        // A block of ordinary ground to avoid does not move the foot of the
+        // ramp: laid on the plaza south of the route, it is a leg that is
+        // walked again, and the heights are the same as before.
+        let mut mesh = plaza_and_platform();
+        let (start, goal) = (at(1, p(35_000, 2_000)), at(5, ON_TOP));
+        let before = mesh.find_path_between(start, goal).unwrap();
+        let area = [
+            p(30_000, 0),
+            p(34_000, 0),
+            p(34_000, 1_000),
+            p(30_000, 1_000),
+        ];
+        mesh.add_obstacle(&area, ObstacleKind::Costly(2_000))
+            .unwrap();
+        let after = mesh.find_path_between(start, goal).unwrap();
+        assert_eq!(after.points.len(), after.heights.len());
+        assert_eq!(after.heights.first(), Some(&0));
+        assert_eq!(after.heights.last(), Some(&6_000));
+        assert!(after.heights.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert_eq!(before.heights, [0, 0, 6_000]);
     }
 }

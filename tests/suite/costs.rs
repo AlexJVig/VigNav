@@ -1393,6 +1393,7 @@ fn routes_are_the_same_from_a_mesh_built_twice_and_from_one_moved() {
         found.map(|path| Path {
             points: path.points.iter().map(shifted).collect(),
             corridor: path.corridor,
+            heights: Vec::new(),
         })
     };
 

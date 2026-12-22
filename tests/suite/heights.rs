@@ -33,7 +33,7 @@ fn mesh_in_mm(polygons: &[&[(i32, i32, i32)]]) -> NavMesh {
 /// - 2 is a pentagon, and shares a slanted edge with 3;
 /// - 3 starts with three corners in a line, so the first triangle of its fan
 ///   has no area, and shares both halves of that line with 4.
-fn hand_made() -> NavMesh {
+pub(super) fn hand_made() -> NavMesh {
     mesh_in_mm(&[
         &[
             (0, 0, 0),
@@ -837,6 +837,7 @@ fn the_flyover_and_the_platform_are_built_as_described() {
 
 #[test]
 fn block_maps_have_two_storeys_over_each_other() {
+    let mut sides = 0;
     for seed in 1..=20 {
         let map = BlockMap::new(seed);
         let mesh = &map.mesh;
@@ -873,6 +874,31 @@ fn block_maps_have_two_storeys_over_each_other() {
         }
         assert_eq!(seen, map.ramps());
         assert_eq!(map.landings().len(), map.ramps().len());
+        // The cells beside a ramp, to the left and to the right of the way it
+        // climbs, hold nothing: a wall at the side of a ramp is a cell thick.
+        // A ramp at the edge of the grid has no cell on that side.
+        for &(col, row) in map.beside_ramps() {
+            assert!(
+                map.ground(col, row).is_none()
+                    && map.deck(col, row).is_none()
+                    && map.ramp(col, row).is_none(),
+                "seed {seed}: ({col}, {row}) is beside a ramp"
+            );
+        }
+        sides += map.beside_ramps().len();
+    }
+    // Most ramps have both of their sides on the grid.
+    assert!(sides > 100, "{sides} cells beside ramps");
+}
+
+#[test]
+fn block_maps_have_no_wall_without_thickness_between_surfaces_at_about_one_height() {
+    // Two polygons on the two sides of an edge of a cell that do not join, and
+    // are within 2 m of each other in height somewhere along it, make a wall
+    // with no thickness that a route can turn round in one point.
+    for seed in 1..=200 {
+        let map = BlockMap::new(seed);
+        assert_eq!(map.walls_without_thickness(2_000), [], "seed {seed}");
     }
 }
 

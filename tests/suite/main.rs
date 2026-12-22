@@ -22,6 +22,7 @@ mod generation;
 mod groups;
 mod heights;
 mod homing;
+mod levels;
 mod lookup;
 mod motion;
 mod obstacles;

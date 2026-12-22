@@ -211,6 +211,9 @@
 //! where the plain lookups take the lowest id. [`NavMesh::spots_round_at`]
 //! takes the spots round a centre, a place found by height with
 //! [`NavMesh::nearest_reachable_at`], and they follow the centre's surface.
+//! A route on such a mesh records the height of each of its points
+//! ([`Path::heights`]), and a [`Follow`] made from it sees, passes and arrives
+//! at a point only on that point's level ([`FollowSettings::level_gap`]).
 //!
 //! One route is for units that walk on one mesh. A group of more than one class
 //! of unit, each class on its own mesh, is sent with

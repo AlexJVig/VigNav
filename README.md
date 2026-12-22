@@ -35,7 +35,8 @@ file formats with it.
   its own `Location` with it (see One point, two polygons under Limits).
   `find_path_toward` routes as near to the goal as the start can get when the
   goal itself is out of reach. A route pays the cost of the ground it crosses
-  (see Obstacles).
+  (see Obstacles). On a mesh with heights, a route also records the height of
+  each of its points: `Path::heights`.
 - **See.** `line_of_sight` tells whether a unit can walk straight from one
   point to another.
 - **Corners.** `wall_corners` takes a route and says, for each of its points
@@ -55,7 +56,10 @@ file formats with it.
   stalled or left the route, or when the route is shown to be cut: a unit that
   cannot see the corner it steers for, and finds by straight walks that no way
   leads to it and that some way is cut, needs a new route at its next sight
-  check. `cast`, `move_along` and `walls_near` are the queries behind them.
+  check. On a mesh with heights, a follower made from a route that records
+  heights counts a point as seen, passed or arrived at only on that point's
+  level (`level_gap`, 2 m). `cast`, `move_along` and `walls_near` are the
+  queries behind them.
 - **Steer.** `Crowd` runs many units at once, each along its own route. Each
   tick every unit chooses a velocity among its neighbours and the walls near
   it (`avoid::choose`, sampled velocity obstacles), steps, and is pushed off
@@ -338,6 +342,31 @@ assert_eq!(follow.status(), Status::Arrived);
   pieces of ground gives up, and counts as one that arrives: a route is not
   called cut for what no walk could see. Steering is the same with or without
   the test; it only adds the one `NeedsRoute`.
+- **Levels.** On a mesh with heights, `Path::heights` holds the height of the
+  ground at each point of a route, on the surface the route is on there. On a
+  mesh with none it is empty. `Follow::new(path)` keeps the heights of the
+  path. `Follow::through(points)` has none, and `Follow::through_at(points,
+  heights)` takes them for a route from another planner. `new` and
+  `through_at` panic if the heights are not one for each point, or none. Two
+  places are on different levels when their heights differ by more than
+  `FollowSettings::level_gap` (2 m by default, and a negative value is taken
+  as 0) plus their distance on the plan. A follower that has heights, on a
+  mesh that has them, sees a point only by a straight walk that arrives on the
+  point's level, and a walk that reaches the surface under or over the point
+  goes on. It passes a corner only on the corner's level, and arrives at the
+  goal only on the goal's level, as well as near it. The walks that test a cut
+  route arrive on the level of each point too. How near the unit is to its
+  route (`lost_reach`), its progress (`stall_progress`) and where it steers
+  (`want`) are still judged by the plan. A route with no heights, or a mesh
+  with none, is judged by the plan as it always was. A follower judges and does
+  not move the unit. A `Mover` goes over the links of the polygon it is on, so
+  a unit that comes to a corner that several surfaces share on the wrong one
+  stays on it. The foot of a ramp that lies flush against the plaza beside it,
+  with a wall of no thickness between, is such a corner (see One point, two
+  polygons under Limits). A unit that comes to it on the plaza goes on under
+  the platform, and a follower with heights does not say `Arrived` under its
+  goal there. It says `Stalled`. A mesh shrunk by the radius of its unit has
+  no such wall.
 - **Cost.** Each call is cheap enough for every unit on every tick: see the
   timing example.
 
@@ -506,9 +535,10 @@ the units are visited, 1 and 7:
   `for_radius(500)` is the default, so is any radius below 500, and
   `for_radius(3500)` gives 3500 mm, 700 mm, 42 000 mm and 2100 mm. Everything
   else is the default's: `reach` (8 m), `wall_reach` (6 m), `home_quiet_reach`
-  (4 m) and `follow.stall_progress` (500 mm), which are distances too, and
-  every count, time, `stiffness` and the whole of `avoid` (`avoid.comfort`,
-  whose default is 0, stays 0).
+  (4 m), `follow.stall_progress` (500 mm) and `follow.level_gap` (2 m), which
+  are distances too (`follow.level_gap` is a height between surfaces, not the
+  size of a unit), and every count, time, `stiffness` and the whole of `avoid`
+  (`avoid.comfort`, whose default is 0, stays 0).
 
   The other four are left alone because scaling them too was measured and made
   things worse. On the generated towns of the tests (60 units of 2 m and 3.5 m
@@ -803,8 +833,17 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   `find_path_toward`) still take the lowest id where one surface passes over
   another. To route to a surface, find each end with `nearest_at` or
   `nearest_reachable_at` and route between the two places with
-  `find_path_between`. Obstacles, the followers of routes and crowds still
-  judge by the plan, and an obstacle cuts every surface it lies over.
+  `find_path_between`. A route on a mesh with heights records the height of
+  each of its points, and a follower made from it with `Follow::new` keeps its
+  level: it sees, passes and arrives at a point only on that point's level
+  (see Levels under Moving units). A route followed with `Follow::through`
+  has no heights and is judged by the plan, and can be reported arrived on the
+  surface under or over its goal. So are the routes of the members of a group,
+  which a crowd makes with `Follow::through`. (`set_member_route` takes a
+  `Path` and keeps its heights.) Obstacles and crowds still judge by the plan,
+  and an obstacle cuts every surface it lies over. A follower cannot put a unit
+  on another surface: a unit that comes to a corner several surfaces share on
+  the wrong one goes on over that surface and is stalled under its goal.
   `nearest_at` limits the distance on the plan, and the height chooses among
   what is within it. It judges each piece of ground at its point nearest on
   the plan, not at its best point, so on a ramp a place further up can suit the
@@ -818,7 +857,12 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   first leg can be one the unit cannot walk: it gets nowhere and reports
   `Stalled`. Plan a unit's route from its own `Location` with
   `find_path_between`, and for a goal it may not reach, find the point with
-  `nearest_reachable` first. A `Location` does not tell two sides apart inside
+  `nearest_reachable` first. A wall with no thickness is the same case. Where
+  two surfaces lie on two sides of one line and do not join, as a ramp does
+  that lies flush against the ground beside it, a route can turn round the tip
+  of the wall in one point. A unit that comes to the point on a polygon that
+  does not join the next leg cannot go on. A mesh shrunk by the radius of its
+  unit has no such wall. A `Location` does not tell two sides apart inside
   one polygon. Where two obstacles on one polygon meet at a point, the point
   reads as one side of them only: a unit that a game places exactly on it is
   taken to be on that side, whichever side the game meant. Nothing passes
@@ -1211,7 +1255,7 @@ The suite lives in `tests/suite/`, one module per flow:
 | `build` | Both ways of building a mesh, and every way they refuse bad input |
 | `generation` | Meshes built from terrain: clearance, cut corners, gaps, steep ground, footprints, pockets |
 | `lookup` | `locate`, `nearest` and `contains` |
-| `heights` | Heights on a mesh: `height_at` at corners, along shared edges and inside flat polygons, checked against a plane; no change when obstacles are laid or lifted; linking by height; and block maps of two storeys that join only at ramps. Lookups by height (`locate_at`, `nearest_at`, `nearest_reachable_at`, `spots_round_at`): each height of a flyover and a platform gets its own surface, with the polygons numbered either way round, ties to the lowest id, a deck beside the point taken only within reach on the plan; on block maps, `locate_at` against `locate_all` and `height_at`, and `nearest_at` and `nearest_reachable_at` against a search of every polygon (no obstacles) and against sampled places (obstacles of three kinds laid); a height beyond the limit and the largest distances, with no overflow; on meshes with no heights, the same answers as the plain lookups, for random points, heights, reaches, counts and spacings; and groups stood on a platform or a deck by the height of their centre |
+| `heights` | Heights on a mesh: `height_at` at corners, along shared edges and inside flat polygons, checked against a plane; no change when obstacles are laid or lifted; linking by height; and block maps of two storeys that join only at ramps, with nothing in the two cells at the sides of a ramp and no two surfaces within 2 m of one height that lie on two sides of an edge of a cell and do not join. Lookups by height (`locate_at`, `nearest_at`, `nearest_reachable_at`, `spots_round_at`): each height of a flyover and a platform gets its own surface, with the polygons numbered either way round, ties to the lowest id, a deck beside the point taken only within reach on the plan; on block maps, `locate_at` against `locate_all` and `height_at`, and `nearest_at` and `nearest_reachable_at` against a search of every polygon (no obstacles) and against sampled places (obstacles of three kinds laid); a height beyond the limit and the largest distances, with no overflow; on meshes with no heights, the same answers as the plain lookups, for random points, heights, reaches, counts and spacings; and groups stood on a platform or a deck by the height of their centre |
 | `paths` | Routes with known answers, on hand-made meshes and maps drawn as text |
 | `obstacles` | Laying, lifting and routing round obstacles of both kinds |
 | `costs` | Cost areas: read back with `cost_at`; the largest cost where they overlap, in either order; `Avoid` and `Blocked` laid over them; lifting and changing them; an area that sticks out past the walls; costs below 1000 refused; a corridor they do not cut; random maps and which places connect. Routes that pay the cost: round a dear area and straight over a cheap one, and where the two cost the same; a goal or a start inside an area, and a start that leaves it by a corner; a strip with no way round; the largest cost where areas overlap; `Avoid` laid over an area; the same routes from a mesh built twice and from one moved; random maps with all three kinds of obstacle; and the price of routes on random cell maps against the cheapest route over the cells of a grid |
@@ -1223,6 +1267,7 @@ The suite lives in `tests/suite/`, one module per flow:
 | `avoidance` | Crowds: units passing head on, a gap one unit wide, eight swapping places, heavy against light, a unit at rest that gives way and one that holds its place, a goal that touches a unit at rest, separation, a wall laid in front of a unit, and routes given in a different order. Waiting (`wait_ticks`): a block of 24 units at a gap one unit wide, three of which report `Stalled` with no wait and none with it; two columns that meet head on in a lane one unit wide, which still report, the fronts at the same tick as with no wait and every unit within `wait_ticks + stall_ticks` of its last progress; a unit behind a unit at rest, which reports at the same tick; a queue pressed against a dead end, where the units report at the ticks worked out by hand, the longest wait being exactly `wait_ticks`; units added in other orders, which make the same run where the ids cannot matter, with a sight check and a wall fetch on every tick (an id staggers both: see Crowds) and no two units at one distance from another; and a wait of 0, which is the default and the run of the default settings. `CrowdSettings::for_radius`: the default for 500 and for any radius below it (zero and negative included), the four distances it scales (`follow.corner_reach`, `follow.lost_reach`, `follow.arrive_reach` and `home_reach`) each times the radius over 500 for 2000 and 3500, compared whole against settings made by hand, rounded down for 753, 999 and 501, the other four distances (`reach`, `wall_reach`, `home_quiet_reach` and `follow.stall_progress`) and every other field left as the default has them, the biggest radius without overflow (and a crowd that runs with it), and the order of the distances kept, none falling, over a sweep of radii |
 | `random` | Random maps, checked against independent searches, units that follow routes across them, units put out of sight of their corner, and crowds and groups that cross open ground and mazes, with and without sending a stalled unit again |
 | `homing` | A unit going home: its home from where it starts, from a route's end, from `place` and with none while it is on a route; a unit pushed aside that waits for quiet and goes back; one that never gets quiet; no event while it goes; no sight of home; a crowd passing; members after their group is gone; giving up and taking its place; and two runs the same |
+| `levels` | Routes that record heights and followers that keep their level. The platform, with a ramp 2 m wide in a gap of 4 m and a wall a metre thick at each side of it, as a mesh shrunk by the radius of its unit has: the route `[(35 m, 2 m), (10 m, 8 m), (10 m, 9 m), (30 m, 10 m)]` over polygons 1, 0, 4 and 5, heights 0, 0, 0 and 6 m; `Follow::new` of it, which comes within a metre of the foot of the ramp and arrives on the platform, with a level gap of 2 m, 0 and below 0; and the same points followed with `Follow::through`, which arrive on the platform too. The same platform with its ramp flush against the plaza, a wall of no thickness (the limit under One point, two polygons): `Follow::through` ends `Arrived` under the platform on tick 50; `Follow::new` does not say `Arrived` there and ends `Stalled`, because the mover reaches the end of the wall on polygon 1, which does not join the ramp; and the unit put on polygon 0 there climbs and arrives on the platform. On block maps of seeds 1 to 20 (30 routes a seed between cell centres, on the ground and on decks): all 600 routes followed with `Follow::new` arrive on the level of their goal, where one of 600 followed with `Follow::through` arrives under its goal. Heights of every route on a flyover, a platform, the hand-made mesh of `heights` and block maps, with and without obstacles of all three kinds: one for each point, the first and last read at the start and goal, each point on a polygon of its corridor in order with its height to 1 mm, and a route that passes `check_path` (`check_route` with obstacles); none on a mesh with no heights. Routes that do not move: the same `points` and `corridor` on block maps built with and without heights, with the same obstacles. A goal on `Avoid` ground over a deck stays on the deck. `through_at` and `new` the same tick for tick, and the panics for the wrong number of heights; the gap (10 m takes the plaza for the platform's level, and the run is the plan-only run tick for tick; 0 and below 0 the same; on a flush ramp 10 m says `Arrived` under the goal and 5 m does not); `for_radius` and the default of 2 m; heights on a mesh with none ignored; and a route cut on a deck found as it is on one surface. Unit tests of the walk that arrives on a level are in `src/path.rs` and of the walks that test a cut route in `src/cut.rs`. |
 | `groups` | Spots round a goal on open ground, in corners, round walls, on islands, in blocked and avoided ground; `assign` against hand-worked answers and brute force, with no two walks crossing; eight units through a gap with one slower than the rest; two groups crossing; members leaving by `set_route`, `stop`, `remove` and a new group; `spot` and `set_member_route`; `disband`; calls that cannot be made; and the order of calls. A group of two classes on two meshes of one hall, where a fence blocks the small class only: with one route for both classes (`move_group`) the small members report and do not arrive, and with a route for each layer (`move_group_by_layer`) every member arrives and the group says so once, after the last of either class; the speed of the slowest member of either class; a member whose layer has no route, a layer named twice and a layer that no member walks on; one layer and one route run tick for tick as `move_group` runs them; and a member whose layer is not among the meshes. Swapping spots (`spot_swap_after`): a pocket of nine units 1 m across on open ground, on spots 1100 mm apart, where the member for the middle spot finds it closed in by the eight others, which have arrived: it swaps with the mate whose spot is nearest, at the tick worked out by hand from where the two stand, and the group arrives, once, after it, 129 ticks before it does with swaps off; a pocket where the mates are too heavy to push, where a member that cannot swap reports `Stalled` and one that swaps in the tick it would report does not; a mate of another layer, which is never the partner, with every layer holding its own spots on every tick; a unit of no group in the way, which is left as it is; units sent alone, which run tick for tick as with the setting off; the same pocket with the units added the other way round; and a lattice of 5 by 5 where a member swaps twice and each swap brings the two nearer |
 | `town` | Towns generated from a seed (blocks and streets, open squares, lots joined across a street, dead ends, props on the small units' mesh only): the same town twice and different towns for different seeds, a way across for both classes of unit, and each town as generated. One order of 60 units of two classes across each town (one group of both classes with a route for each layer, 5000 ticks, the crowd with the settings of `CrowdSettings::for_radius(3500)`, waiting up to 300 ticks, `wait_ticks`, and swapping spots after 20 ticks, `spot_swap_after`), with no new routes and with a new route for each unit that reports `Stalled` or `NeedsRoute`: the units that arrive, the new routes given, the units that report in the first 300 ticks, the units still moving at the end, and the members that first head for the start of their layer's route; and no unit off its mesh |
 | `determinism` | Recorded fingerprints of routes, of routes over cost areas, of generated meshes, of movement, of followers and a crowd on cost areas, of steering, of groups and of a town order, which must match on every platform |

@@ -808,6 +808,7 @@ fn a_unit_waits_at_most_the_wait_behind_a_unit_that_is_on_its_way() {
             let far = Path {
                 points: vec![start, p(40_000, 1500)],
                 corridor: Vec::new(),
+                heights: Vec::new(),
             };
             assert!(run.give(unit, far));
         }
