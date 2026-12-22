@@ -3,6 +3,7 @@
 //! route is a desync.
 
 use super::support::*;
+use super::town_map::{Order, Town};
 
 /// The fingerprint of the routes below. CI runs this on Linux, macOS and
 /// Windows, so a platform that computes anything differently fails here.
@@ -898,4 +899,80 @@ fn the_same_followers_on_cost_areas_built_twice_run_the_same() {
         cost_motion_answers(p(0, 0)).0,
         cost_motion_answers(p(0, 0)).0
     );
+}
+
+// ---------------------------------------------------------------- the town
+
+/// The order of 60 units of two classes across town 1 (see `town_map`), with a
+/// new route for each unit that reports `Stalled` or `NeedsRoute`, run for
+/// `ticks` ticks, as the numbers it is made of: every tick, every unit's
+/// place, velocity, heading, speed and status and every event, as for any
+/// crowd, and the number of new routes given in the tick. The town and the
+/// order are made afresh, with their meshes, for each call.
+fn town_answers(ticks: u32) -> (Answers, [usize; 6]) {
+    let mut answers = Answers::default();
+    // How many of each kind of event there were, as in `steering_answers`
+    // (corners, arrivals, stalls, calls for a new route, groups that arrived),
+    // and then the new routes given.
+    let mut counts = [0; 6];
+    let town = Town::new(1);
+    let mut order = Order::new(&town);
+    let mut events = Vec::new();
+    for _ in 0..ticks {
+        order.crowd.tick(&[&town.small, &town.large], &mut events);
+        record_crowd(&mut answers, &order.crowd, &events);
+        for &event in &events {
+            counts[match event {
+                Event::Corner { .. } => 0,
+                Event::Arrived(_) => 1,
+                Event::Stalled(_) => 2,
+                Event::NeedsRoute(_) => 3,
+                Event::GroupArrived(_) => 4,
+            }] += 1;
+        }
+        let given = order.reroute(&town, &events);
+        answers.plain.push(given as i64);
+        counts[5] += given;
+    }
+    (answers, counts)
+}
+
+/// The fingerprint of the town order above, run for 5000 ticks. Like the
+/// others, it must come out the same on every platform and changes only when
+/// the order is meant to go differently: any change of the crowd, of a group,
+/// of a route or of the generated meshes changes it. The stages of Milestone 7
+/// each name it in their commit message when they move it.
+const RECORDED_TOWN: u64 = 0x6327_2f85_f735_36fd;
+
+#[test]
+fn the_town_order_matches_the_recorded_fingerprint() {
+    let (answers, counts) = town_answers(5000);
+    // FNV-1a over every number of every answer.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |value: i64| {
+        for byte in value.to_le_bytes() {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    answers.plain.iter().for_each(|&n| mix(n));
+    answers.points.iter().for_each(|q| {
+        mix(q.x.into());
+        mix(q.y.into());
+    });
+    // The order must make the answers worth fingerprinting: 60 units on the
+    // move for 5000 ticks, most of them arriving, and routes given again.
+    assert!(answers.plain.len() > 1_000_000, "{}", answers.plain.len());
+    assert!(
+        counts[0] > 500 && counts[1] > 30 && counts[5] > 100,
+        "{counts:?}"
+    );
+    assert_eq!(
+        hash, RECORDED_TOWN,
+        "the town order changed; if that is intended, set RECORDED_TOWN to {hash:#018x}"
+    );
+}
+
+#[test]
+fn the_same_town_order_built_twice_runs_the_same() {
+    assert_eq!(town_answers(500), town_answers(500));
 }

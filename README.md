@@ -877,7 +877,8 @@ The suite lives in `tests/suite/`, one module per flow:
 | `random` | Random maps, checked against independent searches, units that follow routes across them, units put out of sight of their corner, and crowds and groups that cross open ground and mazes, with and without sending a stalled unit again |
 | `homing` | A unit going home: its home from where it starts, from a route's end, from `place` and with none while it is on a route; a unit pushed aside that waits for quiet and goes back; one that never gets quiet; no event while it goes; no sight of home; a crowd passing; members after their group is gone; giving up and taking its place; and two runs the same |
 | `groups` | Spots round a goal on open ground, in corners, round walls, on islands, in blocked and avoided ground; `assign` against hand-worked answers and brute force, with no two walks crossing; eight units through a gap with one slower than the rest; two groups crossing; members leaving by `set_route`, `stop`, `remove` and a new group; `spot` and `set_member_route`; `disband`; calls that cannot be made; and the order of calls |
-| `determinism` | Recorded fingerprints of routes, of routes over cost areas, of generated meshes, of movement, of followers and a crowd on cost areas, of steering and of groups, which must match on every platform |
+| `town` | Towns generated from a seed (blocks and streets, open squares, lots joined across a street, dead ends, props on the small units' mesh only): the same town twice and different towns for different seeds, a way across for both classes of unit, and each town as generated. One order of 60 units of two classes across each town (one group a class, 5000 ticks), with no new routes and with a new route for each unit that reports `Stalled` or `NeedsRoute`: the units that arrive, the new routes given, the units that report in the first 300 ticks, the units still moving at the end, and the members that first head for the start of their group's route; and no unit off its mesh |
+| `determinism` | Recorded fingerprints of routes, of routes over cost areas, of generated meshes, of movement, of followers and a crowd on cost areas, of steering, of groups and of a town order, which must match on every platform |
 
 Swapping homes is tested in `src/crowd.rs`, on lattices of units built by
 hand, with one unit put outside the lattice: a game cannot do that without
@@ -924,7 +925,9 @@ its spot), up to five times, and times that apart from the tick. It counts
 allocations too: in these runs a tick of a crowd allocates nothing after the
 tenth tick, when its buffers have grown, but for a unit's first fetch of its
 walls, which allocates the list once: in the 500 standing still, four units
-that went home do it.
+that went home do it. A last line runs the order of the `town` tests on town 1:
+60 units of two classes sent across a generated town as a group for each class,
+each unit that reports given a new route to its spot every time, with no limit.
 
 ## License
 

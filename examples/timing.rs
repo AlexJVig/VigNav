@@ -25,6 +25,10 @@ use vignav::{
     Layer, Location, Mover, NavMesh, ObstacleKind, Path, Point, Status, Terrain, assign,
 };
 
+// The town and the order of the last crowd line are the ones the tests use.
+#[path = "../tests/suite/town_map.rs"]
+mod town_map;
+
 /// How many times the program has asked for memory.
 static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
 
@@ -554,6 +558,14 @@ fn main() {
         100,
         &mut rng,
     );
+
+    // (e) 60 units of two classes across a generated town, on two meshes,
+    // sent as one group for each class: the order of the town tests, on town 1.
+    town_run(
+        "(e) 60 units of two classes across a town, 5000 ticks",
+        1,
+        5000,
+    );
 }
 
 /// Runs a crowd of units, each at a place and on a route if it has one, for
@@ -776,4 +788,58 @@ fn group_run(
             worst_routing
         );
     }
+}
+
+/// Runs the order of the town tests across the town that `seed` makes, for
+/// `ticks` ticks, and prints how long a tick took, what it allocated, how many
+/// units arrived and how many new routes were given. As a game does, a unit
+/// that reports `Stalled` or `NeedsRoute` is given a route from its own place
+/// to its spot, which is timed apart from the tick.
+fn town_run(label: &str, seed: u64, ticks: u64) {
+    let town = town_map::Town::new(seed);
+    let mut order = town_map::Order::new(&town);
+    let meshes = [&town.small, &town.large];
+    let units = order.units.len();
+    let (mut new_routes, mut routing, mut worst_routing) = (0, 0.0_f64, 0.0_f64);
+    let mut events = Vec::with_capacity(8192);
+    let mut times = Vec::with_capacity(ticks as usize);
+    let mut arrived = vec![false; units];
+    let (mut allocated, mut worst_allocated) = (0, 0);
+    for tick in 0..ticks {
+        let before = ALLOCATIONS.load(Ordering::Relaxed);
+        let began = Instant::now();
+        order.crowd.tick(&meshes, &mut events);
+        times.push(began.elapsed().as_secs_f64() * 1e3);
+        let made = ALLOCATIONS.load(Ordering::Relaxed) - before;
+        if tick >= 10 {
+            allocated += made;
+            worst_allocated = worst_allocated.max(made);
+        }
+        for event in &events {
+            if let Event::Arrived(id) = *event {
+                arrived[id.index() as usize] = true;
+            }
+        }
+
+        let began = Instant::now();
+        new_routes += order.reroute(&town, &events);
+        let spent = began.elapsed().as_secs_f64() * 1e3;
+        routing += spent;
+        worst_routing = worst_routing.max(spent);
+    }
+    times.sort_by(f64::total_cmp);
+    let at = |q: usize| times[(times.len() * q / 100).min(times.len() - 1)];
+    println!(
+        "{label}: median tick {:.2} ms, 95th percentile {:.2} ms, worst {:.2} ms; {} of {units} arrived; {:.2} allocations a tick after the tenth (at most {worst_allocated})",
+        at(50),
+        at(95),
+        times[times.len() - 1],
+        arrived.iter().filter(|&&yes| yes).count(),
+        allocated as f64 / (ticks - 10) as f64
+    );
+    println!(
+        "    and {new_routes} new routes, {:.3} ms a tick on average, worst {:.2} ms",
+        routing / ticks as f64,
+        worst_routing
+    );
 }

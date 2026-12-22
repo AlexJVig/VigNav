@@ -6,6 +6,9 @@
 //! `support` holds what the tests share: the L-shaped mesh, maps drawn as
 //! text ([`support::Map::drawn`]), random maps, and `check_path`, which
 //! every route should be put through whatever else a test asserts.
+//!
+//! `town_map` makes a town from a seed and an order of 60 units across it. It
+//! stands apart from `support`, because the timing example includes it too.
 
 mod avoidance;
 mod build;
@@ -24,3 +27,5 @@ mod paths;
 mod random;
 mod sight;
 mod support;
+mod town;
+mod town_map;
