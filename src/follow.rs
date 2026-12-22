@@ -494,6 +494,15 @@ impl Follow {
         self.status
     }
 
+    /// How many ticks, not counting those spent waiting (see
+    /// [`update_held`](Follow::update_held)), have gone since the distance left
+    /// last fell by `stall_progress`: the count that `stall_ticks` is the limit
+    /// of. A crowd reads it to tell how long a member has been getting
+    /// nowhere.
+    pub(crate) fn idle(&self) -> u32 {
+        self.idle
+    }
+
     fn finish(&mut self, status: Status) -> Status {
         self.status = status;
         status

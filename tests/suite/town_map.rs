@@ -42,6 +42,12 @@ const GOAL_PLACE: Cells = (COLS - 16, ROWS - 12, COLS - 2, ROWS - 2);
 /// the units queue in streets and at doors; the other crowd tests and the
 /// timing example's crowds leave it off.
 const WAIT_TICKS: u32 = 300;
+/// How long, in ticks, a member of the order may get no nearer its spot before
+/// it swaps spots with a mate that has arrived (`CrowdSettings::spot_swap_after`):
+/// a second at 20 ticks a second, as `home_swap_after`. The order has it on
+/// because the last members, and the large ones, cannot get between the mates
+/// that stand on the spots 8 m apart round the goal.
+const SPOT_SWAP_AFTER: u32 = 20;
 /// The units: 10 to a row, 6 rows, 5 m apart.
 pub const UNITS: usize = 60;
 const ROW_OF: usize = 10;
@@ -470,7 +476,9 @@ impl Town {
 /// second and braking by 9, at 20 ticks a second. The meshes of a crowd are
 /// `[&town.small, &town.large]`. The crowd has the default settings, with
 /// `wait_ticks` 300: a unit held up by a unit ahead that is on its way waits up
-/// to 300 ticks without a stall counting.
+/// to 300 ticks without a stall counting; and `spot_swap_after` 20: a member
+/// that gets no nearer its spot for 20 ticks swaps spots with a mate that has
+/// arrived.
 pub struct Order {
     /// The crowd, with the group sent.
     pub crowd: Crowd,
@@ -488,7 +496,8 @@ pub struct Order {
 
 impl Order {
     /// Adds the 60 units to a crowd of default settings, with `wait_ticks` at
-    /// 300, at `nearest` their places in the grid, makes 60 spots 8 m apart
+    /// 300 and `spot_swap_after` at 20, at `nearest` their places in the grid,
+    /// makes 60 spots 8 m apart
     /// round the goal on the large mesh with `spots_round`, shares them out
     /// with `assign` (a small unit's spot is moved onto the small mesh with
     /// `nearest`), and sends one group of all 60 with `move_group_by_layer`: a
@@ -503,6 +512,7 @@ impl Order {
         let meshes = [&town.small, &town.large];
         let mut crowd = Crowd::new(CrowdSettings {
             wait_ticks: WAIT_TICKS,
+            spot_swap_after: SPOT_SWAP_AFTER,
             ..CrowdSettings::default()
         });
         let (mut units, mut layers) = (Vec::new(), Vec::new());

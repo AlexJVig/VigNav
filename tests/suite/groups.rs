@@ -1641,3 +1641,610 @@ fn a_member_whose_layer_is_not_in_the_meshes_is_a_mistake_in_a_call_with_one_rou
     let spots = hall.spots.clone();
     hall.crowd.move_group(&[&hall.small], &ids, route, &spots);
 }
+
+// ------------------------------------------------------ swapping spots
+//
+// A pocket: units 1 m across (500 mm in radius) on open ground 40 by 20 m,
+// sent as one group to the spots of a square lattice 1100 mm apart, so that
+// two units on neighbouring spots have 100 mm between them and no unit can
+// pass between them. In the lattice of 3 by 3, eight of them (units 1 to 8)
+// start on their spots, row by row from below, round the middle one:
+//
+//   6 7 8
+//   4 . 5      the middle spot, (20000, 10000), is unit 0's
+//   1 2 3
+//
+// and unit 0 starts 6 m below the middle, at (20000, 4000), and walks up to it.
+// The others arrive in the first tick (`corner_reach` is 3500, so that they pass
+// the corner of the route, which is the middle, from where they stand), and unit
+// 0 finds the middle closed in by them.
+
+/// The middle of the pocket: unit 0's spot.
+const HEART: Point = Point::new(20_000, 10_000);
+
+/// The spots of a lattice of `2n + 1` across, as `(x, y)` steps of 1100 from
+/// `HEART`: the middle's first, and then the others, row by row from below.
+fn places(n: i32) -> Vec<(i32, i32)> {
+    let mut all = vec![(0, 0)];
+    for y in -n..=n {
+        for x in -n..=n {
+            if x != 0 || y != 0 {
+                all.push((x, y));
+            }
+        }
+    }
+    all
+}
+
+/// A change of a unit's spot: the unit (by its place in `places`), the tick and
+/// its new spot.
+type Change = (usize, u64, Point);
+
+/// The pocket, with its group not yet sent.
+struct Pocket {
+    mesh: NavMesh,
+    crowd: Crowd,
+    /// Unit 0 first, then the others, in the order of `places`.
+    ids: Vec<AgentId>,
+    /// The spot of each, in the same order.
+    spots: Vec<Location>,
+    /// Where each unit starts: its spot, but for unit 0, which starts below.
+    starts: Vec<Point>,
+    /// The layer of each unit.
+    layers: Vec<u16>,
+}
+
+impl Pocket {
+    /// The pocket of `2n + 1` across, with `spot_swap_after` as given, unit
+    /// `k` of `places(n)` on layer `layer_of(k)` and of weight `weight_of(k)`.
+    /// The units are added in that order, or in the opposite one if
+    /// `reversed`: then unit `k` has the id of the one `8 - k` places on.
+    fn build(
+        n: i32,
+        spot_swap_after: u32,
+        layer_of: impl Fn(usize) -> u16,
+        weight_of: impl Fn(usize) -> u16,
+        reversed: bool,
+    ) -> Self {
+        let mesh = Map::open(40, 20)
+            .terrain()
+            .generate(&Layer::new(500, 250))
+            .unwrap();
+        let mut settings = CrowdSettings {
+            spot_swap_after,
+            ..CrowdSettings::default()
+        };
+        settings.follow.corner_reach = 3500;
+        let mut crowd = Crowd::new(settings);
+        let all = places(n);
+        let spots: Vec<Location> = all
+            .iter()
+            .map(|&(x, y)| standing(&mesh, p(HEART.x + 1100 * x, HEART.y + 1100 * y)))
+            .collect();
+        let starts: Vec<Point> = (0..all.len())
+            .map(|k| {
+                if k == 0 {
+                    p(20_000, 4000)
+                } else {
+                    spots[k].point
+                }
+            })
+            .collect();
+        let mut order: Vec<usize> = (0..all.len()).collect();
+        if reversed {
+            order.reverse();
+        }
+        let mut ids = vec![None; all.len()];
+        for k in order {
+            let spec = AgentSpec {
+                layer: layer_of(k),
+                limits: typical_limits(),
+                weight: weight_of(k),
+            };
+            ids[k] = Some(crowd.add(spec, standing(&mesh, starts[k]), Angle::ZERO));
+        }
+        let ids = ids.into_iter().map(Option::unwrap).collect();
+        let layers = (0..all.len()).map(&layer_of).collect();
+        Self {
+            mesh,
+            crowd,
+            ids,
+            spots,
+            starts,
+            layers,
+        }
+    }
+
+    /// The pocket of 3 by 3, all of weight 1, added in order.
+    fn new(spot_swap_after: u32, layer_of: impl Fn(usize) -> u16) -> Self {
+        Self::build(1, spot_swap_after, layer_of, |_| 1, false)
+    }
+
+    /// Sends all as one group, by layer, on the one mesh both layers use.
+    fn send_group(&mut self) -> GroupId {
+        let route = self
+            .mesh
+            .find_path_toward(self.starts[0], HEART, 500)
+            .unwrap();
+        let routes = [(0, route.clone()), (1, route)];
+        self.crowd
+            .move_group_by_layer(&[&self.mesh, &self.mesh], &self.ids, &routes, &self.spots)
+            .unwrap()
+    }
+
+    /// Sends all but unit `left_out` as one group, on the mesh both layers use;
+    /// the unit left out is sent nowhere.
+    fn send_group_without(&mut self, left_out: usize) -> GroupId {
+        let route = self
+            .mesh
+            .find_path_toward(self.starts[0], HEART, 500)
+            .unwrap();
+        let routes = [(0, route.clone()), (1, route)];
+        let keep: Vec<usize> = (0..self.ids.len()).filter(|&k| k != left_out).collect();
+        let members: Vec<AgentId> = keep.iter().map(|&k| self.ids[k]).collect();
+        let spots: Vec<Location> = keep.iter().map(|&k| self.spots[k]).collect();
+        self.crowd
+            .move_group_by_layer(&[&self.mesh, &self.mesh], &members, &routes, &spots)
+            .unwrap()
+    }
+
+    /// Sends each alone, as a game does that has no group: each on a route
+    /// from where it stands to its own spot.
+    fn send_alone(&mut self) {
+        for (k, &id) in self.ids.iter().enumerate() {
+            let at = standing(&self.mesh, self.starts[k]);
+            let path = self.mesh.find_path_between(at, self.spots[k]).unwrap();
+            assert!(self.crowd.set_route(id, Follow::new(path)));
+        }
+    }
+
+    /// Runs `ticks` ticks and returns every event except corners, with its
+    /// tick, and each change of a unit's spot: `(unit, tick, new spot)`, in the
+    /// order they happened. On every tick, while the group is there, the units
+    /// hold the spots between them once each.
+    fn run(&mut self, ticks: u64) -> (Vec<(u64, Event)>, Vec<Change>) {
+        let (mut all, mut changes) = (Vec::new(), Vec::new());
+        let mut events = Vec::new();
+        for _ in 0..ticks {
+            let before: Vec<Option<Location>> =
+                self.ids.iter().map(|&id| self.crowd.spot(id)).collect();
+            self.crowd.tick(&[&self.mesh, &self.mesh], &mut events);
+            let tick = self.crowd.tick_count();
+            all.extend(
+                events
+                    .iter()
+                    .filter(|event| !matches!(event, Event::Corner { .. }))
+                    .map(|&event| (tick, event)),
+            );
+            for (k, &id) in self.ids.iter().enumerate() {
+                let now = self.crowd.spot(id);
+                if now != before[k]
+                    && let Some(spot) = now
+                {
+                    changes.push((k, tick, spot.point));
+                }
+            }
+            if let Some(held) = self.held() {
+                assert_eq!(held, self.spots_sorted(), "tick {tick}");
+            }
+        }
+        (all, changes)
+    }
+
+    /// The spots the units hold, sorted, if the group is still there.
+    fn held(&self) -> Option<Vec<Point>> {
+        let mut held: Vec<Point> = self
+            .ids
+            .iter()
+            .map(|&id| self.crowd.spot(id).map(|spot| spot.point))
+            .collect::<Option<_>>()?;
+        held.sort_by_key(|point| (point.x, point.y));
+        Some(held)
+    }
+
+    /// The spots, sorted.
+    fn spots_sorted(&self) -> Vec<Point> {
+        let mut spots: Vec<Point> = self.spots.iter().map(|spot| spot.point).collect();
+        spots.sort_by_key(|point| (point.x, point.y));
+        spots
+    }
+
+    /// Where unit `k` stands.
+    fn at(&self, k: usize) -> Point {
+        self.crowd.agent(self.ids[k]).unwrap().at.point
+    }
+}
+
+/// The mate that the rule gives unit 0 of `pocket`, from where the units
+/// stand now, when none has swapped: of the units that are on the same layer,
+/// at rest and arrived (all are, but unit 0), those for which the sum of the
+/// squares of the two distances, from where unit 0 stands to the spot of the
+/// mate and from where the mate stands to the spot of unit 0, is less than from
+/// where each stands to its own, the one whose spot is nearest to unit 0, then
+/// the one that stands nearest to it, then the lowest.
+fn partner_by_the_rule(pocket: &Pocket) -> Option<usize> {
+    let (at, own) = (pocket.at(0), pocket.spots[0].point);
+    (1..pocket.ids.len())
+        .filter(|&k| pocket.layers[k] == pocket.layers[0])
+        .filter(|&k| {
+            let (there, theirs) = (pocket.at(k), pocket.spots[k].point);
+            dist_sq(at, theirs) + dist_sq(there, own) < dist_sq(at, own) + dist_sq(there, theirs)
+        })
+        .min_by_key(|&k| {
+            (
+                dist_sq(at, pocket.spots[k].point),
+                dist_sq(at, pocket.at(k)),
+                k,
+            )
+        })
+}
+
+#[test]
+fn a_member_walled_in_takes_the_spot_of_the_mate_in_its_way_and_the_group_arrives() {
+    let mut pocket = Pocket::new(20, |_| 0);
+    let group = pocket.send_group();
+    // The eight on their spots arrive in the first tick. Unit 0 walks up from
+    // 6 m below the middle and meets the row of 1, 2 and 3 at about tick 33,
+    // and can get no nearer: it has not come `stall_progress` (500 mm) nearer
+    // in the 20 ticks to tick 53, and at the end of that tick it swaps.
+    let (said, changes) = pocket.run(53);
+    assert_eq!(said.len(), 8, "{said:?}");
+    assert!(
+        said.iter()
+            .all(|&(tick, event)| tick == 1 && matches!(event, Event::Arrived(_)))
+    );
+    // Unit 0 stands at (20101, 7647). Of the spots of the eight, unit 2's, at
+    // (20000, 8900), is the nearest to it: 1253 mm up and 101 across, 1.580
+    // million mm squared, where the next, unit 3's, is 2.568 million and
+    // unit 1's 3.012 million. Unit 2 has been pushed 386 mm east of its spot
+    // by unit 0 (it stands at (20386, 8911)) and is 1089 mm below the middle.
+    // Before the swap the squares of the two distances to the spots they
+    // have are 5.547 million (unit 0 to the middle, 2353 mm up and 101
+    // across) and 0.149 million (unit 2 to its own); after, 1.580 million
+    // (unit 0 to unit 2's spot) and 1.335 million (unit 2 to the middle): 5.696
+    // million against 2.915 million, so they swap.
+    let (at, mate) = (pocket.at(0), pocket.at(2));
+    assert_eq!((at, mate), (p(20_101, 7647), p(20_386, 8911)));
+    let (mid, below) = (pocket.spots[0].point, pocket.spots[2].point);
+    let nearest = (1..9)
+        .min_by_key(|&k| dist_sq(at, pocket.spots[k].point))
+        .unwrap();
+    assert_eq!(nearest, 2);
+    assert_eq!(dist_sq(at, below), 1_580_210);
+    assert_eq!(dist_sq(at, pocket.spots[3].point), 2_568_010);
+    assert_eq!(dist_sq(at, pocket.spots[1].point), 3_012_410);
+    assert_eq!(dist_sq(at, mid) + dist_sq(mate, below), 5_695_927);
+    assert_eq!(dist_sq(at, below) + dist_sq(mate, mid), 2_915_127);
+    assert_eq!(partner_by_the_rule(&pocket), Some(2));
+    assert_eq!(changes, [(0, 53, below), (2, 53, mid)]);
+    assert_eq!(
+        pocket.crowd.spot(pocket.ids[0]).map(|s| s.point),
+        Some(below)
+    );
+    assert_eq!(pocket.crowd.spot(pocket.ids[2]).map(|s| s.point), Some(mid));
+    // Nobody else changes. Unit 0 arrives on unit 2's spot at tick 72, and
+    // that is the last arrival of the group, which says so, once, after it.
+    // Nothing else is said: unit 0 does not report `Stalled`, and unit 2,
+    // which went to the middle, does not arrive again.
+    let (said, changes) = pocket.run(250);
+    assert!(changes.is_empty(), "{changes:?}");
+    assert_eq!(
+        said,
+        [
+            (72, Event::Arrived(pocket.ids[0])),
+            (72, Event::GroupArrived(group))
+        ]
+    );
+    assert!(pocket.crowd.members(group).is_none());
+    // Unit 0 is on its new spot, and unit 2 within 100 mm of the middle, and
+    // the nine hold the nine spots, one each, as their homes.
+    assert!(dist(pocket.at(0), below) <= 10, "{:?}", pocket.at(0));
+    assert!(dist(pocket.at(2), mid) <= 100, "{:?}", pocket.at(2));
+    let mut homes: Vec<Point> = pocket
+        .ids
+        .iter()
+        .map(|&id| pocket.crowd.home(id).unwrap())
+        .collect();
+    homes.sort_by_key(|point| (point.x, point.y));
+    assert_eq!(homes, pocket.spots_sorted());
+}
+
+#[test]
+fn with_the_setting_off_the_member_walled_in_keeps_its_spot_and_gets_in_late() {
+    // The same pocket with `spot_swap_after` 0: no spot ever changes. Unit 0
+    // pushes unit 2 and the others aside, unit by unit, and stands on the
+    // middle at tick 201, 129 ticks after it did on unit 2's spot with the
+    // swap.
+    let mut pocket = Pocket::new(0, |_| 0);
+    let group = pocket.send_group();
+    let (said, changes) = pocket.run(400);
+    assert!(changes.is_empty(), "{changes:?}");
+    let late: Vec<_> = said.iter().filter(|&&(tick, _)| tick > 1).collect();
+    assert_eq!(
+        late,
+        [
+            &(201, Event::Arrived(pocket.ids[0])),
+            &(201, Event::GroupArrived(group))
+        ]
+    );
+    assert!(dist(pocket.at(0), HEART) <= 10);
+}
+
+#[test]
+fn a_member_that_swaps_does_not_report_stalled_and_one_that_cannot_swap_does() {
+    // The eight are of weight 100, to unit 0's 1, so that it cannot push any
+    // of them aside, and the pocket stays closed. With no swaps unit 0 walks
+    // round the pocket and reports `Stalled` at tick 156, and the group never
+    // arrives.
+    let heavy = |k: usize| if k == 0 { 1 } else { 100 };
+    let mut off = Pocket::build(1, 0, |_| 0, heavy, false);
+    off.send_group();
+    let (said, changes) = off.run(600);
+    assert!(changes.is_empty());
+    let late: Vec<_> = said.iter().filter(|&&(tick, _)| tick > 1).collect();
+    assert_eq!(late, [&(156, Event::Stalled(off.ids[0]))]);
+
+    // With `spot_swap_after` 200, more than the 100 ticks (`stall_ticks`)
+    // after which a member that gets no nearer reports `Stalled`, unit 0 asks
+    // in that tick instead, at tick 156 again: it swaps, and says nothing, and
+    // gets in at tick 180.
+    let mut late = Pocket::build(1, 200, |_| 0, heavy, false);
+    let group = late.send_group();
+    let (said, changes) = late.run(155);
+    assert!(changes.is_empty());
+    assert!(said.iter().all(|&(tick, _)| tick == 1));
+    let (said, changes) = late.run(1);
+    assert!(said.is_empty(), "{said:?}");
+    let partner = partner_by_the_rule(&late).unwrap();
+    assert_eq!(partner, 5);
+    assert_eq!(
+        changes,
+        [
+            (0, 156, late.spots[partner].point),
+            (partner, 156, late.spots[0].point)
+        ]
+    );
+    let (said, changes) = late.run(200);
+    assert!(changes.is_empty());
+    assert_eq!(
+        said,
+        [
+            (180, Event::Arrived(late.ids[0])),
+            (180, Event::GroupArrived(group))
+        ]
+    );
+
+    // With 20 it asks in tick 76, 20 ticks after it last got half a metre
+    // nearer, and gets in at tick 109.
+    let mut early = Pocket::build(1, 20, |_| 0, heavy, false);
+    let group = early.send_group();
+    let (_, changes) = early.run(76);
+    let partner = partner_by_the_rule(&early).unwrap();
+    assert_eq!(partner, 8);
+    assert_eq!(
+        changes,
+        [
+            (0, 76, early.spots[partner].point),
+            (partner, 76, early.spots[0].point)
+        ]
+    );
+    let (said, _) = early.run(100);
+    assert_eq!(
+        said,
+        [
+            (109, Event::Arrived(early.ids[0])),
+            (109, Event::GroupArrived(group))
+        ]
+    );
+}
+
+#[test]
+fn a_mate_of_another_layer_is_never_the_partner_and_no_layer_gets_a_spot_of_another() {
+    // The same pocket, with unit 2, whose spot is the nearest to unit 0, on
+    // layer 1 (the one mesh serves both). Unit 3 is 1451 mm east of its spot
+    // by tick 53, where unit 0 would not be nearer to its home with it (the
+    // squares of the distances sum to 9.96 million where they are 7.68 now),
+    // and unit 1 is the nearest to pass: 3.012 + 2.409 = 5.422 million, where
+    // they are 5.547 + 0.000 = 5.547 now. So unit 0 takes unit 1's spot, and
+    // unit 1 the middle. Unit 2 never changes its spot, and on every tick the
+    // units hold the nine spots between them, once each (`run` checks it).
+    let mut pocket = Pocket::new(20, |k| u16::from(k == 2));
+    let group = pocket.send_group();
+    let (_, changes) = pocket.run(53);
+    let (at, mate) = (pocket.at(0), pocket.at(3));
+    assert_eq!((at, mate), (p(20_101, 7647), p(22_551, 9061)));
+    let (mid, theirs) = (pocket.spots[0].point, pocket.spots[3].point);
+    assert_eq!(dist_sq(at, mid) + dist_sq(mate, theirs), 7_678_132);
+    assert_eq!(dist_sq(at, theirs) + dist_sq(mate, mid), 9_957_332);
+    let (one, spot_one) = (pocket.at(1), pocket.spots[1].point);
+    assert_eq!(dist_sq(at, mid) + dist_sq(one, spot_one), 5_546_967);
+    assert_eq!(dist_sq(at, spot_one) + dist_sq(one, mid), 5_421_567);
+    assert_eq!(partner_by_the_rule(&pocket), Some(1));
+    assert_eq!(changes, [(0, 53, spot_one), (1, 53, mid)]);
+    let (said, changes) = pocket.run(300);
+    assert!(changes.is_empty(), "{changes:?}");
+    assert_eq!(
+        said,
+        [
+            (134, Event::Arrived(pocket.ids[0])),
+            (134, Event::GroupArrived(group))
+        ]
+    );
+    assert_eq!(
+        pocket.crowd.home(pocket.ids[2]),
+        Some(pocket.spots[2].point)
+    );
+}
+
+#[test]
+fn a_unit_of_no_group_in_the_way_is_not_a_mate_and_is_left_as_it_is() {
+    // Unit 2, whose spot is the nearest to unit 0, is not sent: it stands on
+    // its spot with no group, and unit 0 walks up to it and gets no nearer,
+    // as before. Everything is as in the pocket where unit 2 is on another
+    // layer (see above): at tick 53 unit 0 swaps with unit 1, and arrives at
+    // tick 134. Unit 2 has no group, no spot and the home it had, and says
+    // nothing.
+    let mut pocket = Pocket::new(20, |_| 0);
+    let group = pocket.send_group_without(2);
+    assert!(pocket.crowd.group_of(pocket.ids[2]).is_none());
+    let home = pocket.crowd.home(pocket.ids[2]);
+    assert_eq!(home, Some(pocket.spots[2].point));
+    let (said, changes) = pocket.run(500);
+    assert_eq!(
+        changes,
+        [
+            (0, 53, pocket.spots[1].point),
+            (1, 53, pocket.spots[0].point)
+        ]
+    );
+    let late: Vec<_> = said.iter().filter(|&&(tick, _)| tick > 1).collect();
+    assert_eq!(
+        late,
+        [
+            &(134, Event::Arrived(pocket.ids[0])),
+            &(134, Event::GroupArrived(group))
+        ]
+    );
+    assert!(pocket.crowd.spot(pocket.ids[2]).is_none());
+    assert!(pocket.crowd.group_of(pocket.ids[2]).is_none());
+    assert_eq!(pocket.crowd.home(pocket.ids[2]), home);
+}
+
+#[test]
+fn units_sent_alone_never_swap_spots() {
+    // The nine sent one by one, each on a route to its own spot, with the
+    // setting on and off: the same units, the same events and the same places
+    // on every tick, and no unit has a spot (`Crowd::spot` is for members).
+    let (mut on, mut off) = (Pocket::new(20, |_| 0), Pocket::new(0, |_| 0));
+    on.send_alone();
+    off.send_alone();
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    let mut said = 0;
+    for tick in 0..400 {
+        on.crowd.tick(&[&on.mesh, &on.mesh], &mut a);
+        off.crowd.tick(&[&off.mesh, &off.mesh], &mut b);
+        assert_eq!(a, b, "tick {tick}");
+        assert_eq!(looks(&on.crowd), looks(&off.crowd), "tick {tick}");
+        said += a
+            .iter()
+            .filter(|event| matches!(event, Event::Arrived(_) | Event::Stalled(_)))
+            .count();
+    }
+    for &id in &on.ids {
+        assert!(on.crowd.spot(id).is_none());
+        assert!(on.crowd.group_of(id).is_none());
+    }
+    // The run was worth comparing: every unit said something, and unit 0 got
+    // in the way of the others (it is not 9 `Arrived` and nothing else).
+    assert!(said >= 9, "{said}");
+}
+
+#[test]
+fn the_order_the_units_were_added_in_does_not_change_who_swaps_with_whom() {
+    // The same pocket with the units added the other way round, so that unit
+    // 0 has the highest id: the spots change in the same tick, between the
+    // same units (named by their places in the lattice), the same events come
+    // out in the same ticks, and every unit ends where it ends in the pocket
+    // added in order.
+    let mut one = Pocket::new(20, |_| 0);
+    let mut other = Pocket::build(1, 20, |_| 0, |_| 1, true);
+    assert_eq!(other.ids[0].index(), 8);
+    one.send_group();
+    other.send_group();
+    let (said_one, changes_one) = one.run(300);
+    let (said_other, changes_other) = other.run(300);
+    assert_eq!(changes_one, changes_other);
+    assert_eq!(changes_one.len(), 2);
+    // The events, with each unit named by its place in the lattice, in the
+    // order of the tick and the name: they come out by id otherwise.
+    let named = |pocket: &Pocket, said: &[(u64, Event)]| {
+        let place = |id: AgentId| pocket.ids.iter().position(|&unit| unit == id).unwrap();
+        let mut named: Vec<(u64, String)> = said
+            .iter()
+            .map(|&(tick, event)| {
+                let text = match event {
+                    Event::Arrived(id) => format!("{} arrived", place(id)),
+                    Event::Stalled(id) => format!("{} stalled", place(id)),
+                    Event::NeedsRoute(id) => format!("{} needs a route", place(id)),
+                    Event::GroupArrived(_) => "group arrived".to_string(),
+                    Event::Corner { .. } => unreachable!("`run` leaves corners out"),
+                };
+                (tick, text)
+            })
+            .collect();
+        named.sort();
+        named
+    };
+    let named_one = named(&one, &said_one);
+    assert_eq!(named_one, named(&other, &said_other));
+    assert_eq!(named_one.len(), 10);
+    assert_eq!(
+        &named_one[8..],
+        [
+            (72, "0 arrived".to_string()),
+            (72, "group arrived".to_string())
+        ]
+    );
+    for k in 0..9 {
+        assert_eq!(one.at(k), other.at(k), "unit {k}");
+        assert_eq!(
+            one.crowd.home(one.ids[k]),
+            other.crowd.home(other.ids[k]),
+            "unit {k}"
+        );
+    }
+}
+
+#[test]
+fn swaps_end_each_one_brings_the_two_nearer_and_the_group_arrives() {
+    // A lattice of 5 by 5, its 24 mates of weight 100 and unit 0 of weight 1,
+    // so that unit 0 cannot push any of them aside. It swaps twice: at tick 72,
+    // with unit 4, whose spot (21100, 7800) is in the bottom row, one to the
+    // right of the middle, and again at tick 173, 101 ticks later (the first swap gave it a
+    // new route, which it could not get nearer along, and at tick 173 it
+    // would report `Stalled`), with unit 5, whose spot is the next along the
+    // row; and it arrives at tick 195. At each swap the two stood, as the tick ended,
+    // nearer to the spots they swapped for than to those they had, by the
+    // squares of the distances (and the first swap is the one the rule gives, as
+    // in the 3 by 3 pocket). No other swap is made in the run, of 1500 ticks.
+    let heavy = |k: usize| if k == 0 { 1 } else { 100 };
+    let mut pocket = Pocket::build(2, 20, |_| 0, heavy, false);
+    let group = pocket.send_group();
+    let mut swaps = Vec::new();
+    let mut said = Vec::new();
+    for _ in 0..1500 {
+        let (events, changes) = pocket.run(1);
+        said.extend(events);
+        if changes.is_empty() {
+            continue;
+        }
+        // Two units changed spots, and each has the other's old one.
+        assert_eq!(changes.len(), 2, "{changes:?}");
+        let ((a, tick, spot_a), (b, _, spot_b)) = (changes[0], changes[1]);
+        let (here_a, here_b) = (pocket.at(a), pocket.at(b));
+        let after = dist_sq(here_a, spot_a) + dist_sq(here_b, spot_b);
+        let before = dist_sq(here_a, spot_b) + dist_sq(here_b, spot_a);
+        assert!(after < before, "tick {tick}: {after} against {before}");
+        if swaps.is_empty() {
+            // Before any swap the spots are as they were made, and the rule
+            // can be read from them.
+            assert_eq!(partner_by_the_rule(&pocket), Some(b));
+            assert_eq!(b, 4);
+        }
+        swaps.push((tick, a, b));
+    }
+    assert_eq!(swaps.len(), 2, "{swaps:?}");
+    assert_eq!(
+        swaps.iter().map(|&(tick, ..)| tick).collect::<Vec<_>>(),
+        [72, 173]
+    );
+    assert!(swaps.iter().all(|&(_, a, _)| a == 0));
+    let late: Vec<_> = said.iter().filter(|&&(tick, _)| tick > 5).collect();
+    assert_eq!(
+        late,
+        [
+            &(195, Event::Arrived(pocket.ids[0])),
+            &(195, Event::GroupArrived(group))
+        ]
+    );
+}

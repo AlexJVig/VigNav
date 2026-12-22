@@ -360,7 +360,7 @@ for _ in 0..200 {
 
 One tick goes in this order, and every decision in steps 2 to 4 reads what the
 units were at the start of it, so the order the units were added or given
-routes in does not change what happens, but for one thing in step 1:
+routes in does not change what happens, but for two things, in steps 1 and 7:
 
 1. **Snapshot.** Each unit at rest decides whether it is going home (see
    Going home below). Units that are going home and getting nowhere then swap
@@ -409,7 +409,14 @@ routes in does not change what happens, but for one thing in step 1:
 7. **Update.** Each route looks at where its unit got to, and the crowd emits
    `Corner`, `Arrived`, `Stalled` and `NeedsRoute` events, in id order. A tick
    without progress in which a unit was held up in step 4 is not counted toward
-   a stall, up to `wait_ticks` of them since the unit last made progress.
+   a stall, up to `wait_ticks` of them since the unit last made progress. With
+   `spot_swap_after` above 0, a member of a group that is on its way and has
+   got no nearer its spot for that many ticks, or would report `Stalled`,
+   first tries to swap spots with a mate that has arrived (Swapping spots
+   below), and says nothing if it does. Members are taken in ascending id
+   order, each reading the crowd as the members before it left it, and a mate
+   that swapped is taken by no other that tick: this is the other step that
+   depends on the order of the units.
 8. **Groups.** A group whose members have all arrived emits `GroupArrived`, after
    the events of the units, in ascending group order, and is dissolved.
 
@@ -595,7 +602,9 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   (seven of eight arrive), and sending a member that was pushed off its spot
   back to it at once kept groups from ever being done. So a member goes back as
   any unit does, when it is quiet, and stays arrived while it does: see Going
-  home. 100 ticks after the group arrives, 82 per cent of the members of those
+  home. (A member that is still walking and kept out of its spot can take the
+  spot of a mate that has arrived, and give it its own: see Swapping spots.)
+  100 ticks after the group arrives, 82 per cent of the members of those
   5 groups are within 200 mm of the nearest spot of their group (18 per cent
   of their own spots before), the median 3 mm (1634 mm), and 6 of the 50 are
   more than a metre away (34); 300 ticks after, 96 per cent are within 200 mm,
@@ -632,6 +641,37 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   more units back within 200 mm, but they get in each other's way, 3 groups of
   48 arrive whole where 5 do, and 471 of 480 units sent one by one with new
   routes arrive where 474 do. `Coord::MAX` turns it off.
+- **Swapping spots.** The members that have arrived can close a spot in: spots
+  are `2r + 100` mm apart for the largest unit, so a member that comes late,
+  and a large one most of all, cannot pass between two of them, and either
+  pushes its way in, late, or does not get in. `CrowdSettings::spot_swap_after`
+  (0, off, by default) lets a member that is on its way and has got no nearer
+  its spot for that many ticks (counted as `follow.stall_ticks` counts them,
+  so that a tick in which it waited behind another is not counted), and again
+  when it would report `Stalled`, swap spots with a mate: a member of the same
+  group that walks on the same layer, has arrived, is not going home and has
+  not swapped that tick, and for which the two together are nearer to the
+  spots they would have than to those they have (the squares of the distances,
+  from where each stands, sum to less). Of these it takes the one whose spot
+  is nearest to it, then the one nearest to it, then the lowest id, and if it
+  has no route over its own mesh to that spot, the next; with none it reports
+  `Stalled` as it did. A swap says nothing and replaces the report: the
+  member gets a route from where it stands to its new spot (`Crowd::spot` says
+  which), the mate stays `Arrived` and says nothing, and has the member's old
+  spot for its spot and its home, which it goes to at once if it sees it (it
+  does not wait to be quiet: the member is on its way to the mate's place, a
+  few metres off, and would keep it from ever being quiet). The swap is for
+  members of one layer, so every member has a spot of its own layer at all
+  times, and no spot is lost or held twice. Each swap brings the two nearer
+  together, so two that stand where they stood do not swap back; and while
+  the members stand still each swap lowers the sum, over the group, of the
+  squares of the distances to the spots, so a chain of swaps ends. It is not
+  swapping homes (below), which is between units whose group
+  has arrived and is gone, and a unit that is in no group is not touched. 20
+  (`home_swap_after`) is the number the town order of the tests uses. It costs
+  the mate, which was in place and said `Arrived`, a walk to a spot that may
+  be a long way off and behind others; a game that counts `Arrived` events
+  counts a mate that is on its way to a spot.
 - **Swapping homes.** A member that was pushed out of its spot by the members
   that came after it can find the spot closed in: with spots 100 mm apart
   edge to edge a unit cannot pass between two, and the unit that holds each
@@ -658,9 +698,11 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   depends on the order of the units is this one: units that ask are taken in
   ascending id order, and a unit swaps once a tick at most. It allocates
   nothing. A member may end on another member's spot, and `Crowd::spot` is
-  `None` by then.
+  `None` by then. (A member that is still walking can swap *spots* with a
+  mate that has arrived: Swapping spots, above.)
 - **New routes for members.** `Crowd::spot` gives the spot a member was sent
-  to, and `Crowd::set_member_route` gives it a route, from where it is to its
+  to (with `spot_swap_after` above 0, the one it has now: see Swapping spots),
+  and `Crowd::set_member_route` gives it a route, from where it is to its
   spot, while it stays in its group with the group's speed. A game plans one
   for each member that reports `Stalled` or `NeedsRoute`, and does not send
   the whole group again.
@@ -892,6 +934,23 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   mazes with units half as wide, the 8 groups that arrive whole have 38 per
   cent of their members within 200 mm of a spot 100 ticks later, the median
   826 mm, and 45 per cent after 300 (the median 252 mm).
+- **Swapping spots.** Off by default (`spot_swap_after` 0), because it changes
+  what a member of a group does while the group walks: where it is on, a
+  member that is kept out of its spot by mates that have arrived takes the spot
+  of the mate in its way, and the mate takes its place: `Crowd::spot` is not
+  the spot a member was sent to for long, and a mate that said `Arrived` is
+  then on its way to a spot, perhaps a long way off and behind others, so a
+  game that counts `Arrived` events counts members that are not yet in place.
+  It helps a member that mates keep out. It does not help a member that cannot
+  stop on its spot: a unit that turns slowly (the large units of the town order
+  of the tests, 1820 mrad/s) was seen circling its spot at 0.2 to 0.4 m, at a
+  speed that does not let it stop within `follow.arrive_reach` (100 mm) of
+  it, which no swap changes; a wider `follow.arrive_reach` does. Nor does it
+  help a member that no mate keeps out: a member with no mate to swap with, or
+  none that makes the two nearer, reports `Stalled` as it did. A swap finds a
+  route, so a tick in which a member swaps allocates. Members ask in ascending
+  id order, each reading the crowd as the members before it left it, and the
+  answer depends on that order where two ask in one tick.
 - **Ground only.** A unit moves over one mesh, on the surface it is on. It
   does not climb or fall between surfaces that overlap.
 - **Generation.** The input is a grid of square cells; blocked ground follows
@@ -986,14 +1045,19 @@ The suite lives in `tests/suite/`, one module per flow:
 | `avoidance` | Crowds: units passing head on, a gap one unit wide, eight swapping places, heavy against light, a unit at rest that gives way and one that holds its place, a goal that touches a unit at rest, separation, a wall laid in front of a unit, and routes given in a different order. Waiting (`wait_ticks`): a block of 24 units at a gap one unit wide, three of which report `Stalled` with no wait and none with it; two columns that meet head on in a lane one unit wide, which still report, the fronts at the same tick as with no wait and every unit within `wait_ticks + stall_ticks` of its last progress; a unit behind a unit at rest, which reports at the same tick; a queue pressed against a dead end, where the units report at the ticks worked out by hand, the longest wait being exactly `wait_ticks`; units added in other orders, which make the same run; and a wait of 0, which is the default and the run of the default settings |
 | `random` | Random maps, checked against independent searches, units that follow routes across them, units put out of sight of their corner, and crowds and groups that cross open ground and mazes, with and without sending a stalled unit again |
 | `homing` | A unit going home: its home from where it starts, from a route's end, from `place` and with none while it is on a route; a unit pushed aside that waits for quiet and goes back; one that never gets quiet; no event while it goes; no sight of home; a crowd passing; members after their group is gone; giving up and taking its place; and two runs the same |
-| `groups` | Spots round a goal on open ground, in corners, round walls, on islands, in blocked and avoided ground; `assign` against hand-worked answers and brute force, with no two walks crossing; eight units through a gap with one slower than the rest; two groups crossing; members leaving by `set_route`, `stop`, `remove` and a new group; `spot` and `set_member_route`; `disband`; calls that cannot be made; and the order of calls. A group of two classes on two meshes of one hall, where a fence blocks the small class only: with one route for both classes (`move_group`) the small members report and do not arrive, and with a route for each layer (`move_group_by_layer`) every member arrives and the group says so once, after the last of either class; the speed of the slowest member of either class; a member whose layer has no route, a layer named twice and a layer that no member walks on; one layer and one route run tick for tick as `move_group` runs them; and a member whose layer is not among the meshes |
-| `town` | Towns generated from a seed (blocks and streets, open squares, lots joined across a street, dead ends, props on the small units' mesh only): the same town twice and different towns for different seeds, a way across for both classes of unit, and each town as generated. One order of 60 units of two classes across each town (one group of both classes with a route for each layer, 5000 ticks, the crowd waiting up to 300 ticks: `wait_ticks`), with no new routes and with a new route for each unit that reports `Stalled` or `NeedsRoute`: the units that arrive, the new routes given, the units that report in the first 300 ticks, the units still moving at the end, and the members that first head for the start of their layer's route; and no unit off its mesh |
+| `groups` | Spots round a goal on open ground, in corners, round walls, on islands, in blocked and avoided ground; `assign` against hand-worked answers and brute force, with no two walks crossing; eight units through a gap with one slower than the rest; two groups crossing; members leaving by `set_route`, `stop`, `remove` and a new group; `spot` and `set_member_route`; `disband`; calls that cannot be made; and the order of calls. A group of two classes on two meshes of one hall, where a fence blocks the small class only: with one route for both classes (`move_group`) the small members report and do not arrive, and with a route for each layer (`move_group_by_layer`) every member arrives and the group says so once, after the last of either class; the speed of the slowest member of either class; a member whose layer has no route, a layer named twice and a layer that no member walks on; one layer and one route run tick for tick as `move_group` runs them; and a member whose layer is not among the meshes. Swapping spots (`spot_swap_after`): a pocket of nine units 1 m across on open ground, on spots 1100 mm apart, where the member for the middle spot finds it closed in by the eight others, which have arrived: it swaps with the mate whose spot is nearest, at the tick worked out by hand from where the two stand, and the group arrives, once, after it, 129 ticks before it does with swaps off; a pocket where the mates are too heavy to push, where a member that cannot swap reports `Stalled` and one that swaps in the tick it would report does not; a mate of another layer, which is never the partner, with every layer holding its own spots on every tick; a unit of no group in the way, which is left as it is; units sent alone, which run tick for tick as with the setting off; the same pocket with the units added the other way round; and a lattice of 5 by 5 where a member swaps twice and each swap brings the two nearer |
+| `town` | Towns generated from a seed (blocks and streets, open squares, lots joined across a street, dead ends, props on the small units' mesh only): the same town twice and different towns for different seeds, a way across for both classes of unit, and each town as generated. One order of 60 units of two classes across each town (one group of both classes with a route for each layer, 5000 ticks, the crowd waiting up to 300 ticks, `wait_ticks`, and swapping spots after 20 ticks, `spot_swap_after`), with no new routes and with a new route for each unit that reports `Stalled` or `NeedsRoute`: the units that arrive, the new routes given, the units that report in the first 300 ticks, the units still moving at the end, and the members that first head for the start of their layer's route; and no unit off its mesh |
 | `determinism` | Recorded fingerprints of routes, of routes over cost areas, of generated meshes, of movement, of followers and a crowd on cost areas, of steering, of groups and of a town order, which must match on every platform |
 
 Swapping homes is tested in `src/crowd.rs`, on lattices of units built by
 hand, with one unit put outside the lattice: a game cannot do that without
-giving the unit a new home. The test for a unit held up (see Waiting) is tested
-there too, on bodies put where each case needs them: ahead, behind, head on,
+giving the unit a new home. So is the swap of spots, on the same lattice sent
+as a group, with the swap asked for by a call and no tick between: which mate
+it takes (by the tests, and by the layer, the group, the state of the mate and
+whether it has swapped), that the mate goes at once, that the pair do not swap
+back, and that a unit in no group or with no spot swaps with nobody. The test
+for a unit held up (see Waiting) is tested there too, on bodies put where each
+case needs them: ahead, behind, head on,
 across, at rest, and each distance at its edge. The count of waiting ticks is
 tested in `src/follow.rs`. The test for a cut route has unit tests in
 `src/cut.rs` and `src/follow.rs` too, on rooms and a strip of 2500 squares
@@ -1040,9 +1104,10 @@ tenth tick, when its buffers have grown, but for a unit's first fetch of its
 walls, which allocates the list once: in the 500 standing still, four units
 that went home do it. A last line runs the order of the `town` tests on town 1:
 60 units of two classes sent across a generated town as one group with a route
-for each layer, in a crowd with `wait_ticks` 300 (the crowd lines before it have
-it off), each unit that reports given a new route to its spot every time, with
-no limit.
+for each layer, in a crowd with `wait_ticks` 300 and `spot_swap_after` 20 (the
+crowd lines before it have them off), each unit that reports given a new route
+to its spot every time, with no limit. A swap of spots finds a route, so this
+line allocates in the ticks in which members swap, and the others do not.
 
 ## License
 

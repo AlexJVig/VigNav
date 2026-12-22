@@ -943,7 +943,7 @@ fn town_answers(ticks: u32) -> (Answers, [usize; 6]) {
 /// the order is meant to go differently: any change of the crowd, of a group,
 /// of a route or of the generated meshes changes it. The stages of Milestone 7
 /// each name it in their commit message when they move it.
-const RECORDED_TOWN: u64 = 0x54b9_bf72_b15e_0931;
+const RECORDED_TOWN: u64 = 0x822d_1bf8_3c6f_d19a;
 
 #[test]
 fn the_town_order_matches_the_recorded_fingerprint() {

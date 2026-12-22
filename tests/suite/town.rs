@@ -14,7 +14,11 @@
 //! `town_map`); with it off, as before stage 4, the units that arrived with no
 //! new routes were 18, 20 and 23 and the units that reported in the first 300
 //! ticks 32, 31 and 33, and with new routes 52, 53 and 52 arrived, with 185,
-//! 207 and 199 new routes and 8, 7 and 8 still moving.
+//! 207 and 199 new routes and 8, 7 and 8 still moving. It has swapping spots
+//! on too (`spot_swap_after` 20, stage 6); with it off the units that arrived
+//! with no new routes were 30, 27 and 35, with 11, 9 and 1 reporting in the
+//! first 300 ticks, and with new routes 52, 53 and 55 arrived, with 149, 146
+//! and 117 new routes and 8, 7 and 5 still moving.
 
 use super::support::*;
 use super::town_map::{Order, Town, UNITS, way_across};
@@ -169,7 +173,7 @@ fn the_towns_are_as_the_generator_makes_them() {
 // The numbers asserted below are what the library does today. They are exact
 // integer arithmetic, so they must be the same on every machine (they are the
 // same in debug and in release here; CI checks Linux and Windows after a
-// push). Where nothing gives a unit that reports a new route, no more than 35
+// push). Where nothing gives a unit that reports a new route, no more than 36
 // of the 60 units arrive, and up to 11 report in the first 300 ticks; that is
 // the fault the milestone is about, and the numbers move with it.
 
@@ -200,12 +204,12 @@ fn with_new_routes(seed: u64, arrived: usize, new_routes: usize, unfinished: usi
 
 #[test]
 fn town_1_with_no_new_routes() {
-    no_new_routes(1, 30, 11, 0);
+    no_new_routes(1, 33, 11, 0);
 }
 
 #[test]
 fn town_1_with_new_routes() {
-    with_new_routes(1, 52, 149, 8);
+    with_new_routes(1, 56, 146, 4);
 }
 
 #[test]
@@ -215,17 +219,17 @@ fn town_2_with_no_new_routes() {
 
 #[test]
 fn town_2_with_new_routes() {
-    with_new_routes(2, 53, 146, 7);
+    with_new_routes(2, 55, 128, 5);
 }
 
 #[test]
 fn town_3_with_no_new_routes() {
-    no_new_routes(3, 35, 1, 0);
+    no_new_routes(3, 36, 1, 0);
 }
 
 #[test]
 fn town_3_with_new_routes() {
-    with_new_routes(3, 55, 117, 5);
+    with_new_routes(3, 60, 57, 0);
 }
 
 #[test]

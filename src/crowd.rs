@@ -19,8 +19,8 @@
 //!
 //! Every decision reads a snapshot taken at the start of the tick, so what
 //! happens does not depend on the order the units are visited, and units are
-//! visited in id order only because events come out that way. One thing in
-//! step 1 does depend on it, and is said there.
+//! visited in id order only because events come out that way. Two things do
+//! depend on it, one in step 1 and one in step 7, and are said there.
 //!
 //! 1. **Snapshot.** Each unit at rest decides whether it is going home (see
 //!    [Going home](#going-home)). Units that are going home and getting
@@ -76,7 +76,15 @@
 //!    [`Event::Corner`] for every corner passed (those skipped count), then
 //!    the change of [`Status`], if there is one. A unit that was held up in
 //!    step 4 does not count a tick without progress toward a stall, for at
-//!    most `wait_ticks` ticks.
+//!    most `wait_ticks` ticks. If
+//!    [`spot_swap_after`](CrowdSettings::spot_swap_after) is above 0, a member
+//!    of a group that is on its way and has got no nearer its spot for that
+//!    many ticks, or would report [`Stalled`](Event::Stalled), first tries to
+//!    swap spots with a mate that has arrived (see [Swapping
+//!    spots](#groups)), and says nothing if it does. Members are taken in
+//!    ascending id order, each reading the crowd as the members before it
+//!    left it, and a mate that swapped is taken by no other that tick, so
+//!    this is the other step that depends on the order of the units.
 //! 8. **Groups.** A group whose members have all arrived says
 //!    [`Event::GroupArrived`] and is dissolved, after the events of the units.
 //!    Groups are taken in ascending id order, so their events are too.
@@ -152,6 +160,44 @@
 //! arrived, the units are ordinary units again, and their spots are still
 //! their homes.
 //!
+//! **Swapping spots.** The members that have arrived can close a spot in: spots
+//! are `2r + 100` mm apart for the largest unit, so a member that comes late,
+//! and a large one most of all, cannot pass between two of them, and either
+//! pushes its way in, late, or does not get in. With
+//! [`spot_swap_after`](CrowdSettings::spot_swap_after) above 0 (it is 0 and off
+//! by default) a member that is on its way and has got no nearer its spot for
+//! that many ticks, and again when it would report [`Stalled`](Event::Stalled),
+//! asks to swap spots with a mate: a member of the same group that walks on the
+//! same layer, has arrived and is not going home, and has not swapped in this
+//! tick. Of those mates for which the two together are nearer to the spots
+//! they would have than to those they have (the squares of the two distances,
+//! from where each stands, sum to less), it takes the one whose spot is nearest
+//! to it, then the one that stands nearest to it, then the lowest id, or, if it
+//! has no route to that spot over its own mesh, the next. The two exchange
+//! spots, so no spot is lost or given twice, and a member never has a spot of
+//! another layer (a spot is a point, and a point of one layer's ground need not
+//! be ground of another's). The member gets a route from where it stands to
+//! its new spot, and is not stalled: it says nothing, and its group is still
+//! walking until it arrives. The mate says nothing and stays
+//! [`Arrived`](Status::Arrived), and its spot and its [home](Crowd::home) are
+//! the member's old spot, which it goes to at once if it can see it, and
+//! otherwise when it is quiet. The mate does not wait to be quiet when it sees
+//! its new spot because the member that asked is on its way to the mate's
+//! place, a few metres off, and would keep it from being quiet for as long as
+//! the mate stands in the way. [`Crowd::spot`] says where a member's spot is
+//! now. A swap is made only if it brings the two nearer, so two members that
+//! stand where they stood do not swap back; and while the members of a pocket
+//! stand still, each swap lowers the sum, over the group, of the squares of the
+//! distances to the spots, so the swaps of a pocket end.
+//! It is not [swapping homes](#going-home), which is between units that have
+//! arrived and whose group is gone, and it changes nothing for a unit that is
+//! in no group, or for a member that finds no mate: a member that does
+//! reports [`Stalled`](Event::Stalled) as it did. The price is that the mate,
+//! which was in place and said [`Arrived`](Event::Arrived), has a spot that may
+//! be a long way off and behind others, and is not in place until it has got
+//! there: a game that counts the events counts a mate that is on its way to a
+//! spot.
+//!
 //! # Going home
 //!
 //! A unit at rest gives way to the units that come its way, and stays where
@@ -219,7 +265,9 @@
 //! in a group, once the group has arrived: while it walks, swaps took
 //! mates out of spots that others had yet to reach, and fewer units arrived
 //! (433 of 480 in the groups with new routes, against 437), so a member whose
-//! group has not arrived tries again later instead of giving up. Swapping
+//! group has not arrived tries again later instead of giving up. (A member that
+//! is on its way can swap *spots* with a mate that has arrived: see [Swapping
+//! spots](#groups).) Swapping
 //! is the one step in a tick that depends on the order of the units: units
 //! that ask are taken in ascending id order, and a unit swaps no more than
 //! once a tick, so the answer is the same for the same crowd. It allocates
@@ -410,6 +458,53 @@ pub struct CrowdSettings {
     /// quarter turn can each be ahead of the other and going its way, and hold
     /// each other up, and would then never report.
     pub wait_ticks: u32,
+    /// How many ticks a member of a group that is on its way may get no nearer
+    /// its spot before it swaps spots with a mate that has arrived, if there
+    /// is one it should swap with. 0 turns it off, and is the default: a
+    /// member keeps the spot it was given, and a crowd is as it was before
+    /// there was this setting, tick for tick.
+    ///
+    /// A member *gets no nearer* as `follow.stall_ticks` counts it: its route
+    /// has not got `follow.stall_progress` shorter in that many ticks, not
+    /// counting a tick in which it was held up (see `wait_ticks`). It asks in
+    /// the tick that count reaches this number, and again in the tick it would
+    /// report [`Stalled`](Event::Stalled); a number of `follow.stall_ticks` or
+    /// more asks only then. A member that is in no group, or finds no mate,
+    /// does what it did without this setting.
+    ///
+    /// A *mate* is a member of the same group, on the same layer, that has
+    /// [arrived](Status::Arrived), is not going home and is not in another
+    /// swap in this tick, and with which the swap brings the two nearer to the
+    /// spots they would have: the squares of the two distances, from where each
+    /// stands to its spot after the swap, sum to less than before. Of such
+    /// mates the member takes the one whose spot is nearest to it, then the
+    /// one that stands nearest to it, then the lowest id; and if it has no
+    /// route from where it stands to that spot over its own mesh, the next.
+    /// Members are taken in ascending id order.
+    ///
+    /// The two exchange spots, so no spot is lost or shared, and a member
+    /// never has a spot of another layer. The member gets a route to its new
+    /// spot, as [`set_member_route`](Crowd::set_member_route) gives one, and
+    /// says nothing: no [`Stalled`](Event::Stalled). The mate stays
+    /// [`Arrived`](Status::Arrived) and says nothing; its spot and its
+    /// [home](Crowd::home) are the member's old spot, and it goes there at once
+    /// if it can see it (it does not wait to be quiet, as the member is on its
+    /// way to the mate's place, within a few metres, and would keep it from
+    /// ever being quiet), and otherwise as a unit goes home that has been
+    /// pushed off its home, when it is quiet. [`Crowd::spot`] gives the spots
+    /// as they are now.
+    ///
+    /// The reason is the pocket. Members that come late, and large ones,
+    /// cannot get between members that have arrived, and a spot that is closed
+    /// in stays empty. The member takes the spot of the mate that is in its
+    /// way, and the mate takes the one beyond, where it can go. The pair
+    /// are nearer to their spots together after each swap, so two members that
+    /// stand where they stood do not swap back.
+    ///
+    /// About 20 (a second at 20 ticks a second, as `home_swap_after`) asks
+    /// early. A swap finds a route, so a tick in which one is made allocates;
+    /// a tick in which none is made allocates nothing, as before.
+    pub spot_swap_after: u32,
     /// How far, in millimetres, a unit at rest may be from its home before it
     /// goes back: more than this, and it waits for it to be quiet. It goes
     /// until it is within `follow.arrive_reach`. See [`Crowd::home`] and
@@ -460,7 +555,8 @@ impl Default for CrowdSettings {
     /// unit on its own: in a crowd a unit can wait that long for others to
     /// pass, and a unit that is called stalled stops, and is then in the way.
     /// A unit that waits behind another that is on its way counts every tick
-    /// without progress (`wait_ticks` 0); see `wait_ticks`.
+    /// without progress (`wait_ticks` 0); see `wait_ticks`. A member of a group
+    /// keeps the spot it was given (`spot_swap_after` 0).
     fn default() -> Self {
         Self {
             follow: FollowSettings {
@@ -475,6 +571,7 @@ impl Default for CrowdSettings {
             wall_refresh: 16,
             stiffness: 500,
             wait_ticks: 0,
+            spot_swap_after: 0,
             home_reach: 300,
             home_quiet: 20,
             home_quiet_reach: 4000,
@@ -1096,6 +1193,17 @@ impl Crowd {
     /// a mate of its band that walks on its layer, so it may end on another
     /// member's spot, of its own layer.
     ///
+    /// With [`spot_swap_after`](CrowdSettings::spot_swap_after) above 0 (it is
+    /// 0, and off, by default), a member that is on its way and has got no
+    /// nearer its spot for that many ticks swaps spots with a mate that has
+    /// arrived, if there is a mate that it should swap with: of its own group
+    /// and layer, and such that the two are nearer to their spots together
+    /// afterwards. It gets a route to the mate's spot, the mate gets its spot
+    /// and goes there, no event is said for either, and [`Crowd::spot`] gives
+    /// the new spots. See [Swapping spots](crate::crowd#groups) in the module
+    /// docs. Where it is 0, a member keeps the spot it was given for as long as
+    /// the group walks.
+    ///
     /// A member leaves its group, and so this one, when it is given its own
     /// route ([`set_route`](Crowd::set_route)), is [`stop`](Crowd::stop)ped, is
     /// [`remove`](Crowd::remove)d, or is put in another group. A member that
@@ -1144,8 +1252,11 @@ impl Crowd {
     /// member in its spot is not pushed off it by a heavier mate that is still
     /// walking, where a unit of another group, or of none, pushes it by
     /// weight. A member swaps homes only with a mate of its own layer, once the
-    /// group is gone, because a home is a point and a point of one layer's
-    /// ground need not be ground of another's.
+    /// group is gone, and swaps spots (see
+    /// [`spot_swap_after`](CrowdSettings::spot_swap_after)) only with a mate of
+    /// its own layer, while the group walks, because a home and a spot are
+    /// points and a point of one layer's ground need not be ground of
+    /// another's: every member has a spot of its own layer all the time.
     ///
     /// `routes` says, for a layer, the route of the members that walk on it:
     /// `(layer, route)`, each found on `meshes[layer]` as
@@ -1283,8 +1394,13 @@ impl Crowd {
     /// one. A game that wants a new route for one member, because it stalled
     /// or lost its way, plans one from where the member is ([`AgentView::at`])
     /// to this spot with [`find_path_between`](NavMesh::find_path_between) and
-    /// gives it with [`set_member_route`](Crowd::set_member_route). It is
-    /// always the spot that was given: members swap homes (see [Going
+    /// gives it with [`set_member_route`](Crowd::set_member_route). It is the
+    /// spot that was given, unless
+    /// [`spot_swap_after`](CrowdSettings::spot_swap_after) is above 0: then a
+    /// member that is on its way, and one that has arrived, can swap spots
+    /// (see [Swapping spots](crate::crowd#groups)), and this is the spot it has
+    /// now, the one its route ends at. So a game reads it when it needs it,
+    /// and does not keep it. Members swap homes (see [Going
     /// home](crate::crowd#going-home)) only when their group has arrived and
     /// is gone, and then this is `None`.
     pub fn spot(&self, id: AgentId) -> Option<Location> {
@@ -2008,6 +2124,11 @@ fn separate(
 }
 
 /// Step 7: each route looks at where its unit got to, and says what changed.
+///
+/// With `spot_swap_after` above 0, a member of a group that is on its way and
+/// has got no nearer its spot for that many ticks, or would report `Stalled`,
+/// first tries to swap spots with a mate that has arrived (see [`swap_spots`]),
+/// and says nothing if it does. Members are taken in ascending id order.
 fn update_routes(
     settings: &CrowdSettings,
     agents: &mut [Agent],
@@ -2015,7 +2136,8 @@ fn update_routes(
     tick: u64,
     events: &mut Vec<Event>,
 ) {
-    for agent in agents {
+    for slot in 0..agents.len() {
+        let agent = &mut agents[slot];
         let Some(follow) = &mut agent.follow else {
             continue;
         };
@@ -2035,11 +2157,28 @@ fn update_routes(
                 index,
             });
         }
+        let asks = settings.spot_swap_after > 0
+            && agent.group.is_some()
+            && match status {
+                Some(Status::Stalled) => true,
+                None => {
+                    follow.status() == Status::Moving && follow.idle() == settings.spot_swap_after
+                }
+                Some(_) => false,
+            };
+        if asks && swap_spots(agents, meshes, slot) {
+            // The member has a new spot and a route to it, and is not stalled.
+            continue;
+        }
+        let agent = &mut agents[slot];
         match status {
             Some(Status::Arrived) => {
                 events.push(Event::Arrived(agent.id));
                 // Where the route ended, its goal or its spot, is home.
-                let home = follow.points().last().copied();
+                let home = agent
+                    .follow
+                    .as_ref()
+                    .and_then(|f| f.points().last().copied());
                 agent.home = home;
                 agent.swaps = 0;
             }
@@ -2053,6 +2192,103 @@ fn update_routes(
             }
             Some(Status::Moving) | None => {}
         }
+    }
+}
+
+/// Step 7, for the member of a group in `slot`, which is on its way and has
+/// got no nearer its spot (see `CrowdSettings::spot_swap_after`): swaps spots
+/// with a mate if there is one that it should, and returns whether it did.
+///
+/// The mate is of the same group and layer, has arrived and is not going home,
+/// has a spot, has not swapped in this tick, and is such that the member and
+/// the mate are, taken together, nearer to their spots after the swap than
+/// before (the squares of the two distances, from where each stands to the spot
+/// it would have, sum to less; so two that have swapped do not swap back while
+/// they stand where they did). Of such mates the member takes the one whose
+/// spot is nearest to it, then the one nearest to it, then the lowest id; and
+/// if it has no route over its own mesh to that spot, the next.
+///
+/// The member gets that route, from where it stands, and the spot, and no
+/// home until it arrives. The mate keeps its status and has the member's spot
+/// for its spot and its home, and goes there at once if it sees it, and
+/// otherwise when it is quiet (see `decide_home`).
+fn swap_spots(agents: &mut [Agent], meshes: &[&NavMesh], slot: usize) -> bool {
+    let unit = &agents[slot];
+    let (Some(group), Some(own)) = (unit.group, unit.spot) else {
+        return false;
+    };
+    let layer = unit.spec.layer;
+    let mesh = meshes[usize::from(layer)];
+    let (from, at) = (unit.mover.at, unit.mover.exact());
+    let own_apart = apart_from(at, own.point);
+    // The mates are tried in the order of their keys, one after another, so
+    // that nothing is allocated.
+    let mut tried: Option<(i128, i128, usize)> = None;
+    loop {
+        let mut best: Option<((i128, i128, usize), usize)> = None;
+        for (j, mate) in agents.iter().enumerate() {
+            let Some(theirs) = mate.spot else {
+                continue;
+            };
+            if j == slot
+                || mate.group != Some(group)
+                || mate.spec.layer != layer
+                || mate.homing
+                || mate.swapped
+                || mate.follow.as_ref().map(Follow::status) != Some(Status::Arrived)
+            {
+                continue;
+            }
+            let near = apart_from(at, theirs.point);
+            let there = mate.mover.exact();
+            if near + apart_from(there, own.point) >= own_apart + apart_from(there, theirs.point) {
+                continue;
+            }
+            let key = (near, apart_from(at, mate.mover.at.point), j);
+            if tried.is_some_and(|last| key <= last) {
+                continue;
+            }
+            if best.is_none_or(|(kept, _)| key < kept) {
+                best = Some((key, j));
+            }
+        }
+        let Some((key, j)) = best else {
+            return false;
+        };
+        tried = Some(key);
+        let theirs = agents[j].spot.expect("a mate has a spot, checked above");
+        let Some(path) = mesh.find_path_between(from, theirs) else {
+            continue;
+        };
+        let unit = &mut agents[slot];
+        unit.follow = Some(Follow::new(path).with_stagger(unit.id.0));
+        unit.spot = Some(theirs);
+        unit.home = None;
+        unit.swapped = true;
+        // The mate is at rest, and not going home. It goes at once if it sees
+        // its new spot, and does not wait to be quiet: the member that asked
+        // is on its way to the mate's place, a few metres off, and would keep
+        // it from ever being quiet while the mate keeps the place. If it does
+        // not see it, it waits to be quiet as a unit does that was pushed
+        // off its home.
+        let mate = &mut agents[j];
+        mate.spot = Some(own);
+        mate.home = Some(own.point);
+        mate.swapped = true;
+        mate.quiet = 0;
+        mate.home_idle = 0;
+        mate.swaps = 0;
+        mate.homing = mesh.line_of_sight(mate.mover.at, own.point).is_some();
+        mate.waiting = false;
+        mate.home_best = if mate.homing {
+            (apart_from(mate.mover.exact(), own.point)
+                .unsigned_abs()
+                .isqrt()
+                / 1000) as i64
+        } else {
+            0
+        };
+        return true;
     }
 }
 
@@ -2612,6 +2848,245 @@ mod tests {
             scene.crowd.home(scene.units[0]),
             none.crowd.home(none.units[0])
         );
+    }
+
+    // ------------------------------------------------------ swapping spots
+    //
+    // A member of a group that is on its way swaps spots with a mate that has
+    // arrived (see `CrowdSettings::spot_swap_after`). These test the swap
+    // itself, on the lattice of `Scene`, 3 by 3: the group is sent to the spots
+    // its units stand on, with unit 0 (whose spot is the centre) pushed out,
+    // 3300 mm below it, and the group's route is the one point `CENTRE`; the
+    // swap is asked for by a call of `swap_spots`, with no tick between, so that
+    // the answer is the one the rule gives for the state it is in. The runs
+    // of the whole group are in `tests/suite/groups.rs`.
+
+    /// The 3 by 3 lattice sent as a group, with `spot_swap_after` as given, its
+    /// unit `k` on layer `layer_of(k)`, and one tick run, in which the eight on
+    /// their spots arrive: unit 0, 3300 mm below the centre, is on its way.
+    fn walking_group(spot_swap_after: u32, layer_of: impl Fn(usize) -> u16) -> Scene {
+        let mut settings = CrowdSettings {
+            spot_swap_after,
+            ..CrowdSettings::default()
+        };
+        // The corner of the route is the centre, and the units on spots 1100
+        // or 1556 mm from it have to be within reach of it to pass it where
+        // they stand.
+        settings.follow.corner_reach = 2000;
+        let mut scene = Scene::with_layers(1, settings, false, layer_of);
+        scene.push_out(0, 1);
+        let places: Vec<Location> = scene
+            .spots
+            .iter()
+            .map(|&spot| scene.mesh.nearest(spot, 0).unwrap())
+            .collect();
+        let route = scene.mesh.find_path_toward(CENTRE, CENTRE, 500).unwrap();
+        let routes = [(0, route.clone()), (1, route)];
+        let group = scene
+            .crowd
+            .move_group_by_layer(&[&scene.mesh, &scene.mesh], &scene.units, &routes, &places)
+            .unwrap();
+        scene.group = Some(group);
+        scene.run(1);
+        let arrived = scene
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::Arrived(_)))
+            .count();
+        assert_eq!(arrived, 8, "{:?}", scene.events);
+        scene.events.clear();
+        scene
+    }
+
+    /// Unit `k` of the scene asks to swap spots, as `update_routes` does, and
+    /// is answered; and `swapped` is cleared in every unit as the next tick
+    /// does, if `next_tick`.
+    fn ask(scene: &mut Scene, k: usize, next_tick: bool) -> bool {
+        let Scene { mesh, crowd, .. } = scene;
+        let swapped = swap_spots(&mut crowd.agents, &[&*mesh, &*mesh], k);
+        if next_tick {
+            for agent in &mut crowd.agents {
+                agent.swapped = false;
+            }
+        }
+        swapped
+    }
+
+    fn spot_of(scene: &Scene, k: usize) -> Option<Point> {
+        scene.crowd.spot(scene.units[k]).map(|spot| spot.point)
+    }
+
+    #[test]
+    fn a_member_that_swapped_spots_does_not_swap_back_and_the_mate_goes_at_once() {
+        let mut scene = walking_group(20, |_| 0);
+        // Unit 0 is on its way, at (20000, 6700), 3300 mm below the centre (a
+        // tick has not moved it a millimetre); the other eight are on their
+        // spots, at rest, and arrived. The mates' spots, nearest to unit 0
+        // first, are those of unit 2, (20000, 8900), at 2200 mm, then unit 1
+        // and unit 3, at 2460 mm. Unit 2's is the nearest, and passes the
+        // test: the distances from the two to the spots they would have are
+        // 2200 mm and 1100 mm, 6.05 million mm squared, against 3300 mm and
+        // 0 now, 10.89 million.
+        let before = scene.places()[0];
+        assert_eq!(before, p(20_000, 6700));
+        assert!(scene.crowd.agents[0].group.is_some());
+        let mate_home = scene.crowd.home(scene.units[2]);
+        assert_eq!(mate_home, Some(p(20_000, 8900)));
+        assert!(!scene.crowd.agents[2].homing);
+        assert!(ask(&mut scene, 0, false));
+        assert_eq!(spot_of(&scene, 0), Some(p(20_000, 8900)));
+        assert_eq!(spot_of(&scene, 2), Some(CENTRE));
+        // The unit has the route to its new spot, and no home until it gets
+        // there; the mate has the centre for its home, and is on its way to it
+        // at once, as it sees it, and is still arrived.
+        let agents = &scene.crowd.agents;
+        assert_eq!(agents[0].home, None);
+        assert_eq!(
+            agents[0].follow.as_ref().unwrap().points().last(),
+            Some(&p(20_000, 8900))
+        );
+        assert_eq!(agents[0].follow.as_ref().unwrap().status(), Status::Moving);
+        assert_eq!(agents[2].home, Some(CENTRE));
+        assert!(agents[2].homing);
+        assert_eq!(agents[2].follow.as_ref().unwrap().status(), Status::Arrived);
+        assert!(agents[0].swapped && agents[2].swapped);
+        // Asked again in the same tick, it is not answered by the mate that
+        // swapped (the next tick clears the mark), and no other will do:
+        // unit 0 is nearer to its new spot, 2200 mm, than to any of the others.
+        assert!(!ask(&mut scene, 0, true));
+        assert_eq!(spot_of(&scene, 0), Some(p(20_000, 8900)));
+        // Asked again in the next tick, it still does not swap back: with unit
+        // 2 the two would stand 3300 mm and 0 mm from the spots they would
+        // have, 10.89 million, where now they stand 2200 and 1100 mm from
+        // theirs, 6.05 million. Nor does it swap with any other mate, whose
+        // spots are further from it than its own.
+        assert!(!ask(&mut scene, 0, true));
+        assert_eq!(spot_of(&scene, 0), Some(p(20_000, 8900)));
+        assert_eq!(spot_of(&scene, 2), Some(CENTRE));
+        for k in [1, 3, 4, 5, 6, 7, 8] {
+            assert_eq!(spot_of(&scene, k), Some(scene.spots[k]), "unit {k}");
+        }
+    }
+
+    #[test]
+    fn the_mate_is_of_the_group_and_the_layer_arrived_and_not_taken_already() {
+        // From unit 0, at (20000, 6700), the spots of units 1 and 3,
+        // (18900, 8900) and (21100, 8900), are each 6.05 million mm squared
+        // away (1100 across and 2200 up), and unit 2's, (20000, 8900), 4.84
+        // million. Each of the three passes the second test, that the two are
+        // nearer to the spots they would have together than now (10.89 million
+        // now, and 6.05 + 1.21 = 7.26 with unit 2, 6.05 + 2.42 = 8.47 with
+        // unit 1 or 3). The mates of units 4 to 8 do not: the spot of unit 4,
+        // (18900, 10000), is 12.10 million away, and 12.10 + 1.21 is more than
+        // 10.89. So the order is 2, then 1 and 3, who are as near to it and as
+        // far from where unit 0 stands, and so come in the order of their ids.
+        // Unit 0 takes the first of them that is a mate:
+        //
+        // - with nothing in the way, unit 2;
+        // - with unit 2 on layer 1, unit 1;
+        // - with unit 2 in no group, unit 1: it is not taken, and says nothing
+        //   (it has no spot, and keeps its home);
+        // - with unit 2 swapped already in this tick, unit 1;
+        // - with unit 2 not arrived (it is still on its way), unit 1;
+        // - with unit 2 going home, unit 1;
+        // - with units 1, 2 and 3 on layer 1, none: unit 0 does not swap, and
+        //   nothing about it or any unit changes.
+        type Make = fn(&mut Scene);
+        let cases: [(&str, Make, Option<usize>); 7] = [
+            ("nothing in the way", |_| {}, Some(2)),
+            (
+                "unit 2 on layer 1",
+                |scene| scene.crowd.agents[2].spec.layer = 1,
+                Some(1),
+            ),
+            (
+                "unit 2 in no group",
+                |scene| scene.crowd.agents[2].group = None,
+                Some(1),
+            ),
+            (
+                "unit 2 swapped already",
+                |scene| scene.crowd.agents[2].swapped = true,
+                Some(1),
+            ),
+            (
+                "unit 2 on its way",
+                |scene| {
+                    scene.crowd.agents[2].follow =
+                        Some(Follow::through(vec![p(20_000, 8900), CENTRE]))
+                },
+                Some(1),
+            ),
+            (
+                "unit 2 going home",
+                |scene| scene.crowd.agents[2].homing = true,
+                Some(1),
+            ),
+            (
+                "units 1, 2 and 3 on layer 1",
+                |scene| {
+                    for k in 1..=3 {
+                        scene.crowd.agents[k].spec.layer = 1;
+                    }
+                },
+                None,
+            ),
+        ];
+        for (what, make, partner) in cases {
+            let mut scene = walking_group(20, |_| 0);
+            make(&mut scene);
+            let spots: Vec<Option<Location>> =
+                scene.units.iter().map(|&id| scene.crowd.spot(id)).collect();
+            let homes = scene.homes();
+            assert_eq!(ask(&mut scene, 0, false), partner.is_some(), "{what}");
+            match partner {
+                Some(k) => {
+                    assert_eq!(spot_of(&scene, 0), Some(scene.spots[k]), "{what}");
+                    assert_eq!(scene.crowd.home(scene.units[k]), Some(CENTRE), "{what}");
+                    assert!(scene.crowd.agents[k].swapped, "{what}");
+                    // Units that did not swap changed in nothing.
+                    for j in (1..9).filter(|&j| j != k) {
+                        assert_eq!(scene.homes()[j], homes[j], "{what}: unit {j}");
+                        assert_eq!(
+                            scene.crowd.spot(scene.units[j]),
+                            spots[j],
+                            "{what}: unit {j}"
+                        );
+                    }
+                }
+                None => {
+                    assert_eq!(scene.homes(), homes, "{what}");
+                    let now: Vec<Option<Location>> =
+                        scene.units.iter().map(|&id| scene.crowd.spot(id)).collect();
+                    assert_eq!(now, spots, "{what}");
+                    assert!(scene.crowd.agents.iter().all(|agent| !agent.swapped));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_unit_in_no_group_or_with_no_spot_has_nobody_to_swap_with() {
+        // Unit 0 as it is would swap with unit 2 (see the test above). In no
+        // group, or with no spot, it swaps with nobody, and no unit changes.
+        for (what, make) in [
+            (
+                "in no group",
+                (|agent: &mut Agent| agent.group = None) as fn(&mut Agent),
+            ),
+            ("with no spot", |agent| agent.spot = None),
+        ] {
+            let mut scene = walking_group(20, |_| 0);
+            make(&mut scene.crowd.agents[0]);
+            let homes = scene.homes();
+            assert!(!ask(&mut scene, 0, false), "{what}");
+            assert!(
+                scene.crowd.agents.iter().all(|agent| !agent.swapped),
+                "{what}"
+            );
+            assert_eq!(scene.homes(), homes, "{what}");
+            assert_eq!(spot_of(&scene, 2), Some(scene.spots[2]), "{what}");
+        }
     }
 
     // ------------------------------------------------------------ waiting
