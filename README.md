@@ -229,8 +229,11 @@ obstacles leave.
   as long between near ones, as routes among the obstacles alone: there is
   more ground to search, and fewer routes are straight. Pricing the search
   also made routes on ground with no cost area a little slower than they were
-  before there were costs: 0 to 7 per cent by the line of the example, about
-  5 per cent on the far routes, measured on a busy machine.
+  before there were costs: the same routes take 2.3 to 2.9 per cent more
+  instructions (counted on plain ground, among 600 obstacles and on generated
+  ground), all of it in the two places that read a cost. The lines of the
+  example moved by more than that, 0 to 7 per cent, because the machine was
+  busy when they were timed.
 - **The same everywhere.** Obstacle ids are handed out in order and never
   reused, and the ground depends only on which obstacles are down, not on the
   order they came and went in.
