@@ -8,7 +8,7 @@ use std::fmt;
 use std::ops::{Range, RangeInclusive};
 
 use crate::geom::{Coord, Point, cross, dist_sq};
-use crate::live::Live;
+use crate::live::{Live, ORDINARY_COST};
 
 /// How far, in millimetres, a corner may dent inwards and still count as
 /// convex.
@@ -103,6 +103,12 @@ pub enum MeshError {
         /// Which of its edges; edge `i` runs from corner `i` to corner `i + 1`.
         edge: usize,
     },
+    /// A cost area costs less than [`ORDINARY_COST`]. Ground is never cheaper
+    /// than ordinary ground, so nothing is laid.
+    CostBelowOrdinary {
+        /// The cost that was given.
+        cost: u16,
+    },
 }
 
 impl fmt::Display for MeshError {
@@ -144,6 +150,9 @@ impl fmt::Display for MeshError {
                     f,
                     "polygon {polygon} edge {edge} has a link that is not answered"
                 )
+            }
+            Self::CostBelowOrdinary { cost } => {
+                write!(f, "cost {cost} is below the ordinary cost {ORDINARY_COST}")
             }
         }
     }
@@ -304,6 +313,26 @@ impl NavMesh {
                 poly: PolyId(polygon),
                 point,
             })
+    }
+
+    /// The cost of the ground a route from `at` starts on, in thousandths of
+    /// the ordinary price: [`ORDINARY_COST`] unless a cost area (see
+    /// [`ObstacleKind::Costly`](crate::ObstacleKind::Costly)) lies over it,
+    /// and the largest cost of the cost areas that do. Ground to be avoided
+    /// has its cost too.
+    ///
+    /// The piece is found as [`find_path_between`](NavMesh::find_path_between)
+    /// finds the start of a route: the polygon `at.poly`, and in it the piece
+    /// that holds `at.point`, or is within rounding of it. On the border of
+    /// two pieces the point is on both, and the answer is that of the piece
+    /// the route code takes.
+    ///
+    /// `None` for a location on no piece: under a blocking obstacle, off the
+    /// mesh, or with a polygon the mesh does not have. A route from there is
+    /// `None` too.
+    pub fn cost_at(&self, at: Location) -> Option<u16> {
+        let node = self.piece_in(at.poly.index(), at.point)?;
+        Some(self.live.piece(node).cost)
     }
 
     /// The edges of a polygon, as indices into the edge arrays.

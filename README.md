@@ -40,7 +40,9 @@ file formats with it.
   is marked.
 - **Obstruct.** `add_obstacle` and `remove_obstacle` lay a convex shape over
   the mesh and lift it again. `edit_obstacles` changes many at once.
-  `geom::grow_convex` grows a shape by a unit's clearance.
+  `geom::grow_convex` grows a shape by a unit's clearance. A shape can also
+  be a cost area, ground that costs more to cross, and `cost_at` reads the
+  cost back. Routes do not read it yet: see Obstacles.
 - **Move.** `Mover` carries a unit over the ground a tick at a time, within
   the speed, acceleration, braking and turn rate of its `Kinematics`, sliding
   along walls. `Follow` steers it along a route and says when it has arrived,
@@ -147,9 +149,27 @@ An obstacle is a convex shape laid over a mesh after it is built. The
 polygons of the mesh never change; lookups and routes see the ground the
 obstacles leave.
 
-- **Two kinds.** `Blocked` ground is off the mesh: a building, a wall, a rock.
-  `Avoid` ground turns other routes away, but a route that starts on it may
-  leave and a goal on it is moved to its edge: a unit standing still.
+- **Three kinds.** `Blocked` ground is off the mesh: a building, a wall, a
+  rock. `Avoid` ground turns other routes away, but a route that starts on it
+  may leave and a goal on it is moved to its edge: a unit standing still.
+  `Costly` ground stays walkable and costs more to cross: see Cost areas.
+- **Cost areas.** `Costly(cost)` is ground as good to walk on as any, but
+  dearer. The cost is the price of the ground in thousandths of the ordinary
+  price, a `u16`: `ORDINARY_COST` (1000) is ordinary, 2000 makes each metre
+  count as two, and the top is 65 535. A cost below 1000 is refused with
+  `MeshError::CostBelowOrdinary`, and nothing is laid. A cost area takes
+  nothing off the mesh and cuts no way, so it changes no island. Where cost
+  areas overlap the largest cost wins, whichever was laid first. `Avoid`
+  ground laid over a cost area is avoided and keeps the cost, and a cost area
+  laid over avoided ground leaves it avoided. `Blocked` ground over a cost
+  area is off the mesh, as anywhere. To change a cost, lift the area and lay
+  another in the same `edit_obstacles`.
+- **Reading a cost.** `cost_at(location)` gives the cost of the ground a
+  route from `location` starts on, found as `find_path_between` finds the
+  start of a route. A location on no ground, under a `Blocked` shape or off
+  the mesh, gives `None`. Routes, straight walks, followers and
+  crowds do not read the cost yet: they treat ground that costs more as
+  ordinary ground. That comes with the next change of Milestone 6.
 - **Per unit class.** Lay an obstacle on the mesh of every class that cannot
   cross it, grown by that class's clearance, and leave it off the meshes of
   classes that crush it.
@@ -516,8 +536,11 @@ let group = crowd.move_group(&[&mesh], &units, route, &mine).unwrap();
   Otherwise it is the shortest one through the ground A* picked, with any
   corner dropped that the corner before it can see past. That is good, but
   not provably the shortest.
-- **Kinds of ground.** Ground is ordinary, avoided or blocked. There is no
-  cost per area.
+- **Kinds of ground.** Ground is ordinary, avoided or blocked, and may carry
+  a cost from a cost area (see Obstacles). Nothing reads the cost yet: routes,
+  straight walks, followers and crowds treat ground that costs more as
+  ordinary ground. A cost belongs to an area laid over the mesh, not to a
+  polygon or a cell of the terrain, and no ground is cheaper than ordinary.
 - **Line of sight.** `line_of_sight` answers yes or no. `cast` gives the point
   of impact, rounded to the millimetre, which is on the ground to within 2 mm.
 - **Corners of wall.** A stretch of wall is the part along one piece of
@@ -671,12 +694,15 @@ Rust 1.98 or newer, edition 2024; the toolchain is pinned in
    shown to be cut. Following a corridor of polygons, repaired as a unit is
    pushed, was built and measured, made crowds worse, and was dropped: see
    Avoiding under Limits.
-6. **Later.** Heights; a minimum turning radius; a cost per area; provably
-   shortest routes; links along part of an edge; tiles, streaming and
-   serialisation; jump and point-to-point links; generation from arbitrary 3D
-   geometry; flying and swimming volumes; debug tooling; ORCA as a second
-   avoider; formations that hold a shape on the way; flow fields for very large
-   groups; saving a crowd to bytes.
+6. **A cost per area.** In progress (Milestone 6). Ground that carries a cost
+   can be laid, combined, lifted and read back with `cost_at`. Routes do not
+   read it yet: see Kinds of ground under Limits.
+7. **Later.** Heights; a minimum turning radius; provably shortest routes;
+   links along part of an edge; tiles, streaming and serialisation; jump and
+   point-to-point links; generation from arbitrary 3D geometry; flying and
+   swimming volumes; debug tooling; ORCA as a second avoider; formations that
+   hold a shape on the way; flow fields for very large groups; saving a crowd
+   to bytes.
 
 ## Tests
 
@@ -698,6 +724,7 @@ The suite lives in `tests/suite/`, one module per flow:
 | `lookup` | `locate`, `nearest` and `contains` |
 | `paths` | Routes with known answers, on hand-made meshes and maps drawn as text |
 | `obstacles` | Laying, lifting and routing round obstacles of both kinds |
+| `costs` | Cost areas: read back with `cost_at`; the largest cost where they overlap, in either order; `Avoid` and `Blocked` laid over them; lifting and changing them; an area that sticks out past the walls; costs below 1000 refused; a corridor they do not cut; random maps and which places connect |
 | `sight` | Straight-line tests, and ground that overlaps |
 | `corners` | The walls at each corner of a route: worked out by hand on an L, a building passed on each hand, ground to be avoided and a winding corridor; ground that overlaps; routes that are stale or nonsense; and on random maps, the walls against `walls_near`, the hand of each wall worked out again, and the same answers when a map is built twice or moved |
 | `motion` | Angles, limits, `cast`, `move_along`, `walls_near` and `Mover`, with known answers and on random maps; and two obstacles that meet at a point, which no move passes: a move through the point, a move to it and a slide along a wall into it, a `Mover` driven at it and one pushed at it, obstacles at an angle, a point in the middle of an edge of the ground, two polygons that touch at a corner, and random grids of blocks laid corner to corner, where no move ends further off by route than it is long |

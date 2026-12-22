@@ -9,11 +9,19 @@
 //! re-links only those and their neighbours. The islands are brought up to
 //! date from those polygons too, unless one may have split, joined another,
 //! appeared or gone: then every piece is numbered again.
+//!
+//! A cost area cuts the polygons as any obstacle does, but the part under it
+//! stays ground, and each piece carries the cost of the ground it is.
 
 use std::collections::BTreeMap;
 
 use crate::geom::{Coord, Point, closest_on_segment, cross, dist_sq, dot, split_point};
 use crate::mesh::{CONVEX_SLACK, MeshError, NavMesh, check_polygon};
+
+/// The cost of ordinary ground, in thousandths of the ordinary price: 1000, so
+/// the ordinary price itself. Ground that no cost area lies over costs this,
+/// and a cost area (see [`ObstacleKind::Costly`]) may not cost less.
+pub const ORDINARY_COST: u16 = 1000;
 
 /// Marks a piece that belongs to no island.
 pub(crate) const NO_ISLAND: u32 = u32::MAX;
@@ -29,6 +37,21 @@ pub enum ObstacleKind {
     /// Routes may not enter the ground, but one that starts on it may leave,
     /// and a goal on it is moved to its edge: a unit standing still.
     Avoid,
+    /// The ground stays walkable but costs more to cross. The number is the
+    /// price of the ground in thousandths of the ordinary price:
+    /// [`ORDINARY_COST`] (1000) is ordinary, 2000 makes each metre count as
+    /// two, and the top is 65 535. A number below [`ORDINARY_COST`] is
+    /// refused. Where cost areas overlap, the largest cost wins, whichever was
+    /// laid first.
+    ///
+    /// A cost area over ground to be avoided leaves it avoided, and an
+    /// [`Avoid`](ObstacleKind::Avoid) obstacle over a cost area leaves its
+    /// cost: where both lie, the ground is avoided and costs more. Under a
+    /// [`Blocked`](ObstacleKind::Blocked) obstacle the ground is off the mesh.
+    ///
+    /// The cost is read back with [`NavMesh::cost_at`]. Routes do not read it
+    /// yet.
+    Costly(u16),
 }
 
 /// Names an obstacle on the mesh it was added to. Ids are handed out in
@@ -66,6 +89,8 @@ pub(crate) struct Link {
     /// Whether the piece it opens onto is ground to be avoided. Kept here
     /// so that a search need not look at the piece to find out.
     pub(crate) avoid: bool,
+    /// The cost of the piece it opens onto, kept here as `avoid` is.
+    pub(crate) cost: u16,
 }
 
 #[derive(Clone, Debug)]
@@ -75,6 +100,9 @@ pub(crate) struct Piece {
     pub(crate) links: Vec<Link>,
     /// Inside an [`ObstacleKind::Avoid`] obstacle.
     pub(crate) avoid: bool,
+    /// The price of the ground in thousandths of the ordinary price:
+    /// [`ORDINARY_COST`], or the largest cost of the cost areas it is inside.
+    pub(crate) cost: u16,
     /// The connected group of ordinary ground this piece is in.
     pub(crate) island: u32,
     lo: Point,
@@ -82,7 +110,7 @@ pub(crate) struct Piece {
 }
 
 impl Piece {
-    fn new(corners: Vec<Point>, tags: Vec<Tag>, avoid: bool) -> Self {
+    fn new(corners: Vec<Point>, tags: Vec<Tag>, avoid: bool, cost: u16) -> Self {
         let (mut lo, mut hi) = (corners[0], corners[0]);
         for p in &corners {
             lo = Point::new(lo.x.min(p.x), lo.y.min(p.y));
@@ -93,6 +121,7 @@ impl Piece {
             tags,
             links: Vec::new(),
             avoid,
+            cost,
             island: NO_ISLAND,
             lo,
             hi,
@@ -164,7 +193,8 @@ impl Live {
     }
 
     /// Numbers the connected groups of ordinary ground afresh. Avoided
-    /// ground is in none: a route may leave it but not cross it.
+    /// ground is in none: a route may leave it but not cross it. Ground that
+    /// costs more is ordinary ground, and joins and splits nothing.
     fn number_islands(&mut self) {
         self.first.clear();
         let mut total = 0;
@@ -238,6 +268,17 @@ impl Live {
                 .flatten()
                 .map(|piece| piece.island)
                 .eq(islands)
+    }
+
+    /// Whether every link has the flag and the cost of the piece it opens
+    /// onto.
+    fn links_are_current(&self) -> bool {
+        self.pieces.iter().flatten().all(|piece| {
+            piece.links.iter().all(|link| {
+                let onto = self.piece(link.to);
+                link.avoid == onto.avoid && link.cost == onto.cost
+            })
+        })
     }
 
     /// Before the polygons in `dirty` are cut again: the pieces round them
@@ -426,8 +467,16 @@ impl ObstacleEdit<'_> {
     /// mesh is for (see [`grow_convex`](crate::geom::grow_convex)).
     ///
     /// The shape is checked as a polygon of a mesh is; an error names
-    /// polygon 0.
+    /// polygon 0. A cost area (see [`ObstacleKind::Costly`]) with a cost
+    /// below [`ORDINARY_COST`] is refused with
+    /// [`MeshError::CostBelowOrdinary`]. Nothing is laid when this returns an
+    /// error.
     pub fn add(&mut self, corners: &[Point], kind: ObstacleKind) -> Result<ObstacleId, MeshError> {
+        if let ObstacleKind::Costly(cost) = kind
+            && cost < ORDINARY_COST
+        {
+            return Err(MeshError::CostBelowOrdinary { cost });
+        }
         if let Some(vertex) = corners.iter().position(|v| !v.in_range()) {
             return Err(MeshError::CoordinateOutOfRange { vertex });
         }
@@ -576,12 +625,13 @@ impl NavMesh {
             corners,
             edges.map(|edge| Tag::Base(edge as u32)).collect(),
             false,
+            ORDINARY_COST,
         )
     }
 
     /// Records a checked obstacle and marks the polygons under it.
     fn place(&mut self, corners: &[Point], kind: ObstacleKind) -> ObstacleId {
-        let shape = Piece::new(corners.to_vec(), Vec::new(), false);
+        let shape = Piece::new(corners.to_vec(), Vec::new(), false, ORDINARY_COST);
         let (lo, hi) = (shape.lo, shape.hi);
         let mut polygons = Vec::new();
         if self.polygon_count() > 0 {
@@ -671,6 +721,10 @@ impl NavMesh {
             self.live.islands_are_fresh(),
             "the islands differ from a fresh count"
         );
+        debug_assert!(
+            self.live.links_are_current(),
+            "a link differs from the piece it opens onto"
+        );
     }
 
     /// Cuts every obstacle on a polygon out of it, in the order they were
@@ -724,6 +778,7 @@ impl NavMesh {
                                 from: low,
                                 until: high,
                                 avoid: pieces[back.piece as usize].avoid,
+                                cost: pieces[back.piece as usize].cost,
                             },
                         ));
                         let here = (polygon as u32, ahead.piece);
@@ -734,6 +789,7 @@ impl NavMesh {
                                 from: high,
                                 until: low,
                                 avoid: pieces[ahead.piece as usize].avoid,
+                                cost: pieces[ahead.piece as usize].cost,
                             },
                         ));
                     }
@@ -770,6 +826,7 @@ impl NavMesh {
                                 from: low,
                                 until: high,
                                 avoid: self.live.pieces[other][y.piece as usize].avoid,
+                                cost: self.live.pieces[other][y.piece as usize].cost,
                             },
                         ));
                     }
@@ -875,6 +932,13 @@ fn merge(mut links: Vec<(u32, Link)>, corners: &[Point]) -> Vec<Link> {
 /// turn: what lies outside an edge is kept as a piece of its own, and what
 /// lies inside goes on to the next edge. What is left after the last edge
 /// is the part under the obstacle.
+///
+/// What lies outside keeps the piece's flag and cost. What is under the
+/// obstacle is dropped if the obstacle is [`Blocked`](ObstacleKind::Blocked);
+/// kept as ground to be avoided, with the piece's cost, if it is
+/// [`Avoid`](ObstacleKind::Avoid); and kept with the piece's flag and the
+/// larger of the piece's cost and the obstacle's if it is
+/// [`Costly`](ObstacleKind::Costly).
 fn cut_out(pieces: Vec<Piece>, id: u32, obstacle: &Obstacle) -> Vec<Piece> {
     let mut kept = Vec::with_capacity(pieces.len() + obstacle.corners.len());
     for piece in pieces {
@@ -907,10 +971,17 @@ fn cut_out(pieces: Vec<Piece>, id: u32, obstacle: &Obstacle) -> Vec<Piece> {
                 kept.extend(
                     peeled
                         .into_iter()
-                        .map(|(c, t)| Piece::new(c, t, piece.avoid)),
+                        .map(|(c, t)| Piece::new(c, t, piece.avoid, piece.cost)),
                 );
-                if obstacle.kind == ObstacleKind::Avoid {
-                    kept.push(Piece::new(corners, tags, true));
+                match obstacle.kind {
+                    ObstacleKind::Blocked => {}
+                    ObstacleKind::Avoid => {
+                        kept.push(Piece::new(corners, tags, true, piece.cost));
+                    }
+                    ObstacleKind::Costly(cost) => {
+                        let cost = piece.cost.max(cost);
+                        kept.push(Piece::new(corners, tags, piece.avoid, cost));
+                    }
                 }
             }
         }
@@ -1121,5 +1192,89 @@ mod tests {
         mesh.remove_obstacle(id);
         assert!(mesh.live.islands_are_fresh());
         assert_eq!(islands(&mesh), [0, 1, 0, 2, 2, 2, 2, 2, 2]);
+    }
+
+    /// The island of the ground at each of `probes`, numbered in the order
+    /// the islands are first met: `None` where there is no ordinary ground,
+    /// off the mesh or avoided.
+    fn islands_at(mesh: &NavMesh, probes: &[Point]) -> Vec<Option<usize>> {
+        let mut met: Vec<u32> = Vec::new();
+        probes
+            .iter()
+            .map(|&q| {
+                let piece = mesh.live.piece(mesh.piece_at(q)?);
+                if piece.avoid {
+                    return None;
+                }
+                let at = met.iter().position(|&island| island == piece.island);
+                Some(at.unwrap_or_else(|| {
+                    met.push(piece.island);
+                    met.len() - 1
+                }))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cost_areas_change_no_island() {
+        let (mut near, mut fresh) = (0, 0);
+        for seed in 1..=6_u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let (cols, rows) = (14, 10);
+            let mut mesh = holed_grid(&mut rng, cols, rows);
+            let mut edit = mesh.edit_obstacles();
+            for k in 0..12 {
+                let kind = if k % 3 == 0 {
+                    ObstacleKind::Blocked
+                } else {
+                    ObstacleKind::Avoid
+                };
+                edit.add(&rectangle(&mut rng, cols, rows), kind).unwrap();
+            }
+            drop(edit);
+            let probes: Vec<Point> = (0..cols as i32 * 4)
+                .flat_map(|x| (0..rows as i32 * 4).map(move |y| (x, y)))
+                .map(|(x, y)| Point::new(x * 1000 + 333, y * 1000 + 333))
+                .collect();
+            let before = islands_at(&mesh, &probes);
+
+            let mut down = Vec::new();
+            for step in 0..60 {
+                let counted = mesh.live.fresh_counts;
+                let mut edit = mesh.edit_obstacles();
+                if !down.is_empty() && step % 3 == 2 {
+                    let id = down.swap_remove(rng.below(down.len()));
+                    assert!(edit.remove(id));
+                } else {
+                    let cost = ORDINARY_COST + 1 + rng.below(5000) as u16;
+                    let shape = rectangle(&mut rng, cols, rows);
+                    let id = edit.add(&shape, ObstacleKind::Costly(cost)).unwrap();
+                    down.push(id);
+                }
+                drop(edit);
+                assert!(mesh.live.islands_are_fresh(), "seed {seed}, step {step}");
+                assert!(mesh.live.links_are_current(), "seed {seed}, step {step}");
+                assert_eq!(
+                    islands_at(&mesh, &probes),
+                    before,
+                    "seed {seed}, step {step}"
+                );
+                if mesh.live.fresh_counts == counted {
+                    near += 1;
+                } else {
+                    fresh += 1;
+                }
+            }
+        }
+        // Ground that costs more splits and joins nothing, so the islands are
+        // nearly always brought up to date from the polygons that changed.
+        assert!(near > 5 * fresh, "{near} near, {fresh} afresh");
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_link_and_a_piece_hold_a_cost_in_the_room_they_had() {
+        assert_eq!(size_of::<Link>(), 28);
+        assert_eq!(size_of::<Piece>(), 96);
     }
 }

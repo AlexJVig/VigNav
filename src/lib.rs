@@ -228,7 +228,7 @@ pub use follow::{Follow, FollowSettings, Status};
 pub use generate::{GenerateError, Layer, Terrain};
 pub use geom::{Coord, Point};
 pub use group::{GroupId, assign};
-pub use live::{ObstacleEdit, ObstacleId, ObstacleKind};
+pub use live::{ORDINARY_COST, ObstacleEdit, ObstacleId, ObstacleKind};
 pub use mesh::{Location, MeshError, NavMesh, PolyId};
 pub use motion::{Hit, Kinematics, Mover, Velocity};
 pub use path::{Path, PathError};
