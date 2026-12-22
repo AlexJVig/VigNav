@@ -375,21 +375,46 @@ fn on_walk(a: Point, b: Point, p: Point) -> bool {
 /// start, the member heads for the second point as it is, and its [`Follow`]
 /// says what is wrong. A route of one point is a goal at the start, and its
 /// second point is itself.
+///
+/// A member that can see the second point, but not as a follower sees (see
+/// [`Follow::update`]: the straight walk steps onto ground that costs more than
+/// the ground it steps from, as when a cost area lies across it), would undo
+/// the route's choice by walking straight to it, as the route goes round such
+/// ground where that is cheaper. It gets a route of its own to the second point
+/// instead, by `find_path_between` too, and the rest of the route from there
+/// on; if there is none it heads straight for the second point as it is. A
+/// member that stands inside a cost area, with no ground that costs more
+/// between it and the second point, sees the second point as a follower does
+/// and heads straight for it, as it does with no cost area on the mesh; and no
+/// member is sent to the start of the route for standing on dear ground, which
+/// would crowd the members onto one point. With no cost area on the mesh the
+/// own-route case never comes up.
 pub(crate) fn member_route(mesh: &NavMesh, at: Location, route: &Path, spot: Point) -> Follow {
     let mut points = vec![at.point];
     let ahead = route.points.get(1).or(route.points.first());
     if let Some(&ahead) = ahead {
-        if mesh.line_of_sight(at, ahead).is_none() {
-            let start = route.points[0];
-            let there = route
-                .corridor
-                .first()
-                .filter(|poly| poly.index() < mesh.polygon_count())
-                .map(|&poly| Location { poly, point: start })
-                .or_else(|| mesh.nearest(start, CONVEX_SLACK as Coord));
-            if let Some(path) = there.and_then(|there| mesh.find_path_between(at, there)) {
-                points = path.points;
+        match mesh.line_of_sight(at, ahead) {
+            None => {
+                let start = route.points[0];
+                let there = route
+                    .corridor
+                    .first()
+                    .filter(|poly| poly.index() < mesh.polygon_count())
+                    .map(|&poly| Location { poly, point: start })
+                    .or_else(|| mesh.nearest(start, CONVEX_SLACK as Coord));
+                if let Some(path) = there.and_then(|there| mesh.find_path_between(at, there)) {
+                    points = path.points;
+                }
             }
+            // The way is clear, and the second point is where the sight
+            // arrives, but the way steps up onto ground that costs more than
+            // the ground it leaves.
+            Some(there) if mesh.sight_no_dearer(at, ahead).is_none() => {
+                if let Some(path) = mesh.find_path_between(at, there) {
+                    points = path.points;
+                }
+            }
+            Some(_) => {}
         }
         let rest = if route.points.len() > 1 {
             &route.points[1..]
@@ -406,9 +431,233 @@ pub(crate) fn member_route(mesh: &NavMesh, at: Location, route: &Path, spot: Poi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::live::ObstacleKind;
 
     fn p(x: Coord, y: Coord) -> Point {
         Point::new(x, y)
+    }
+
+    /// A 100 m square of ground in one polygon, with a 10 m square in the middle
+    /// of it that costs `cost` (nothing laid if it is 1000), and with a wall
+    /// laid 40 m to the right of the middle if `wall` is set: from 40 m to 60 m
+    /// up, a metre wide.
+    fn field(cost: u16, wall: bool) -> NavMesh {
+        let side = 100_000;
+        let corners = [p(0, 0), p(side, 0), p(side, side), p(0, side)];
+        let mut mesh = NavMesh::from_polygons(&corners, &[[0, 1, 2, 3]]).unwrap();
+        let shape = |x0, y0, x1, y1| [p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y1)];
+        if cost > 1000 {
+            let area = shape(45_000, 45_000, 55_000, 55_000);
+            mesh.add_obstacle(&area, ObstacleKind::Costly(cost))
+                .unwrap();
+        }
+        if wall {
+            let wall = shape(85_000, 40_000, 86_000, 60_000);
+            mesh.add_obstacle(&wall, ObstacleKind::Blocked).unwrap();
+        }
+        mesh
+    }
+
+    fn standing(mesh: &NavMesh, q: Point) -> Location {
+        mesh.nearest(q, 0).unwrap()
+    }
+
+    /// Whether any of the legs of `points` goes more than 2 mm inside the area
+    /// of `field`, sampled every 50 mm.
+    fn crosses_the_area(points: &[Point]) -> bool {
+        let inside = |q: Point| {
+            let depth = (q.x - 45_000)
+                .min(55_000 - q.x)
+                .min(q.y - 45_000)
+                .min(55_000 - q.y);
+            depth > 2
+        };
+        points.windows(2).any(|leg| {
+            let steps = (crate::geom::dist(leg[0], leg[1]) / 50).max(1);
+            (0..=steps).any(|k| {
+                let along = |a: Coord, b: Coord| a + (i64::from(b - a) * k / steps) as Coord;
+                inside(p(along(leg[0].x, leg[1].x), along(leg[0].y, leg[1].y)))
+            })
+        })
+    }
+
+    #[test]
+    fn a_member_that_sees_the_second_point_over_ordinary_ground_heads_straight_for_it() {
+        for cost in [1000, 5000] {
+            let mesh = field(cost, false);
+            let route = mesh
+                .find_path(p(20_000, 50_000), p(80_000, 50_000), 0)
+                .unwrap();
+            // On the same side of the area as the route's second point.
+            let ahead = route.points[1];
+            let here = p(20_000, if cost == 1000 { 40_000 } else { ahead.y });
+            let spot = p(81_000, 50_000);
+            let follow = member_route(&mesh, standing(&mesh, here), &route, spot);
+            let mut expected = vec![here];
+            expected.extend_from_slice(&route.points[1..]);
+            expected.push(spot);
+            assert_eq!(follow.points(), expected, "cost {cost}");
+        }
+    }
+
+    #[test]
+    fn a_member_that_sees_the_second_point_across_a_cost_area_goes_round_it() {
+        let mesh = field(5000, false);
+        let route = mesh
+            .find_path(p(20_000, 50_000), p(80_000, 50_000), 0)
+            .unwrap();
+        let (ahead, spot) = (route.points[1], p(81_000, 50_000));
+        assert_eq!(route.points.len(), 4);
+        // The other side of the area from the route: the straight walk is
+        // clear, and goes through the area.
+        let here = p(50_000, 50_000 + 2 * (50_000 - ahead.y));
+        let at = standing(&mesh, here);
+        assert!(mesh.line_of_sight(at, ahead).is_some());
+        assert!(crosses_the_area(&[here, ahead]));
+
+        let follow = member_route(&mesh, at, &route, spot);
+        let points = follow.points();
+        assert_eq!(points[0], here);
+        assert_eq!(points[points.len() - 1], spot);
+        // The group's route from the second point on, whole.
+        assert_eq!(
+            &points[points.len() - 4..],
+            [ahead, route.points[2], route.points[3], spot]
+        );
+        // Its own way to the second point goes round, by a corner of the area.
+        assert!(points.len() > 5, "{points:?}");
+        assert!(!crosses_the_area(points), "{points:?}");
+    }
+
+    #[test]
+    fn a_member_on_dear_ground_heads_straight_out_over_ground_no_dearer() {
+        let mesh = field(5000, false);
+        // The route is the first unit's, from inside the area to beyond it.
+        let start = p(46_000, 50_000);
+        let route = mesh.find_path(start, p(80_000, 50_000), 0).unwrap();
+        let spot = p(81_000, 50_000);
+        for here in [
+            p(50_000, 46_000),
+            p(50_000, 54_000),
+            p(53_000, 50_000),
+            start,
+        ] {
+            let at = standing(&mesh, here);
+            assert_eq!(mesh.cost_at(at), Some(5000));
+            let follow = member_route(&mesh, at, &route, spot);
+            let points = follow.points();
+            assert_eq!(points[0], here);
+            assert_eq!(points[points.len() - 1], spot);
+            // It is not sent to the start of the route, and there is no ground
+            // that costs more between it and the second point, which lies on
+            // ordinary ground: it heads straight for it, as with no cost area
+            // on the mesh, and the rest of the route, whole, follows.
+            let mut straight = vec![here];
+            straight.extend_from_slice(&route.points[1..]);
+            straight.push(spot);
+            straight.dedup();
+            assert_eq!(points, straight, "{here:?}");
+        }
+    }
+
+    #[test]
+    fn a_member_inside_one_cost_area_does_not_cross_a_dearer_one_inside_it() {
+        // A 4000 area of 20 m, with an 8000 area of 6 m in the middle of it.
+        // The route goes round the outer one; a member in the ring between
+        // them sees the second point, at a corner of the outer area, along a
+        // line that goes through the inner one, and takes a way of its own.
+        let mut mesh = field(1000, false);
+        let shape = |x0, y0, x1, y1| [p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y1)];
+        let outer = shape(40_000, 40_000, 60_000, 60_000);
+        mesh.add_obstacle(&outer, ObstacleKind::Costly(4000))
+            .unwrap();
+        let inner = shape(47_000, 47_000, 53_000, 53_000);
+        mesh.add_obstacle(&inner, ObstacleKind::Costly(8000))
+            .unwrap();
+        let route = mesh
+            .find_path(p(20_000, 50_000), p(80_000, 50_000), 0)
+            .unwrap();
+        assert_eq!(route.points.len(), 4, "{:?}", route.points);
+        let (ahead, spot) = (route.points[1], p(81_000, 50_000));
+        let in_the_inner =
+            |q: Point| (47_002..=52_998).contains(&q.x) && (47_002..=52_998).contains(&q.y);
+        let enters_the_inner = |points: &[Point]| {
+            points.windows(2).any(|leg| {
+                let steps = (crate::geom::dist(leg[0], leg[1]) / 50).max(1);
+                (0..=steps).any(|k| {
+                    let along = |a: Coord, b: Coord| a + (i64::from(b - a) * k / steps) as Coord;
+                    in_the_inner(p(along(leg[0].x, leg[1].x), along(leg[0].y, leg[1].y)))
+                })
+            })
+        };
+        // On the far side of the inner area from the second point.
+        let here = p(
+            100_000 - ahead.x + if ahead.x < 50_000 { -1_000 } else { 1_000 },
+            100_000 - ahead.y + if ahead.y < 50_000 { -1_000 } else { 1_000 },
+        );
+        let at = standing(&mesh, here);
+        assert_eq!(mesh.cost_at(at), Some(4000), "{here:?}");
+        assert!(mesh.line_of_sight(at, ahead).is_some());
+        assert!(enters_the_inner(&[here, ahead]));
+        let follow = member_route(&mesh, at, &route, spot);
+        let points = follow.points();
+        assert_eq!(points[0], here);
+        assert!(points.len() > route.points.len() + 1, "{points:?}");
+        assert!(!enters_the_inner(points), "{points:?}");
+        // From inside the inner area itself the member sees the second point:
+        // it steps down onto the ring and out, never up.
+        let deep = standing(&mesh, p(50_000, 50_000));
+        assert_eq!(mesh.cost_at(deep), Some(8000));
+        let follow = member_route(&mesh, deep, &route, spot);
+        let mut straight = vec![p(50_000, 50_000)];
+        straight.extend_from_slice(&route.points[1..]);
+        straight.push(spot);
+        assert_eq!(follow.points(), straight);
+    }
+
+    #[test]
+    fn a_member_that_cannot_see_the_second_point_still_goes_to_the_start_of_the_route() {
+        // A wall between the member and the second point, and a cost area as
+        // well: only the sight over any ground says whether the start comes first.
+        let mesh = field(5000, true);
+        let (start, goal) = (p(20_000, 50_000), p(95_000, 50_000));
+        let route = mesh.find_path(start, goal, 0).unwrap();
+        let ahead = route.points[1];
+        let spot = p(96_000, 50_000);
+        let here = p(92_000, 50_000);
+        let at = standing(&mesh, here);
+        assert!(mesh.line_of_sight(at, ahead).is_none());
+        let follow = member_route(&mesh, at, &route, spot);
+        let points = follow.points();
+        assert_eq!(points[0], here);
+        assert!(points.contains(&start), "{points:?}");
+        assert_eq!(points[points.len() - 1], spot);
+    }
+
+    #[test]
+    fn with_no_cost_area_a_member_goes_where_it_always_did() {
+        // Nothing laid, so the sight over ordinary ground is the sight.
+        let mesh = field(1000, true);
+        let (start, goal) = (p(20_000, 50_000), p(95_000, 50_000));
+        let route = mesh.find_path(start, goal, 0).unwrap();
+        let spot = p(96_000, 50_000);
+        for here in [p(30_000, 20_000), p(92_000, 50_000), p(50_000, 50_000)] {
+            let at = standing(&mesh, here);
+            let seen = route
+                .points
+                .get(1)
+                .is_some_and(|&ahead| mesh.line_of_sight(at, ahead).is_some());
+            let follow = member_route(&mesh, at, &route, spot);
+            let points = follow.points();
+            assert_eq!(points[0], here);
+            assert_eq!(points[points.len() - 1], spot);
+            // Seen: at, then the route's points after the first, then the spot.
+            // Not seen: by way of the start.
+            let mut straight = vec![here];
+            straight.extend_from_slice(&route.points[1..]);
+            straight.push(spot);
+            assert_eq!(points == straight, seen, "{here:?}: {points:?}");
+        }
     }
 
     #[test]

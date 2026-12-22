@@ -156,8 +156,21 @@ enum Ground {
     /// it fails at once if it starts on one, even when it would arrive in
     /// that same piece. All of a walk that arrives is over ordinary ground, so
     /// its price is its length, which is as little as ground can cost: what a
-    /// route may cut across without costing more.
+    /// route may cut across without costing more. It is strict because a
+    /// route's shortcut must provably never cost more than the corners it
+    /// replaces.
     Cheap,
+    /// As `Ordinary`, and the walk does not step through a link onto a piece
+    /// that costs more than the piece it is leaving. There is no test on the
+    /// piece it starts on, so a walk that starts on dear ground goes on over
+    /// ground that costs the same or less, and one that starts on ordinary
+    /// ground goes only over ordinary ground, as `Cheap` does. With no cost
+    /// area it is `Ordinary` exactly. It is what a unit that follows a route
+    /// sees by: it must not undo the route's choice by crossing dearer ground
+    /// than it stands on, and it must not be stopped from seeing at all by
+    /// standing on dear ground, which `Cheap` would do (a route's shortcut is
+    /// the strict `Cheap`; a unit's need not be, as its price is not at stake).
+    NoDearer,
     /// Any ground there is: what a unit may walk on.
     Any,
 }
@@ -205,10 +218,11 @@ impl NavMesh {
     /// pulled taut by length inside the pieces the search chose, and each piece
     /// is entered at the point that aims at the goal. A route can therefore
     /// clip the corner of a cost area that a route bent at its border would
-    /// miss. Only routes read the cost: [`line_of_sight`](NavMesh::line_of_sight),
-    /// [`cast`](NavMesh::cast) and a unit's moves treat the ground as ordinary,
-    /// and a [`Follow`](crate::Follow) does not yet keep to the ground its route
-    /// chose.
+    /// miss. Routes read the cost, and so does a [`Follow`](crate::Follow),
+    /// which skips and cuts corners only over ground that costs no more than
+    /// the ground it steps from, so that it keeps to the ground its route
+    /// chose. [`line_of_sight`](NavMesh::line_of_sight),
+    /// [`cast`](NavMesh::cast) and a unit's moves treat the ground as ordinary.
     ///
     /// Each point is looked up by itself alone. Where a point is on more than
     /// one polygon (one surface over another, or a corner at which two walls
@@ -297,19 +311,40 @@ impl NavMesh {
     /// Touching a wall or a corner is allowed; squeezing between two
     /// obstacles that meet at a point is not.
     pub fn line_of_sight(&self, from: Location, to: Point) -> Option<Location> {
+        self.sight(from, to, Ground::Ordinary)
+    }
+
+    /// Whether a unit at `from` can walk straight to `to` without stepping
+    /// onto ground that costs more than the ground it steps from: where it is
+    /// `Some` it is what [`line_of_sight`](NavMesh::line_of_sight) gives, and it
+    /// is `None` where the walk would step up onto dearer ground. With no cost
+    /// area on the mesh it is `line_of_sight` exactly.
+    ///
+    /// From ordinary ground it sees only over ordinary ground, so a unit
+    /// beside a cost area does not see across it. From inside a cost area it
+    /// sees the whole of that area and out onto ground that costs less, but
+    /// not into ground that costs more. A follower uses it to skip and to cut
+    /// corners, so that it does not undo what its route chose (a route goes
+    /// round a cost area where that is cheaper) and is not stopped from seeing
+    /// by standing on dear ground (see
+    /// [`Follow::update`](crate::Follow::update)). A route's own shortcut is
+    /// stricter: it must never cost more than the corners it drops, so it goes
+    /// only over ordinary ground. Not public: the straight walks of the
+    /// crate's users stay blind to the cost.
+    pub(crate) fn sight_no_dearer(&self, from: Location, to: Point) -> Option<Location> {
+        self.sight(from, to, Ground::NoDearer)
+    }
+
+    /// The walk behind [`line_of_sight`](NavMesh::line_of_sight) and
+    /// [`sight_no_dearer`](NavMesh::sight_no_dearer), over the ground `ground`
+    /// allows.
+    fn sight(&self, from: Location, to: Point, ground: Ground) -> Option<Location> {
         let root = self.piece_in(from.poly.index(), from.point)?;
         if !to.in_range() {
             return None;
         }
         SCRATCH.with_borrow_mut(|scratch| {
-            let end = self.walk(
-                scratch,
-                root,
-                from.point,
-                to,
-                Arrive::Around(to),
-                Ground::Ordinary,
-            )?;
+            let end = self.walk(scratch, root, from.point, to, Arrive::Around(to), ground)?;
             Some(Location {
                 poly: PolyId(scratch.trail[end].0.0),
                 point: to,
@@ -459,8 +494,10 @@ impl NavMesh {
     /// ground onto ground to be avoided; with [`Ground::Any`] it will. With
     /// [`Ground::Cheap`] it also never stands on a piece that costs more than
     /// [`ORDINARY_COST`]: it fails at once if the piece it starts on does, and
-    /// does not step through a link onto one that does. The cost of ground is
-    /// read nowhere else in a walk.
+    /// does not step through a link onto one that does. With
+    /// [`Ground::NoDearer`] it does not step through a link onto a piece that
+    /// costs more than the piece it leaves, and starts on any piece. The cost
+    /// of ground is read nowhere else in a walk.
     fn walk(
         &self,
         scratch: &mut Scratch,
@@ -496,6 +533,9 @@ impl NavMesh {
                     continue;
                 }
                 if ground == Ground::Cheap && link.cost > ORDINARY_COST {
+                    continue;
+                }
+                if ground == Ground::NoDearer && link.cost > piece.cost {
                     continue;
                 }
                 // Seen from inside, an opening starts on the right of
@@ -861,6 +901,82 @@ mod tests {
             Ground::Cheap
         ));
         assert!(walks(&mesh, left, p(8_000, 15_000), Ground::Cheap));
+    }
+
+    fn walks_no_dearer(mesh: &NavMesh, from: Point, to: Point) -> bool {
+        walks(mesh, from, to, Ground::NoDearer)
+    }
+
+    #[test]
+    fn a_walk_that_steps_no_dearer_starts_on_any_ground_and_never_steps_up() {
+        // A 4000 area with an 8000 area inside it, and a 1500 area beside it
+        // that touches it, on ground that is ordinary elsewhere.
+        let mesh = square_with(&[
+            ([4, 0, 12, 20], ObstacleKind::Costly(4000)),
+            ([7, 5, 9, 15], ObstacleKind::Costly(8000)),
+            ([12, 0, 16, 20], ObstacleKind::Costly(1500)),
+        ]);
+        let ordinary = p(2_000, 10_000);
+        let (shallow, deep) = (p(5_000, 3_000), p(8_000, 10_000));
+        let (light, far) = (p(14_000, 10_000), p(18_000, 10_000));
+        let sees = |from, to| walks_no_dearer(&mesh, from, to);
+        // From ordinary ground, only over ordinary ground.
+        assert!(sees(ordinary, p(3_000, 4_000)));
+        assert!(!sees(ordinary, shallow));
+        assert!(!sees(ordinary, far));
+        // From inside the 4000 area, all of it, and out onto cheaper ground; but
+        // not into the 8000 area inside it.
+        assert!(sees(shallow, p(6_000, 2_000)));
+        assert!(sees(shallow, ordinary));
+        assert!(sees(shallow, p(14_000, 3_000)));
+        assert!(sees(shallow, p(18_000, 3_000)));
+        assert!(!sees(shallow, deep));
+        // From the 8000 area, everywhere that costs no more: up onto the 4000,
+        // across it, and out.
+        assert!(sees(deep, p(8_000, 12_000)));
+        assert!(sees(deep, shallow));
+        assert!(sees(deep, ordinary));
+        assert!(sees(deep, far));
+        // From the 1500 area, onto ordinary ground, but not up into the 4000.
+        assert!(sees(light, far));
+        assert!(sees(light, p(15_000, 3_000)));
+        assert!(!sees(light, shallow));
+        // A walk that comes down and then goes up again is stopped where it
+        // goes up: out of the 1500 area across ordinary ground into a 4000 one.
+        let mesh = square_with(&[
+            ([4, 0, 8, 20], ObstacleKind::Costly(4000)),
+            ([12, 0, 16, 20], ObstacleKind::Costly(1500)),
+        ]);
+        assert!(walks_no_dearer(&mesh, p(14_000, 10_000), p(10_000, 10_000)));
+        assert!(!walks_no_dearer(&mesh, p(14_000, 10_000), p(6_000, 10_000)));
+        assert!(walks_no_dearer(&mesh, p(6_000, 10_000), p(10_000, 10_000)));
+        assert!(!walks_no_dearer(&mesh, p(6_000, 10_000), p(14_000, 10_000)));
+    }
+
+    #[test]
+    fn a_walk_that_steps_no_dearer_is_an_ordinary_walk_where_no_ground_costs_more() {
+        let (left, right) = (p(2_000, 10_000), p(18_000, 10_000));
+        // Ground that costs the ordinary price, and none at all.
+        for mesh in [
+            square_with(&[([8, 0, 12, 20], ObstacleKind::Costly(1000))]),
+            square_with(&[]),
+        ] {
+            assert!(walks_no_dearer(&mesh, left, right));
+        }
+        // Ground to be avoided: as `Ordinary`, whatever its cost.
+        let avoided = ([8, 0, 12, 20], ObstacleKind::Avoid);
+        let mesh = square_with(&[avoided]);
+        let inside = p(9_000, 10_000);
+        assert!(!walks_no_dearer(&mesh, left, right));
+        assert!(walks_no_dearer(&mesh, inside, right));
+        // A walk that starts inside an area that costs more goes on to the
+        // ordinary ground beside it, where a cheap walk fails at once.
+        let mesh = square_with(&[([8, 0, 12, 20], ObstacleKind::Costly(2000))]);
+        assert!(walks_no_dearer(&mesh, inside, right));
+        assert!(!walks(&mesh, inside, right, Ground::Cheap));
+        assert!(walks_no_dearer(&mesh, inside, p(11_000, 12_000)));
+        // But not across it from the ordinary ground beside it.
+        assert!(!walks_no_dearer(&mesh, left, right));
     }
 
     #[test]

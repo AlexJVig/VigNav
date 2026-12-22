@@ -1162,7 +1162,7 @@ const CELL_COSTS: [u16; 4] = [1500, 2500, 4000, 8000];
 /// blocked, and a cost area laid over `dear` per cent of the free ones, each
 /// over its own cell. Returns the map, its mesh with the areas laid, and what
 /// each cell costs: ordinary for a cell with no area, and for a blocked one.
-fn dear_cells(rng: &mut Rng, blocked: usize, dear: usize) -> (Map, NavMesh, Vec<i64>) {
+pub(super) fn dear_cells(rng: &mut Rng, blocked: usize, dear: usize) -> (Map, NavMesh, Vec<i64>) {
     let map = Map::random(rng, 20, 14, blocked);
     let mut mesh = map.navmesh();
     let mut cost = vec![i64::from(ORDINARY_COST); map.blocked.len()];

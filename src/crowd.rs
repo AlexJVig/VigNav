@@ -884,6 +884,18 @@ impl Crowd {
 
     /// Says that obstacles were laid or lifted on any mesh: every unit
     /// fetches its walls again on the next tick.
+    ///
+    /// Call it after any such edit, obstacles of every kind, cost areas
+    /// included. A cost area takes no ground away and makes no wall, but it
+    /// cuts the polygons it lies on into pieces, and the walls of a unit are
+    /// the edges of pieces: a wall that runs beside a cost area is reported in
+    /// stretches that end at its border, and a list that was fetched before
+    /// the area was laid is the same wall in other stretches. The crowd keeps
+    /// nothing else that depends on how the ground is cut: a unit's place, its
+    /// home and its spot are polygon ids and points, and a [`Follow`] keeps
+    /// points and indices into its own route. So a crowd that is not told is
+    /// not wrong, but it keeps walls that a fresh fetch would not give, and
+    /// takes them from the nearest `max_walls` of the stretches it has.
     pub fn obstacles_changed(&mut self) {
         for agent in &mut self.agents {
             agent.walls_valid = false;
@@ -909,12 +921,22 @@ impl Crowd {
     /// `route` after the first, with the last of them, the goal, followed by
     /// its own spot. A route skips corners that are in sight, goal included,
     /// so a member heads for its spot as soon as it can see it, and the members
-    /// fan out to their spots instead of all passing through the goal. A member
-    /// that cannot see the route's second point from where it stands (for a
-    /// route of one point, the point itself) first walks to the route's start,
-    /// by [`find_path_between`](NavMesh::find_path_between); if there is no
-    /// way to the start, it heads for the second point as it is, and its route
-    /// reports what is wrong. Any route a member had is replaced.
+    /// fan out to their spots instead of all passing through the goal. Sight
+    /// here never steps onto ground that costs more than the ground it steps
+    /// from (see [`Follow::update`]), so a member on ordinary ground does not
+    /// cut across a cost area, and one inside a cost area sees all of it and
+    /// out onto cheaper ground. A member that cannot see the route's second
+    /// point from where it stands (for a route of one point, the point itself)
+    /// first walks to the route's start, by
+    /// [`find_path_between`](NavMesh::find_path_between); if there is no way to
+    /// the start, it heads for the second point as it is, and its route reports
+    /// what is wrong. A member that can see the second point, but only by a
+    /// walk that steps up onto ground that costs more than the ground it steps
+    /// from, is not sent to the start: it gets its own route to the second
+    /// point by [`find_path_between`](NavMesh::find_path_between), which goes
+    /// round that ground where that is cheaper, and then follows the rest of
+    /// the route; if there is no route, it heads for the second point as it
+    /// is. Any route a member had is replaced.
     ///
     /// The members move at the same speed: none goes faster than the slowest
     /// member's `top_speed`, in its steering ([`Follow::want`] and

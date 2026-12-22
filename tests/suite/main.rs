@@ -10,6 +10,7 @@
 mod avoidance;
 mod build;
 mod corners;
+mod cost_following;
 mod costs;
 mod determinism;
 mod following;

@@ -54,11 +54,16 @@ pub enum ObstacleKind {
     /// cheaper than crossing it, takes a straight shortcut only over ground
     /// that costs the ordinary price, and reaches a goal inside one where it
     /// is, without moving it. Costs choose the way a route goes and do not
-    /// bend it. Nothing else reads the cost yet: straight walks such as
-    /// [`line_of_sight`](NavMesh::line_of_sight), a unit's moves, and
-    /// followers and crowds treat the ground as ordinary, so a
-    /// [`Follow`](crate::Follow) may cut a corner over a cost area that its
-    /// route went round.
+    /// bend it. A [`Follow`](crate::Follow) keeps to what its route chose: it
+    /// skips a corner, or passes one by sight, only by a straight walk that
+    /// never steps onto ground that costs more than the ground it steps from.
+    /// A unit on ordinary ground cuts only over ordinary ground; a unit inside
+    /// a cost area cuts across all of it and out onto cheaper ground, but not
+    /// into ground that costs more. Nothing else reads the cost: straight walks
+    /// such as
+    /// [`line_of_sight`](NavMesh::line_of_sight) and [`cast`](NavMesh::cast),
+    /// a unit's moves, its steering, the spots of a group and a unit going home
+    /// treat the ground as ordinary, so a cost area never stops a unit.
     Costly(u16),
 }
 

@@ -9,6 +9,17 @@
 //! turn there, so a unit that overshoots a corner at speed still moves on to
 //! the next one.
 //!
+//! A unit skips a corner, and counts one as passed by being near it, only by a
+//! sight that never steps onto ground that costs more than the ground it steps
+//! from (see [`ObstacleKind::Costly`](crate::ObstacleKind::Costly)): a route
+//! that goes round a cost area has chosen not to cross it, and a unit that cut
+//! a corner over the area would undo that. A unit on ordinary ground sees only
+//! over ordinary ground. A unit inside a cost area sees all of that area and
+//! out onto cheaper ground, so that standing on dear ground does not stop it
+//! from cutting across it, but not into ground that costs more. Cost changes
+//! which way a route goes and nothing else: how a unit moves, and whether its
+//! route is found cut, do not read it.
+//!
 //! A [`Follow`] decides what the unit wants; a [`Mover`] carries it out. A
 //! game calls [`Follow::want`], then [`Mover::step`], then
 //! [`Follow::update`] each tick, and plans a new route when `update` says to:
@@ -29,8 +40,9 @@ const MOST_SKIPPED: usize = 4;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FollowSettings {
     /// A corner this near, in millimetres, counts as passed, provided the
-    /// point after it is in sight: a unit does not cut a corner that the
-    /// route turns at a wall.
+    /// point after it is in sight without a step onto ground that costs more
+    /// than the ground stepped from: a unit does not cut a corner that the
+    /// route turns at a wall, or one that it turns round a cost area.
     pub corner_reach: Coord,
     /// A unit is lost when the corner it steers for is out of sight and it is
     /// further than this, in millimetres, from the stretch of the route it is
@@ -293,18 +305,32 @@ impl Follow {
     /// In order:
     ///
     /// 1. A corner is passed when the mover is within `corner_reach` of it
-    ///    and the point after it is in sight, or is on the far side of the
-    ///    plane that bisects the route's turn there. The goal is never
-    ///    passed, and a near U-turn has no plane. Routes touch the corners of
-    ///    walls, so a corner is cut only where the way across is open.
+    ///    and the point after it is in sight (as in step 3), or is on the far
+    ///    side of the plane that bisects the route's turn there. The goal is
+    ///    never passed, and a near U-turn has no plane. Routes touch the
+    ///    corners of walls, so a corner is cut only where the way across is
+    ///    open; and a route turns at the border of a cost area that it goes
+    ///    round, so a mover on ordinary ground cuts a corner only where the
+    ///    ground across is ordinary.
     /// 2. The goal within `arrive_reach` is [`Arrived`](Status::Arrived).
     /// 3. On ticks where `tick + stagger` is a multiple of `sight_every`, the
-    ///    route skips ahead while the point after the next is in
-    ///    [`line_of_sight`](NavMesh::line_of_sight), up to four times. If
-    ///    the next point is in sight, the route notes where the mover stands:
-    ///    its *anchor*. If it is not, and the mover is further than
-    ///    `lost_reach` from the stretch of the route it is on, the route
-    ///    [`NeedsRoute`](Status::NeedsRoute). If it is not, and the mover is
+    ///    route skips ahead while the point after the next is in sight, up to
+    ///    four times. Sight here is the straight walk of
+    ///    [`line_of_sight`](NavMesh::line_of_sight) that never steps onto
+    ///    ground that costs more than the ground it steps from (see
+    ///    [`ObstacleKind::Costly`](crate::ObstacleKind::Costly)). A mover on
+    ///    ordinary ground therefore sees only over ordinary ground, so it does
+    ///    not cut across a cost area that its route went round; a mover inside
+    ///    a cost area sees all of it, and out onto cheaper ground, so it skips
+    ///    ahead and cuts corners there as on ordinary ground, but not into
+    ///    ground that costs more than where it stands. Only this test and the
+    ///    first read the cost. The tests that follow do not: whether the next
+    ///    point is in sight, the walks for a cut route and the mover's moves
+    ///    treat the ground as ordinary, so a cost area never cuts a route and
+    ///    never stops a unit. If the next point is in sight, the route notes
+    ///    where the mover stands: its *anchor*. If it is not, and the mover is
+    ///    further than `lost_reach` from the stretch of the route it is on, the
+    ///    route [`NeedsRoute`](Status::NeedsRoute). If it is not, and the mover is
     ///    on the route, the route looks, by straight walks over the ground,
     ///    for a way that leads to the point, and for a way that is cut. A way
     ///    by the anchor leads if the point is still in sight from there and
@@ -369,7 +395,7 @@ impl Follow {
                 let Some(&after) = self.points.get(self.next + 1) else {
                     break;
                 };
-                if mesh.line_of_sight(mover.at, after).is_none() {
+                if mesh.sight_no_dearer(mover.at, after).is_none() {
                     break;
                 }
                 self.next += 1;
@@ -471,7 +497,7 @@ impl Follow {
         let near = i128::from(settings.corner_reach) * 1000;
         if apart(here, corner) <= near * near
             && mesh
-                .line_of_sight(mover.at, self.points[self.next + 1])
+                .sight_no_dearer(mover.at, self.points[self.next + 1])
                 .is_some()
         {
             return true;

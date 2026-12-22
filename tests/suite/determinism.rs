@@ -731,3 +731,171 @@ fn routes_over_cost_areas_match_the_recorded_fingerprint() {
         "routes over cost areas changed; if that is intended, set RECORDED_COSTS to {hash:#018x}"
     );
 }
+
+// ---------------------------------------------- followers on cost areas
+
+/// The random map of `scattered` with cost areas laid over it: diamonds like
+/// those of walls and ground to avoid, and a cost area over a fifth of the free
+/// cells, each over its own cell, in one edit.
+fn cost_scattered(seed: u64, origin: Point) -> Scattered {
+    let mut world = scattered(seed, origin, true);
+    let costs = [1500, 2500, 4000, 8000, u16::MAX];
+    let mut edit = world.mesh.edit_obstacles();
+    for _ in 0..10 {
+        let (x, y) = (
+            origin.x + world.rng.below(24_000) as i32,
+            origin.y + world.rng.below(16_000) as i32,
+        );
+        let reach = |rng: &mut Rng| 500 + rng.below(2500) as i32;
+        let shape = [
+            p(x - reach(&mut world.rng), y),
+            p(x, y - reach(&mut world.rng)),
+            p(x + reach(&mut world.rng), y),
+            p(x, y + reach(&mut world.rng)),
+        ];
+        let kind = ObstacleKind::Costly(costs[world.rng.below(costs.len())]);
+        edit.add(&shape, kind).unwrap();
+    }
+    for cell in (0..24 * 16).filter(|&cell| !world.map.blocked[cell]) {
+        if world.rng.below(5) == 0 {
+            let kind = ObstacleKind::Costly(costs[world.rng.below(costs.len() - 1)]);
+            edit.add(&world.map.cell_corners(cell), kind).unwrap();
+        }
+    }
+    drop(edit);
+    world
+}
+
+/// Units that follow routes over maps that carry cost areas, and a crowd of 30
+/// that does, as the numbers they answer, on maps whose corner is at `origin`:
+/// every tick of every unit driven alone, and every tick of the crowd. Places
+/// are told apart as in `motion_answers`. Also how many of the units driven
+/// alone arrived, and how many skipped or passed a corner.
+fn cost_motion_answers(origin: Point) -> (Answers, usize, usize) {
+    let mut answers = Answers::default();
+    let (mut arrived, mut routes) = (0, 0);
+    for seed in 1..=4_u64 {
+        let mut world = cost_scattered(seed, origin);
+        let limits = typical_limits();
+        for unit in 0..20_u32 {
+            let (start, goal) = (world.spot(), world.spot());
+            let Ok(path) = world.mesh.find_path_toward(start.point, goal.point, 2000) else {
+                answers.plain.push(-1);
+                continue;
+            };
+            let heading = Angle(world.rng.below(1 << 32) as u32);
+            let follow = Follow::new(path).with_stagger(unit);
+            let at = standing(&world.mesh, start.point);
+            let mut run = Drive::new(&world.mesh, at, heading, follow, limits);
+            run.run(400);
+            routes += 1;
+            arrived += usize::from(run.follow.status() == Status::Arrived);
+            for sample in &run.trace {
+                answers.location(sample.at);
+                answers.exact.push(sample.exact);
+                answers.plain.extend([
+                    sample.speed.into(),
+                    sample.heading.0.into(),
+                    sample.status as i64,
+                    sample.next as i64,
+                ]);
+            }
+            answers.plain.push(run.trace.len() as i64);
+        }
+
+        let mut crowd = Crowd::new(CrowdSettings::default());
+        for _ in 0..30 {
+            let (start, goal) = (world.spot(), world.spot());
+            let weight = [1, 1, 1, 2, 10][world.rng.below(5)];
+            let heading = Angle(world.rng.below(1 << 32) as u32);
+            let spec = AgentSpec {
+                layer: 0,
+                limits,
+                weight,
+            };
+            let id = crowd.add(spec, start, heading);
+            match world.mesh.find_path_toward(start.point, goal.point, 2000) {
+                Ok(path) => {
+                    crowd.set_route(id, Follow::new(path));
+                }
+                Err(_) => answers.plain.push(-1),
+            }
+        }
+        let mut events = Vec::new();
+        for _ in 0..300 {
+            crowd.tick(&[&world.mesh], &mut events);
+            record_crowd(&mut answers, &crowd, &events);
+        }
+    }
+    (answers, arrived, routes)
+}
+
+/// The fingerprint of the answers above, with the maps at the origin. Like the
+/// others, it must come out the same on every platform, and changes only when
+/// units that follow routes over cost areas are meant to behave differently.
+const RECORDED_COST_MOTION: u64 = 0xfd76_1c3e_b9c9_8540;
+
+#[test]
+fn followers_on_cost_areas_match_the_recorded_fingerprint() {
+    let (answers, arrived, routes) = cost_motion_answers(p(0, 0));
+    // FNV-1a over every number of every answer.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |value: i64| {
+        for byte in value.to_le_bytes() {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    answers.plain.iter().for_each(|&n| mix(n));
+    answers.points.iter().for_each(|q| {
+        mix(q.x.into());
+        mix(q.y.into());
+    });
+    answers.exact.iter().for_each(|&(x, y)| {
+        mix(x);
+        mix(y);
+    });
+    // The maps must make the answers worth fingerprinting: many units driven
+    // alone, most of which arrive, and crowds on the move.
+    assert!(
+        routes >= 60 && arrived * 10 >= routes * 7,
+        "{arrived} of {routes} arrived"
+    );
+    assert!(answers.plain.len() > 100_000, "{}", answers.plain.len());
+    assert_eq!(
+        hash, RECORDED_COST_MOTION,
+        "followers on cost areas changed; if that is intended, set RECORDED_COST_MOTION to {hash:#018x}"
+    );
+}
+
+#[test]
+fn moving_a_map_of_cost_areas_moves_every_follower_by_as_much() {
+    let offset = p(-123_457, 98_761);
+    let (here, there) = (
+        cost_motion_answers(p(0, 0)).0,
+        cost_motion_answers(offset).0,
+    );
+    assert_eq!(here.plain, there.plain);
+    let moved = |q: &Point| p(q.x + offset.x, q.y + offset.y);
+    assert_eq!(
+        here.points.iter().map(moved).collect::<Vec<_>>(),
+        there.points
+    );
+    let moved_exact = |&(x, y): &(i64, i64)| {
+        (
+            x + i64::from(offset.x) * 1000,
+            y + i64::from(offset.y) * 1000,
+        )
+    };
+    assert_eq!(
+        here.exact.iter().map(moved_exact).collect::<Vec<_>>(),
+        there.exact
+    );
+}
+
+#[test]
+fn the_same_followers_on_cost_areas_built_twice_run_the_same() {
+    assert_eq!(
+        cost_motion_answers(p(0, 0)).0,
+        cost_motion_answers(p(0, 0)).0
+    );
+}
