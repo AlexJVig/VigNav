@@ -1,6 +1,15 @@
-//! Path queries. A straight walk is tried first. Failing that, A* picks a
-//! corridor of pieces, the funnel algorithm pulls the route taut inside it,
-//! and corners the route can see past are dropped.
+//! Path queries. A straight walk over ordinary ground is tried first. Failing
+//! that, A* picks a corridor of pieces, paying each piece's cost for the
+//! ground crossed in it, the funnel algorithm pulls the route taut inside it,
+//! and corners the route can see past over ordinary ground are dropped.
+//!
+//! Cost areas (see [`ObstacleKind::Costly`](crate::ObstacleKind::Costly))
+//! change which way a route goes, and nothing else. The search chooses the
+//! corridor by price, and a shortcut is taken only over ordinary ground, so
+//! it never costs more than the route it replaces. Inside the corridor the
+//! route is by length alone: the funnel pulls it taut, and the search enters
+//! each piece where the line to the goal crosses into it, so costs choose the
+//! way and do not bend a route.
 
 use std::cell::RefCell;
 use std::cmp::Reverse;
@@ -8,7 +17,7 @@ use std::collections::BinaryHeap;
 use std::fmt;
 
 use crate::geom::{Coord, Point, cross, crossing_point, dist, dot};
-use crate::live::{Node, Piece};
+use crate::live::{Node, ORDINARY_COST, Piece};
 use crate::mesh::{CONVEX_SLACK, Location, NavMesh, PolyId};
 
 /// A route across the mesh.
@@ -142,6 +151,13 @@ enum Ground {
     /// Not ground to be avoided, unless the walk already stands on some:
     /// what a route may cross.
     Ordinary,
+    /// As `Ordinary`, and the walk never stands on a piece that costs more
+    /// than [`ORDINARY_COST`]: it does not step through a link onto one, and
+    /// it fails at once if it starts on one, even when it would arrive in
+    /// that same piece. All of a walk that arrives is over ordinary ground, so
+    /// its price is its length, which is as little as ground can cost: what a
+    /// route may cut across without costing more.
+    Cheap,
     /// Any ground there is: what a unit may walk on.
     Any,
 }
@@ -174,6 +190,26 @@ impl NavMesh {
     /// ground to be avoided is moved to the nearest ordinary ground the
     /// start can reach.
     ///
+    /// A route is the cheapest one the search finds, where a millimetre of
+    /// ground costs the thousandths of an ordinary millimetre that a cost area
+    /// laid over it says (see [`ObstacleKind::Costly`](crate::ObstacleKind::Costly)).
+    /// With no cost area on the mesh that is the shortest one it finds. A
+    /// straight route is returned whenever a straight walk over ordinary
+    /// ground is clear, and a corner is dropped only where the corner before
+    /// it can see past it over ordinary ground, so a shortcut never costs more
+    /// than the route it replaces. A goal or a start inside a cost area is
+    /// reached, not moved, and the route is straight there where the search
+    /// finds the straight corridor and the funnel pulls it straight.
+    ///
+    /// Costs choose the way a route goes, and do not bend it: the route is
+    /// pulled taut by length inside the pieces the search chose, and each piece
+    /// is entered at the point that aims at the goal. A route can therefore
+    /// clip the corner of a cost area that a route bent at its border would
+    /// miss. Only routes read the cost: [`line_of_sight`](NavMesh::line_of_sight),
+    /// [`cast`](NavMesh::cast) and a unit's moves treat the ground as ordinary,
+    /// and a [`Follow`](crate::Follow) does not yet keep to the ground its route
+    /// chose.
+    ///
     /// Each point is looked up by itself alone. Where a point is on more than
     /// one polygon (one surface over another, or a corner at which two walls
     /// meet, where the polygons on its two sides touch only at the corner) it
@@ -194,7 +230,8 @@ impl NavMesh {
     /// goal. The start is moved onto the mesh within the same distance.
     ///
     /// Use this where a unit ordered to somewhere it cannot go should get as
-    /// near as it can: a goal inside a building or across a gap.
+    /// near as it can: a goal inside a building or across a gap. The route
+    /// pays the cost of the ground, as for [`find_path`](NavMesh::find_path).
     ///
     /// The start is looked up by its point alone, as for
     /// [`find_path`](NavMesh::find_path): where it is on more than one polygon
@@ -231,6 +268,9 @@ impl NavMesh {
     /// plan its route from. The polygon `locate` gives for its point can be
     /// another, with no way across to it from the unit: at a corner where two
     /// walls meet, say.
+    ///
+    /// The route pays the cost of the ground, as for
+    /// [`find_path`](NavMesh::find_path).
     pub fn find_path_between(&self, start: Location, goal: Location) -> Option<Path> {
         let from = self.piece_in(start.poly.index(), start.point)?;
         let to = self.piece_in(goal.poly.index(), goal.point)?;
@@ -390,8 +430,9 @@ impl NavMesh {
             return Some(Path::straight(start, goal, vec![PolyId(from.0)]));
         }
         SCRATCH.with_borrow_mut(|scratch| {
-            if let Some(end) =
-                self.walk(scratch, from, start, goal, Arrive::At(to), Ground::Ordinary)
+            // The straight line first, but only where it is over ordinary
+            // ground: over dearer ground it may cost more than a way round.
+            if let Some(end) = self.walk(scratch, from, start, goal, Arrive::At(to), Ground::Cheap)
             {
                 let mut corridor = Vec::new();
                 extend_corridor(&mut corridor, &scratch.trail, end);
@@ -415,7 +456,11 @@ impl NavMesh {
     /// whatever pieces meet there.
     ///
     /// With [`Ground::Ordinary`] the walk will not step from ordinary
-    /// ground onto ground to be avoided; with [`Ground::Any`] it will.
+    /// ground onto ground to be avoided; with [`Ground::Any`] it will. With
+    /// [`Ground::Cheap`] it also never stands on a piece that costs more than
+    /// [`ORDINARY_COST`]: it fails at once if the piece it starts on does, and
+    /// does not step through a link onto one that does. The cost of ground is
+    /// read nowhere else in a walk.
     fn walk(
         &self,
         scratch: &mut Scratch,
@@ -426,6 +471,9 @@ impl NavMesh {
         ground: Ground,
     ) -> Option<usize> {
         let live = &self.live;
+        if ground == Ground::Cheap && live.piece(root).cost > ORDINARY_COST {
+            return None;
+        }
         scratch.begin_walk(live.total(), root);
         scratch.walked[live.slot(root)] = scratch.walk;
         let mut head = 0;
@@ -444,7 +492,10 @@ impl NavMesh {
                 if scratch.walked[slot] == scratch.walk {
                     continue;
                 }
-                if link.avoid && !piece.avoid && ground == Ground::Ordinary {
+                if link.avoid && !piece.avoid && ground != Ground::Any {
+                    continue;
+                }
+                if ground == Ground::Cheap && link.cost > ORDINARY_COST {
                     continue;
                 }
                 // Seen from inside, an opening starts on the right of
@@ -478,6 +529,25 @@ impl NavMesh {
     /// entry point to the goal crosses the opening into it. That is exact
     /// while the goal is in sight and a close estimate otherwise, so the
     /// corridor is good rather than provably shortest.
+    ///
+    /// Prices are in thousandths of a millimetre of ordinary ground. A step
+    /// costs the distance from where the piece was entered to where it is
+    /// left, times the cost of the piece crossed. The estimate of what is
+    /// left is the straight distance at [`ORDINARY_COST`], which no ground
+    /// undercuts; but for a link onto the goal's own piece it is the distance
+    /// from the crossing to the goal times that piece's cost, which is exact,
+    /// the rest of the way lying in that one convex piece. The heap's order
+    /// and the ties are as they always were: by estimated total, then by what
+    /// is left, then by piece. With every cost at [`ORDINARY_COST`], each
+    /// number is the one a search by length would have, times 1000, so the
+    /// order of the heap is the same and so is every route.
+    ///
+    /// Prices are `i64`. One step is at most the longest distance on the
+    /// mesh (under 2^31 millimetres) times the largest cost (under 2^16),
+    /// under 2^47, so a product cannot overflow. A sum could only after
+    /// 2^16 such steps, a route of over 10^8 km, so the sums saturate and
+    /// nothing more is done about it: a saturated price is the same on every
+    /// machine, and ties then break as always.
     #[allow(clippy::type_complexity)]
     fn search(
         &self,
@@ -498,9 +568,9 @@ impl NavMesh {
             gate: (start, start),
             entry: start,
         };
-        // Ordered by estimated total, then by distance left, then by piece,
-        // so ties always break the same way.
-        let remaining = dist(start, goal);
+        // Ordered by estimated total, then by price left, then by piece, so
+        // ties always break the same way.
+        let remaining = dist(start, goal) * i64::from(ORDINARY_COST);
         scratch.open.push(Reverse((remaining, remaining, from)));
 
         let mut arrived = false;
@@ -526,7 +596,7 @@ impl NavMesh {
                     continue;
                 }
                 let crossing = crossing_point(entry, goal, link.from, link.until);
-                let reached = cost + dist(entry, crossing);
+                let reached = cost.saturating_add(dist(entry, crossing) * i64::from(piece.cost));
                 if !known || reached < scratch.state[at].cost {
                     scratch.stamp[at] = scratch.query;
                     scratch.state[at] = Reached {
@@ -536,10 +606,17 @@ impl NavMesh {
                         gate: (link.until, link.from),
                         entry: crossing,
                     };
-                    let remaining = dist(crossing, goal);
-                    scratch
-                        .open
-                        .push(Reverse((reached + remaining, remaining, link.to)));
+                    let price = if link.to == to {
+                        link.cost
+                    } else {
+                        ORDINARY_COST
+                    };
+                    let remaining = dist(crossing, goal) * i64::from(price);
+                    scratch.open.push(Reverse((
+                        reached.saturating_add(remaining),
+                        remaining,
+                        link.to,
+                    )));
                 }
             }
         }
@@ -562,11 +639,18 @@ impl NavMesh {
     }
 
     /// Drops every corner of a taut route that the corner before it can see
-    /// past, and lists the polygons the result crosses.
+    /// past over ordinary ground ([`Ground::Cheap`]), and lists the polygons
+    /// the result crosses.
     ///
     /// The taut route is the shortest inside the corridor A* chose. Where a
     /// straight line reaches further than the corridor allowed, the corridor
-    /// was the wrong one there and the line is better.
+    /// was the wrong one there and the line is better: the line is over
+    /// ordinary ground, so it costs its length and no more, and the two legs
+    /// it replaces are together no shorter, with no millimetre of them
+    /// cheaper. So a shortcut never raises the price of a route. A corner is
+    /// kept where the line past it would cross ground that costs more, even
+    /// where that would be cheaper than the way round: the search weighs
+    /// that, and a line is not weighed against it.
     fn shorten(&self, scratch: &mut Scratch, taut: Vec<Point>, chain: Vec<Node>) -> Path {
         let (from, to) = (chain[0], chain[chain.len() - 1]);
         let as_found = |points: Vec<Point>| {
@@ -600,7 +684,7 @@ impl NavMesh {
                     points[i],
                     points[i + 2],
                     past,
-                    Ground::Ordinary,
+                    Ground::Cheap,
                 )
                 .is_some()
             {
@@ -715,9 +799,156 @@ fn pull_taut(start: Point, goal: Point, portals: &[(Point, Point)]) -> Vec<Point
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::live::ObstacleKind;
 
     fn p(x: Coord, y: Coord) -> Point {
         Point::new(x, y)
+    }
+
+    /// A 20 m square of ground, one polygon, with `areas` laid over it as
+    /// rectangles given in metres (left, bottom, right, top).
+    fn square_with(areas: &[([Coord; 4], ObstacleKind)]) -> NavMesh {
+        let corners = [p(0, 0), p(20_000, 0), p(20_000, 20_000), p(0, 20_000)];
+        let mut mesh = NavMesh::from_polygons(&corners, &[[0, 1, 2, 3]]).unwrap();
+        for &([x0, y0, x1, y1], kind) in areas {
+            let shape = [
+                p(x0 * 1000, y0 * 1000),
+                p(x1 * 1000, y0 * 1000),
+                p(x1 * 1000, y1 * 1000),
+                p(x0 * 1000, y1 * 1000),
+            ];
+            mesh.add_obstacle(&shape, kind).unwrap();
+        }
+        mesh
+    }
+
+    /// Whether a straight walk over `ground` from `s` to `t` arrives, starting
+    /// on the piece `s` is on.
+    fn walks(mesh: &NavMesh, s: Point, t: Point, ground: Ground) -> bool {
+        let root = mesh.piece_at(s).unwrap();
+        SCRATCH
+            .with_borrow_mut(|scratch| mesh.walk(scratch, root, s, t, Arrive::Around(t), ground))
+            .is_some()
+    }
+
+    #[test]
+    fn a_cheap_walk_never_stands_on_ground_that_costs_more() {
+        let dear = ([8, 0, 12, 20], ObstacleKind::Costly(1001));
+        let mesh = square_with(&[dear]);
+        let (left, right, inside) = (p(2_000, 10_000), p(18_000, 10_000), p(10_000, 10_000));
+        // Across the area: any other walk goes, a cheap one does not, however
+        // little more the ground costs.
+        assert!(walks(&mesh, left, right, Ground::Ordinary));
+        assert!(walks(&mesh, left, right, Ground::Any));
+        assert!(!walks(&mesh, left, right, Ground::Cheap));
+        // Up to the area, and in it.
+        assert!(walks(&mesh, left, inside, Ground::Ordinary));
+        assert!(!walks(&mesh, left, inside, Ground::Cheap));
+        // From inside it, out, and to another point in the same piece: a walk
+        // that starts on ground that costs more fails at once, even when it
+        // would arrive in the piece it starts on.
+        assert!(walks(&mesh, inside, right, Ground::Ordinary));
+        assert!(!walks(&mesh, inside, right, Ground::Cheap));
+        let also_inside = p(11_000, 12_000);
+        assert!(walks(&mesh, inside, also_inside, Ground::Ordinary));
+        assert!(walks(&mesh, inside, also_inside, Ground::Any));
+        assert!(!walks(&mesh, inside, also_inside, Ground::Cheap));
+        // Beside the area, and along its edge, the ground is ordinary.
+        assert!(walks(
+            &mesh,
+            p(2_000, 2_000),
+            p(7_000, 18_000),
+            Ground::Cheap
+        ));
+        assert!(walks(&mesh, left, p(8_000, 15_000), Ground::Cheap));
+    }
+
+    #[test]
+    fn a_cheap_walk_is_an_ordinary_walk_where_no_ground_costs_more() {
+        // Ground that costs the ordinary price, and the walls and avoided
+        // ground of an ordinary walk, are as they were.
+        let plain = ObstacleKind::Costly(1000);
+        let mesh = square_with(&[([8, 0, 12, 20], plain)]);
+        let (left, right) = (p(2_000, 10_000), p(18_000, 10_000));
+        assert!(walks(&mesh, left, right, Ground::Cheap));
+
+        let avoided = ([8, 0, 12, 20], ObstacleKind::Avoid);
+        let mesh = square_with(&[avoided]);
+        assert!(!walks(&mesh, left, right, Ground::Ordinary));
+        assert!(!walks(&mesh, left, right, Ground::Cheap));
+        assert!(walks(&mesh, left, right, Ground::Any));
+        // A walk that starts on avoided ground may go on over it.
+        let inside = p(9_000, 10_000);
+        assert!(walks(&mesh, inside, right, Ground::Cheap));
+        // But not if the avoided ground costs more.
+        let mesh = square_with(&[avoided, ([8, 0, 12, 20], ObstacleKind::Costly(2000))]);
+        assert!(walks(&mesh, inside, right, Ground::Ordinary));
+        assert!(!walks(&mesh, inside, right, Ground::Cheap));
+    }
+
+    /// Runs `shorten` on a taut route over `mesh` whose corridor is the pieces
+    /// at `along`, and gives the points that are left.
+    fn shortened(mesh: &NavMesh, taut: &[Point], along: &[Point]) -> Vec<Point> {
+        let chain: Vec<Node> = along.iter().map(|&q| mesh.piece_at(q).unwrap()).collect();
+        SCRATCH.with_borrow_mut(|scratch| mesh.shorten(scratch, taut.to_vec(), chain).points)
+    }
+
+    #[test]
+    fn a_corner_is_dropped_only_where_the_line_past_it_is_over_ordinary_ground() {
+        // A taut route with a corner that the corner before it can see past:
+        // the third point is in sight of the first, across the strip between.
+        let taut = [
+            p(2_000, 5_000),
+            p(5_000, 15_000),
+            p(18_000, 5_000),
+            p(18_000, 15_000),
+        ];
+        let along = [p(2_000, 5_000), p(10_000, 10_000), p(18_000, 15_000)];
+
+        // Over ordinary ground, and over ground that costs the ordinary price,
+        // the corner goes.
+        for kind in [None, Some(ObstacleKind::Costly(1000))] {
+            let areas: Vec<_> = kind
+                .map(|kind| ([8, 0, 12, 20], kind))
+                .into_iter()
+                .collect();
+            let mesh = square_with(&areas);
+            assert_eq!(
+                shortened(&mesh, &taut, &along),
+                [taut[0], taut[2], taut[3]],
+                "{kind:?}"
+            );
+        }
+        // Over ground that costs more, however little, it stays, and so does
+        // the corner after it: its line crosses the strip too.
+        for cost in [1001, 1500, u16::MAX] {
+            let mesh = square_with(&[([8, 0, 12, 20], ObstacleKind::Costly(cost))]);
+            assert_eq!(shortened(&mesh, &taut, &along), taut, "cost {cost}");
+        }
+        // Over dear ground that the line misses, it goes.
+        let mesh = square_with(&[([8, 8, 12, 20], ObstacleKind::Costly(5000))]);
+        assert_eq!(shortened(&mesh, &taut, &along), [taut[0], taut[2], taut[3]]);
+    }
+
+    #[test]
+    fn a_corner_is_kept_where_the_line_past_it_starts_on_dear_ground() {
+        // The start of the line, and its end, are in one piece that costs
+        // more. The line is as short as a line can be, but it is not over
+        // ordinary ground.
+        let area = ([2, 2, 18, 18], ObstacleKind::Costly(3000));
+        let mesh = square_with(&[area]);
+        let taut = [
+            p(4_000, 4_000),
+            p(10_000, 16_000),
+            p(16_000, 4_000),
+            p(19_000, 19_000),
+        ];
+        let along = [p(4_000, 4_000), p(19_000, 19_000)];
+        assert_eq!(shortened(&mesh, &taut, &along), taut);
+
+        // With the area at the ordinary price the corner goes.
+        let mesh = square_with(&[([2, 2, 18, 18], ObstacleKind::Costly(1000))]);
+        assert_eq!(shortened(&mesh, &taut, &along), [taut[0], taut[2], taut[3]]);
     }
 
     #[test]

@@ -49,8 +49,16 @@ pub enum ObstacleKind {
     /// cost: where both lie, the ground is avoided and costs more. Under a
     /// [`Blocked`](ObstacleKind::Blocked) obstacle the ground is off the mesh.
     ///
-    /// The cost is read back with [`NavMesh::cost_at`]. Routes do not read it
-    /// yet.
+    /// The cost is read back with [`NavMesh::cost_at`]. Routes pay it (see
+    /// [`NavMesh::find_path`]): a route goes round a cost area where that is
+    /// cheaper than crossing it, takes a straight shortcut only over ground
+    /// that costs the ordinary price, and reaches a goal inside one where it
+    /// is, without moving it. Costs choose the way a route goes and do not
+    /// bend it. Nothing else reads the cost yet: straight walks such as
+    /// [`line_of_sight`](NavMesh::line_of_sight), a unit's moves, and
+    /// followers and crowds treat the ground as ordinary, so a
+    /// [`Follow`](crate::Follow) may cut a corner over a cost area that its
+    /// route went round.
     Costly(u16),
 }
 

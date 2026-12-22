@@ -621,3 +621,113 @@ fn moving_the_map_moves_every_spot_and_every_group_by_as_much() {
 fn the_same_groups_built_twice_run_the_same() {
     assert_eq!(group_answers(p(0, 0)), group_answers(p(0, 0)));
 }
+
+/// The fingerprint of routes on maps that carry cost areas together with
+/// obstacles of the other two kinds, hashed as `RECORDED` hashes its routes.
+/// Like the others, it must come out the same on every platform, and changes
+/// only when a route over cost areas is meant to go another way.
+const RECORDED_COSTS: u64 = 0x5d0b_6a97_4772_84ef;
+
+#[test]
+fn routes_over_cost_areas_match_the_recorded_fingerprint() {
+    // FNV-1a over every number of every answer.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |value: i64| {
+        for byte in value.to_le_bytes() {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    let (mut routes, mut turned) = (0, 0);
+    for seed in 1..=6_u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let map = Map::random(&mut rng, 24, 16, 28);
+        let mut mesh = map.navmesh();
+        // Obstacles of all three kinds scattered about, and a cost area over a
+        // fifth of the free cells, each over its own cell.
+        let mut costly = Vec::new();
+        let mut edit = mesh.edit_obstacles();
+        for k in 0..16_u32 {
+            let (x, y) = (rng.below(24_000) as i32, rng.below(16_000) as i32);
+            let reach = |rng: &mut Rng| 200 + rng.below(1800) as i32;
+            let shape = [
+                p(x - reach(&mut rng), y),
+                p(x, y - reach(&mut rng)),
+                p(x + reach(&mut rng), y),
+                p(x, y + reach(&mut rng)),
+            ];
+            let costs = [1500, 2500, 4000, 8000, u16::MAX];
+            match k % 4 {
+                0 => {
+                    edit.add(&shape, ObstacleKind::Avoid).unwrap();
+                }
+                1 => {
+                    edit.add(&shape, ObstacleKind::Blocked).unwrap();
+                }
+                _ => {
+                    let kind = ObstacleKind::Costly(costs[rng.below(costs.len())]);
+                    costly.push(edit.add(&shape, kind).unwrap());
+                }
+            }
+        }
+        for cell in (0..24 * 16).filter(|&cell| !map.blocked[cell]) {
+            if rng.below(5) == 0 {
+                let costs = [1500, 2500, 4000, 8000];
+                let kind = ObstacleKind::Costly(costs[rng.below(costs.len())]);
+                costly.push(edit.add(&map.cell_corners(cell), kind).unwrap());
+            }
+        }
+        drop(edit);
+        // The same ground with the cost areas lifted, to see that they turn
+        // some routes: the answers are worth fingerprinting only if they do.
+        let mut level = mesh.clone();
+        costly
+            .iter()
+            .for_each(|&id| assert!(level.remove_obstacle(id)));
+        for _ in 0..60 {
+            // Any cell, blocked or not, so that snapping is covered too.
+            let (start, goal) = (
+                map.centre(rng.below(24 * 16)),
+                map.centre(rng.below(24 * 16)),
+            );
+            let found = mesh.find_path(start, goal, 1500);
+            turned += usize::from(found != level.find_path(start, goal, 1500));
+            match found {
+                Ok(path) => {
+                    routes += 1;
+                    mix(path.points.len() as i64);
+                    path.points.iter().for_each(|point| {
+                        mix(point.x.into());
+                        mix(point.y.into());
+                    });
+                    path.corridor.iter().for_each(|poly| mix(poly.0.into()));
+                }
+                Err(error) => mix(-1 - error as i64),
+            }
+        }
+        for _ in 0..40 {
+            let (start, goal) = (
+                map.centre(rng.below(24 * 16)),
+                map.centre(rng.below(24 * 16)),
+            );
+            match mesh.find_path_toward(start, goal, 3000) {
+                Ok(path) => {
+                    mix(path.points.len() as i64);
+                    path.points.iter().for_each(|point| {
+                        mix(point.x.into());
+                        mix(point.y.into());
+                    });
+                    path.corridor.iter().for_each(|poly| mix(poly.0.into()));
+                }
+                Err(error) => mix(-1 - error as i64),
+            }
+        }
+    }
+    assert!(
+        routes > 250 && turned > 150,
+        "{routes} routes, {turned} turned"
+    );
+    assert_eq!(
+        hash, RECORDED_COSTS,
+        "routes over cost areas changed; if that is intended, set RECORDED_COSTS to {hash:#018x}"
+    );
+}

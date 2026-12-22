@@ -30,7 +30,8 @@ file formats with it.
   up by itself; `find_path_between` takes places, so plan a unit's route from
   its own `Location` with it (see One point, two polygons under Limits).
   `find_path_toward` routes as near to the goal as the start can get when the
-  goal itself is out of reach.
+  goal itself is out of reach. A route pays the cost of the ground it crosses
+  (see Obstacles).
 - **See.** `line_of_sight` tells whether a unit can walk straight from one
   point to another.
 - **Corners.** `wall_corners` takes a route and says, for each of its points
@@ -42,7 +43,7 @@ file formats with it.
   the mesh and lift it again. `edit_obstacles` changes many at once.
   `geom::grow_convex` grows a shape by a unit's clearance. A shape can also
   be a cost area, ground that costs more to cross, and `cost_at` reads the
-  cost back. Routes do not read it yet: see Obstacles.
+  cost back. Routes pay it, and nothing else reads it yet: see Obstacles.
 - **Move.** `Mover` carries a unit over the ground a tick at a time, within
   the speed, acceleration, braking and turn rate of its `Kinematics`, sliding
   along walls. `Follow` steers it along a route and says when it has arrived,
@@ -167,9 +168,24 @@ obstacles leave.
 - **Reading a cost.** `cost_at(location)` gives the cost of the ground a
   route from `location` starts on, found as `find_path_between` finds the
   start of a route. A location on no ground, under a `Blocked` shape or off
-  the mesh, gives `None`. Routes, straight walks, followers and
-  crowds do not read the cost yet: they treat ground that costs more as
-  ordinary ground. That comes with the next change of Milestone 6.
+  the mesh, gives `None`.
+- **Routes pay the cost.** The search prices each step across a piece of
+  ground at the length of the step times the cost of the piece, so a route
+  goes round a cost area where that is cheaper than crossing it, and crosses
+  it where it is not: in open ground a 10 m square at 5000 is gone round, and
+  at 1050 it is crossed in a straight line. A route is straight, and a corner
+  is dropped because the corner before it can see past, only over ordinary
+  ground (cost 1000), so a shortcut never costs more than the route it
+  replaces. A goal or a start inside a cost area is reached where it is, not
+  moved: only `Avoid` ground moves a goal. Its route is straight where the
+  search finds the straight corridor. With no cost area on a mesh every route
+  is as it was before there were any: the recorded fingerprints did not
+  change. Costs choose the way a route goes; they do not bend it (see Limits).
+- **Only routes read it.** `line_of_sight`, `cast`, `move_along`, `Mover`,
+  spots, and the steering of followers and crowds treat ground that costs more
+  as ordinary ground. A follower does not yet keep to the ground its route
+  chose: it may cut a corner over a cost area that its route went round. That
+  comes with the next change of Milestone 6.
 - **Per unit class.** Lay an obstacle on the mesh of every class that cannot
   cross it, grown by that class's clearance, and leave it off the meshes of
   classes that crush it.
@@ -532,15 +548,49 @@ let group = crowd.move_group(&[&mesh], &units, route, &mine).unwrap();
   reads as another side. A unit that comes to the point from the other side
   ends beside it, on the nearest whole millimetre of its own ground within
   2 mm, or stays where the move began if there is none.
-- **Shortest paths.** A route is straight whenever a straight walk is clear.
-  Otherwise it is the shortest one through the ground A* picked, with any
-  corner dropped that the corner before it can see past. That is good, but
-  not provably the shortest.
+- **Shortest paths.** A route is straight whenever a straight walk over
+  ordinary ground is clear. Otherwise it is the cheapest one through the
+  ground A* picked, with any corner dropped that the corner before it can see
+  past over ordinary ground. With no cost area on the mesh that is the
+  shortest one. That is good, but not provably the cheapest.
 - **Kinds of ground.** Ground is ordinary, avoided or blocked, and may carry
-  a cost from a cost area (see Obstacles). Nothing reads the cost yet: routes,
-  straight walks, followers and crowds treat ground that costs more as
-  ordinary ground. A cost belongs to an area laid over the mesh, not to a
-  polygon or a cell of the terrain, and no ground is cheaper than ordinary.
+  a cost from a cost area (see Obstacles). Routes pay the cost and nothing
+  else reads it yet: straight walks, followers and crowds treat ground that
+  costs more as ordinary ground. A follower does not keep to the ground its
+  route chose, and may cut a corner over a cost area that the route went
+  round. That comes with the next change of Milestone 6. A cost belongs to an
+  area laid over the mesh, not to a polygon or a cell of the terrain, and no
+  ground is cheaper than ordinary.
+- **Costs choose the way; they do not bend a route.** Inside the pieces the
+  search chose, a route is pulled taut by length, and the search enters each
+  piece at the point that aims at the goal, not at the point that is
+  cheapest. So a route can clip the corner of a cost area that a route bent at
+  its border would miss. The search also compares two ways into a piece by
+  the price of getting in, and not by what is left from the point of entry, so
+  near the price at which crossing and going round cost the same it may take
+  either: across a band that costs the same to cross as to go round at 3000, a
+  route goes round at 2800 and crosses at 2600. A start inside a cost area
+  leaves it by a corner of the opening that its route bends round, and not
+  always by the soonest way: from half a metre inside the edge of a 10 m
+  square at 5000, with the goal beyond its far side, a route leaves by the
+  corner 5 m away and costs about a third more than leaving by the edge.
+
+  Measured on random maps of 20 by 14 cells (12 maps in each set, 80 pairs of
+  cells in one region, each cost area one cell at 1500, 2500, 4000 or 8000),
+  against the cheapest route over the centres of the cells in eight
+  directions, both priced by walking them in steps of 10 mm:
+
+  | Set | Routes | Together, against the grid routes | More than 10% dearer | Worst |
+  |---|---|---|---|---|
+  | open, a fifth of the free cells dear | 955 | 0.914 | 11 (1.2%) | 1.643 |
+  | mazes, a fifth dear | 698 | 0.811 | 4 (0.6%) | 1.192 |
+  | open, two fifths dear | 952 | 0.896 | 41 (4.3%) | 1.556 |
+
+  The targets (together no dearer than the grid routes, at most 5 routes in
+  100 more than 10% dearer, none more than twice as dear) are met in all three
+  sets. The grid route goes in eight directions only, so a route that goes
+  any way can beat it where the ground is open, and a route that clips a dear
+  cell can lose to it: it is a mark to compare with, not a bound.
 - **Line of sight.** `line_of_sight` answers yes or no. `cast` gives the point
   of impact, rounded to the millimetre, which is on the ground to within 2 mm.
 - **Corners of wall.** A stretch of wall is the part along one piece of
@@ -695,7 +745,9 @@ Rust 1.98 or newer, edition 2024; the toolchain is pinned in
    pushed, was built and measured, made crowds worse, and was dropped: see
    Avoiding under Limits.
 6. **A cost per area.** In progress (Milestone 6). Ground that carries a cost
-   can be laid, combined, lifted and read back with `cost_at`. Routes do not
+   can be laid, combined, lifted and read back with `cost_at`, and routes pay
+   it: they go round a cost area or cross it, whichever is cheaper, and take a
+   straight shortcut only over ordinary ground. Followers and crowds do not
    read it yet: see Kinds of ground under Limits.
 7. **Later.** Heights; a minimum turning radius; provably shortest routes;
    links along part of an edge; tiles, streaming and serialisation; jump and
@@ -724,7 +776,7 @@ The suite lives in `tests/suite/`, one module per flow:
 | `lookup` | `locate`, `nearest` and `contains` |
 | `paths` | Routes with known answers, on hand-made meshes and maps drawn as text |
 | `obstacles` | Laying, lifting and routing round obstacles of both kinds |
-| `costs` | Cost areas: read back with `cost_at`; the largest cost where they overlap, in either order; `Avoid` and `Blocked` laid over them; lifting and changing them; an area that sticks out past the walls; costs below 1000 refused; a corridor they do not cut; random maps and which places connect |
+| `costs` | Cost areas: read back with `cost_at`; the largest cost where they overlap, in either order; `Avoid` and `Blocked` laid over them; lifting and changing them; an area that sticks out past the walls; costs below 1000 refused; a corridor they do not cut; random maps and which places connect. Routes that pay the cost: round a dear area and straight over a cheap one, and where the two cost the same; a goal or a start inside an area, and a start that leaves it by a corner; a strip with no way round; the largest cost where areas overlap; `Avoid` laid over an area; the same routes from a mesh built twice and from one moved; random maps with all three kinds of obstacle; and the price of routes on random cell maps against the cheapest route over the cells of a grid |
 | `sight` | Straight-line tests, and ground that overlaps |
 | `corners` | The walls at each corner of a route: worked out by hand on an L, a building passed on each hand, ground to be avoided and a winding corridor; ground that overlaps; routes that are stale or nonsense; and on random maps, the walls against `walls_near`, the hand of each wall worked out again, and the same answers when a map is built twice or moved |
 | `motion` | Angles, limits, `cast`, `move_along`, `walls_near` and `Mover`, with known answers and on random maps; and two obstacles that meet at a point, which no move passes: a move through the point, a move to it and a slide along a wall into it, a `Mover` driven at it and one pushed at it, obstacles at an angle, a point in the middle of an edge of the ground, two polygons that touch at a corner, and random grids of blocks laid corner to corner, where no move ends further off by route than it is long |
@@ -733,7 +785,7 @@ The suite lives in `tests/suite/`, one module per flow:
 | `random` | Random maps, checked against independent searches, units that follow routes across them, units put out of sight of their corner, and crowds and groups that cross open ground and mazes, with and without sending a stalled unit again |
 | `homing` | A unit going home: its home from where it starts, from a route's end, from `place` and with none while it is on a route; a unit pushed aside that waits for quiet and goes back; one that never gets quiet; no event while it goes; no sight of home; a crowd passing; members after their group is gone; giving up and taking its place; and two runs the same |
 | `groups` | Spots round a goal on open ground, in corners, round walls, on islands, in blocked and avoided ground; `assign` against hand-worked answers and brute force, with no two walks crossing; eight units through a gap with one slower than the rest; two groups crossing; members leaving by `set_route`, `stop`, `remove` and a new group; `spot` and `set_member_route`; `disband`; calls that cannot be made; and the order of calls |
-| `determinism` | Recorded fingerprints of routes, of generated meshes, of movement, of steering and of groups, which must match on every platform |
+| `determinism` | Recorded fingerprints of routes, of routes over cost areas, of generated meshes, of movement, of steering and of groups, which must match on every platform |
 
 Swapping homes is tested in `src/crowd.rs`, on lattices of units built by
 hand, with one unit put outside the lattice: a game cannot do that without
