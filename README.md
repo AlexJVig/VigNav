@@ -365,7 +365,9 @@ routes in does not change what happens, but for one thing in step 1:
    order, and a unit that swapped takes no other swap that tick: this is the
    one step that depends on the order of the units. Then each unit's position
    (to the micrometre), velocity, radius, weight, and whether it is on its way:
-   it has a route and the route is `Moving`, or it is going home.
+   it has a route and the route is `Moving`, or it is going home. With
+   `wait_ticks` above 0, also, for each unit that has a `Moving` route, the
+   vector from the unit to the corner it steers for.
 2. **Neighbours.** Units are sorted into a grid of cells by counting sort, no
    hashing. A unit on its way looks at the nearest `max_neighbours` (6) units
    within `reach` (8 m), ties by id. A unit at rest looks too if a unit on its
@@ -392,7 +394,9 @@ routes in does not change what happens, but for one thing in step 1:
    A unit at rest with a unit on its way near it chooses too, with a wish to
    stand still, and takes its share of the avoidance by weight: it gives way.
    Units on their way choose first, and what they choose does not depend on
-   what the units at rest choose.
+   what the units at rest choose. With `wait_ticks` above 0, a unit on its way
+   also decides, from the neighbours it has just looked at, whether it is held
+   up by a unit ahead (Waiting, below).
 5. **Step.** Each unit takes a `Mover::step` toward its chosen velocity, within
    its speed, acceleration and turn rate.
 6. **Separation.** Units that still overlap are pushed apart along the line
@@ -400,7 +404,9 @@ routes in does not change what happens, but for one thing in step 1:
    weight: the lighter unit moves more. The pushes are summed and applied once
    per unit, so the order of the pairs does not matter.
 7. **Update.** Each route looks at where its unit got to, and the crowd emits
-   `Corner`, `Arrived`, `Stalled` and `NeedsRoute` events, in id order.
+   `Corner`, `Arrived`, `Stalled` and `NeedsRoute` events, in id order. A tick
+   without progress in which a unit was held up in step 4 is not counted toward
+   a stall, up to `wait_ticks` of them since the unit last made progress.
 8. **Groups.** A group whose members have all arrived emits `GroupArrived`, after
    the events of the units, in ascending group order, and is dissolved.
 
@@ -419,12 +425,49 @@ routes in does not change what happens, but for one thing in step 1:
   to dodge. The wall term counts the time to a wall four times over, where
   Detour counts it twice, so that a unit does not trade a neighbour for the
   wall beside it.
+- **Waiting.** A unit that gets no `stall_progress` (500 mm) nearer its goal in
+  `stall_ticks` (100 in a crowd) reports `Stalled` and stops. In a queue that
+  is wrong: the units at the back stand still because the units in front have
+  not gone yet, and each that reports is then in the way, and is planned the
+  same route again. `CrowdSettings::wait_ticks` lets a unit leave such ticks
+  out of the count. It is 0 by default, which is off, and a crowd with 0 runs
+  exactly as it did before there was the setting. Above 0, a tick in which a
+  unit on a `Moving` route makes no progress does not count toward its stall
+  if the unit is held up in it, and only while fewer than `wait_ticks` such
+  ticks have been spent since the unit last made progress (`stall_progress`
+  nearer than ever); any other tick counts as before. A unit is held up in a
+  tick when one of its neighbours of that tick (the nearest `max_neighbours`
+  within `reach`, as at the start of the tick) fits all three of:
+  - on its way: it has a route that is `Moving`. A unit at rest, going home,
+    arrived or stalled is not;
+  - ahead: the vector from the unit to it, `d`, and the vector from the unit to
+    the point its route steers for, `t`, have `d · t > 0`; it is in the way, no
+    more than the two radii together to one side of the line to that point
+    (`|d × t| <= (r + r') · |t|`); and the two centres are no more than twice
+    the two radii together apart;
+  - going the unit's way: the vector from it to the point that its own route
+    steers for, `t'`, has `t · t' > 0`. Whether it moves is no part of this, so
+    a queue that stands still before a door waits, but two units that meet head
+    on, each ahead of the other, go opposite ways, and neither waits for the
+    other.
+
+  It reads the snapshot of the tick and the unit's own route in exact integer
+  arithmetic, so the order of the units changes nothing. A queue whose head is
+  really stuck reports from the head back: the head is held up by nobody that
+  goes its way, so it reports after `stall_ticks` as before, and stops, the
+  unit behind it then counts its ticks as before, and so on, and no unit
+  reports later than `wait_ticks + stall_ticks` ticks after it last made
+  progress. Two columns that meet in a lane one unit wide still report, the two
+  fronts at the same tick as with no waiting. `reach` limits how far it
+  looks: the default 8 m is twice the two radii of units 2 m in radius, so for
+  wider units the test reaches less far than that.
 - **What stays the game's.** Planning routes: on `Stalled` or `NeedsRoute` the
   game plans again, from the unit's own `Location` with `find_path_between`,
-  and calls `set_route`. Whether units may crush or pass through each other,
-  what a unit does at its goal, aircraft, and any rule about who has the right
-  of way beyond weight. The crowd keeps units off each other; it does not
-  decide who matters more.
+  and calls `set_route`. How long a unit may wait in a queue before that
+  (`wait_ticks`), which the game picks by how long its queues take to clear.
+  Whether units may crush or pass through each other, what a unit does at its
+  goal, aircraft, and any rule about who has the right of way beyond weight.
+  The crowd keeps units off each other; it does not decide who matters more.
 
 ### Groups
 
@@ -751,8 +794,17 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   only one unit wide cannot pass: one waits, or both stall and the crowd
   reports `Stalled`; backing one off is the game's choice. A crowd stalls a
   unit after 100 ticks (5 s) without 500 mm of progress, not the 40 of a unit on
-  its own, and a stalled unit stops for good until it is given a route. In a
-  dense crowd, units that get stuck in doors, or in a pocket of units that have
+  its own, and a stalled unit stops for good until it is given a route. With
+  `wait_ticks` set (0, off, by default; see Waiting above), a unit held up by a
+  unit ahead that is on its way and goes its way does not count those ticks, so
+  a real jam reports later, by up to `wait_ticks` ticks: a queue whose head is
+  stuck reports from the head back, one unit after another, and no unit later
+  than `wait_ticks + stall_ticks` ticks after it last made progress. A unit
+  that no such unit holds up reports as before, and so do two units that meet
+  head on. Two units whose routes cross at less than a quarter turn can each
+  be ahead of the other and going its way, and hold each other up for the
+  whole `wait_ticks`, so a game does not set it to `u32::MAX`. In a dense
+  crowd, units that get stuck in doors, or in a pocket of units that have
   arrived, report `Stalled` too. A unit reports `NeedsRoute` only at a sight
   check at which it cannot see the corner it steers for, and then in two cases.
   It is lost: it is more than 6 m (`FollowSettings::lost_reach`) from its
@@ -928,16 +980,19 @@ The suite lives in `tests/suite/`, one module per flow:
 | `corners` | The walls at each corner of a route: worked out by hand on an L, a building passed on each hand, ground to be avoided and a winding corridor; ground that overlaps; routes that are stale or nonsense; and on random maps, the walls against `walls_near`, the hand of each wall worked out again, and the same answers when a map is built twice or moved |
 | `motion` | Angles, limits, `cast`, `move_along`, `walls_near` and `Mover`, with known answers and on random maps; and two obstacles that meet at a point, which no move passes: a move through the point, a move to it and a slide along a wall into it, a `Mover` driven at it and one pushed at it, obstacles at an angle, a point in the middle of an edge of the ground, two polygons that touch at a corner, and random grids of blocks laid corner to corner, where no move ends further off by route than it is long |
 | `following` | One unit on a route: a run worked out by hand, corners, a unit put off its route, a stuck unit, a heavy one, units on overlapping surfaces, and a route that is cut: a unit put behind a wall that goes on as it did, a first leg that cannot be walked, a wall laid across the leg in front of a unit, across a later leg, between its anchor and the goal, behind it and while it is out of sight, an obstacle laid elsewhere, and the same run when a map is moved or a unit copied; and a unit on the corner where two walls meet, which a route planned by its point leaves stalled and one planned from its own place takes round |
-| `avoidance` | Crowds: units passing head on, a gap one unit wide, eight swapping places, heavy against light, a unit at rest that gives way and one that holds its place, a goal that touches a unit at rest, separation, a wall laid in front of a unit, and routes given in a different order |
+| `avoidance` | Crowds: units passing head on, a gap one unit wide, eight swapping places, heavy against light, a unit at rest that gives way and one that holds its place, a goal that touches a unit at rest, separation, a wall laid in front of a unit, and routes given in a different order. Waiting (`wait_ticks`): a block of 24 units at a gap one unit wide, three of which report `Stalled` with no wait and none with it; two columns that meet head on in a lane one unit wide, which still report, the fronts at the same tick as with no wait and every unit within `wait_ticks + stall_ticks` of its last progress; a unit behind a unit at rest, which reports at the same tick; a queue pressed against a dead end, where the units report at the ticks worked out by hand, the longest wait being exactly `wait_ticks`; units added in other orders, which make the same run; and a wait of 0, which is the default and the run of the default settings |
 | `random` | Random maps, checked against independent searches, units that follow routes across them, units put out of sight of their corner, and crowds and groups that cross open ground and mazes, with and without sending a stalled unit again |
 | `homing` | A unit going home: its home from where it starts, from a route's end, from `place` and with none while it is on a route; a unit pushed aside that waits for quiet and goes back; one that never gets quiet; no event while it goes; no sight of home; a crowd passing; members after their group is gone; giving up and taking its place; and two runs the same |
 | `groups` | Spots round a goal on open ground, in corners, round walls, on islands, in blocked and avoided ground; `assign` against hand-worked answers and brute force, with no two walks crossing; eight units through a gap with one slower than the rest; two groups crossing; members leaving by `set_route`, `stop`, `remove` and a new group; `spot` and `set_member_route`; `disband`; calls that cannot be made; and the order of calls. A group of two classes on two meshes of one hall, where a fence blocks the small class only: with one route for both classes (`move_group`) the small members report and do not arrive, and with a route for each layer (`move_group_by_layer`) every member arrives and the group says so once, after the last of either class; the speed of the slowest member of either class; a member whose layer has no route, a layer named twice and a layer that no member walks on; one layer and one route run tick for tick as `move_group` runs them; and a member whose layer is not among the meshes |
-| `town` | Towns generated from a seed (blocks and streets, open squares, lots joined across a street, dead ends, props on the small units' mesh only): the same town twice and different towns for different seeds, a way across for both classes of unit, and each town as generated. One order of 60 units of two classes across each town (one group of both classes with a route for each layer, 5000 ticks), with no new routes and with a new route for each unit that reports `Stalled` or `NeedsRoute`: the units that arrive, the new routes given, the units that report in the first 300 ticks, the units still moving at the end, and the members that first head for the start of their layer's route; and no unit off its mesh |
+| `town` | Towns generated from a seed (blocks and streets, open squares, lots joined across a street, dead ends, props on the small units' mesh only): the same town twice and different towns for different seeds, a way across for both classes of unit, and each town as generated. One order of 60 units of two classes across each town (one group of both classes with a route for each layer, 5000 ticks, the crowd waiting up to 300 ticks: `wait_ticks`), with no new routes and with a new route for each unit that reports `Stalled` or `NeedsRoute`: the units that arrive, the new routes given, the units that report in the first 300 ticks, the units still moving at the end, and the members that first head for the start of their layer's route; and no unit off its mesh |
 | `determinism` | Recorded fingerprints of routes, of routes over cost areas, of generated meshes, of movement, of followers and a crowd on cost areas, of steering, of groups and of a town order, which must match on every platform |
 
 Swapping homes is tested in `src/crowd.rs`, on lattices of units built by
 hand, with one unit put outside the lattice: a game cannot do that without
-giving the unit a new home. The test for a cut route has unit tests in
+giving the unit a new home. The test for a unit held up (see Waiting) is tested
+there too, on bodies put where each case needs them: ahead, behind, head on,
+across, at rest, and each distance at its edge. The count of waiting ticks is
+tested in `src/follow.rs`. The test for a cut route has unit tests in
 `src/cut.rs` and `src/follow.rs` too, on rooms and a strip of 2500 squares
 built by hand: each way and each verdict, the first stretch of a route, a leg
 of more pieces than a walk follows, the anchor, and what is forgotten when the
@@ -982,8 +1037,9 @@ tenth tick, when its buffers have grown, but for a unit's first fetch of its
 walls, which allocates the list once: in the 500 standing still, four units
 that went home do it. A last line runs the order of the `town` tests on town 1:
 60 units of two classes sent across a generated town as one group with a route
-for each layer, each unit that reports given a new route to its spot every
-time, with no limit.
+for each layer, in a crowd with `wait_ticks` 300 (the crowd lines before it have
+it off), each unit that reports given a new route to its spot every time, with
+no limit.
 
 ## License
 

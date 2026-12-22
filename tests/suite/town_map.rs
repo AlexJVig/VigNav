@@ -36,6 +36,12 @@ const START_PLACE: Cells = (2, 2, 16, 11);
 /// the start place, because with 14 by 9 the town of seed 1 has room for only
 /// 45 spots 8 m apart, and the order needs 60.
 const GOAL_PLACE: Cells = (COLS - 16, ROWS - 12, COLS - 2, ROWS - 2);
+/// How long, in ticks, a unit of the order may wait behind units that are on
+/// their way without it counting as a stall (`CrowdSettings::wait_ticks`): 15 s
+/// at 20 ticks a second, three times `stall_ticks`. The order has it on because
+/// the units queue in streets and at doors; the other crowd tests and the
+/// timing example's crowds leave it off.
+const WAIT_TICKS: u32 = 300;
 /// The units: 10 to a row, 6 rows, 5 m apart.
 pub const UNITS: usize = 60;
 const ROW_OF: usize = 10;
@@ -462,7 +468,9 @@ impl Town {
 /// walk on layer 0, the small mesh; odd ones are large (3.5 m, weight 4,
 /// 1820 mrad/s) and walk on layer 1. All go 9 m/s, speeding up by 4.5 m/s each
 /// second and braking by 9, at 20 ticks a second. The meshes of a crowd are
-/// `[&town.small, &town.large]`.
+/// `[&town.small, &town.large]`. The crowd has the default settings, with
+/// `wait_ticks` 300: a unit held up by a unit ahead that is on its way waits up
+/// to 300 ticks without a stall counting.
 pub struct Order {
     /// The crowd, with the group sent.
     pub crowd: Crowd,
@@ -479,13 +487,13 @@ pub struct Order {
 }
 
 impl Order {
-    /// Adds the 60 units to a crowd of default settings at `nearest` their
-    /// places in the grid, makes 60 spots 8 m apart round the goal on the
-    /// large mesh with `spots_round`, shares them out with `assign` (a small
-    /// unit's spot is moved onto the small mesh with `nearest`), and sends one
-    /// group of all 60 with `move_group_by_layer`: a route for each layer, each
-    /// on its own mesh from the first member of the class to the goal, by
-    /// `find_path_toward`.
+    /// Adds the 60 units to a crowd of default settings, with `wait_ticks` at
+    /// 300, at `nearest` their places in the grid, makes 60 spots 8 m apart
+    /// round the goal on the large mesh with `spots_round`, shares them out
+    /// with `assign` (a small unit's spot is moved onto the small mesh with
+    /// `nearest`), and sends one group of all 60 with `move_group_by_layer`: a
+    /// route for each layer, each on its own mesh from the first member of the
+    /// class to the goal, by `find_path_toward`.
     ///
     /// # Panics
     ///
@@ -493,7 +501,10 @@ impl Order {
     /// of the town.
     pub fn new(town: &Town) -> Self {
         let meshes = [&town.small, &town.large];
-        let mut crowd = Crowd::new(CrowdSettings::default());
+        let mut crowd = Crowd::new(CrowdSettings {
+            wait_ticks: WAIT_TICKS,
+            ..CrowdSettings::default()
+        });
         let (mut units, mut layers) = (Vec::new(), Vec::new());
         for k in 0..UNITS {
             let large = k % 2 == 1;

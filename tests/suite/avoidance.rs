@@ -1,6 +1,7 @@
 //! Units meeting units: passing head on, squeezing through a gap, swapping
-//! places, heavy against light, a unit standing in the way, separation, and
-//! a wall laid in front of a unit.
+//! places, heavy against light, a unit standing in the way, separation, a
+//! wall laid in front of a unit, and units that wait their turn
+//! (`CrowdSettings::wait_ticks`).
 //!
 //! Every run is checked every tick (see `Scenario`): on the ground, within
 //! the speed, acceleration, braking and turn limits, no step longer than the
@@ -509,4 +510,473 @@ fn routes_given_in_a_different_order_make_the_same_traces() {
     let forward = run_with(&['a', 'b', 'c', 'd', 'e']);
     assert_eq!(forward, run_with(&['e', 'd', 'c', 'b', 'a']));
     assert_eq!(forward, run_with(&['c', 'a', 'e', 'b', 'd']));
+}
+
+// ------------------------------------------------------------- waiting
+//
+// `CrowdSettings::wait_ticks`: a unit held up by a unit ahead of it that is on
+// its way and going its way does not count that tick toward a stall, for at
+// most `wait_ticks` ticks since it last made progress. Off at 0.
+
+/// The settings of a run with the wait `wait_ticks`, the rest as they are.
+fn waiting(wait_ticks: u32) -> CrowdSettings {
+    CrowdSettings {
+        wait_ticks,
+        ..CrowdSettings::default()
+    }
+}
+
+/// The tick of the `Stalled` event of unit `unit` (by place), if it had one.
+fn stall_tick(run: &Scenario, unit: usize) -> Option<u64> {
+    let id = run.units[unit].id;
+    run.events
+        .iter()
+        .find(|&&(_, event)| event == Event::Stalled(id))
+        .map(|&(tick, _)| tick)
+}
+
+/// The letters of the units that reported `Stalled`, in alphabetical order.
+fn stalled_letters(run: &Scenario) -> String {
+    let mut letters: Vec<char> = (0..run.units.len())
+        .filter(|&unit| stall_tick(run, unit).is_some())
+        .map(|unit| run.units[unit].letter)
+        .collect();
+    letters.sort_unstable();
+    letters.into_iter().collect()
+}
+
+/// How many of the units arrived.
+fn arrived(run: &Scenario) -> usize {
+    (0..run.units.len())
+        .filter(|&unit| run.arrival_tick(unit).is_some())
+        .count()
+}
+
+/// A block of 24 units, 3 rows by 8 columns (`a` is the unit at the front of
+/// the bottom row), 1 m apart, on the left of a wall across the map with a gap
+/// one unit wide in the middle row. Units are 600 mm across (the 1 m gap leaves
+/// 400 mm of ground for their centres). Each goes to the same place on the
+/// right, mirrored: `A` for `a`.
+const BLOCK_AT_A_GAP: [&str; 9] = [
+    "..............#...............",
+    "..............#...............",
+    "..............#...............",
+    ".....xurolifc.#.......XUROLIFC",
+    ".....wtqnkheb.........WTQNKHEB",
+    ".....vspmjgda.#.......VSPMJGDA",
+    "..............#...............",
+    "..............#...............",
+    "..............#...............",
+];
+
+fn block_at_a_gap(wait_ticks: u32) -> Scenario {
+    let config = Config {
+        radius: 300,
+        resolution: 50,
+        settings: waiting(wait_ticks),
+        ..Config::default()
+    };
+    let mut run = Scenario::configured(&BLOCK_AT_A_GAP, config);
+    run.run(900);
+    run
+}
+
+#[test]
+fn a_block_waiting_at_a_gap_one_unit_wide_reports_stalled_and_arrives_with_the_wait_on() {
+    // The gap lets one unit through at a time, so the units of the outer rows
+    // wait their turn with no progress: the gap is a queue, not a jam. With no
+    // wait, three of them, `i`, `j` and `p`, wait 100 ticks and report
+    // `Stalled` (at ticks 373, 141 and 152), and the other 21 arrive. With a wait
+    // of 300 the three are held up by units that are on their way and going the
+    // same way, by the units that go through the gap, and none reports: all 24
+    // arrive.
+    let off = block_at_a_gap(0);
+    assert_eq!(stalled_letters(&off), "ijp");
+    assert_eq!(arrived(&off), 21);
+    let on = block_at_a_gap(300);
+    assert_eq!(stalled_letters(&on), "");
+    assert_eq!(arrived(&on), 24);
+    // The last of them arrives by tick 299.
+    for unit in 0..24 {
+        assert!(on.arrival_tick(unit).is_some_and(|tick| tick < 300));
+    }
+}
+
+// ---------------------------------------------------------------- lanes
+
+/// Ground one unit wide, 26 m long, with units of radius 300 mm.
+const LANE: [&str; 3] = [
+    "##########################",
+    "..........................",
+    "##########################",
+];
+
+/// A scenario on `rows` with units of radius 300 mm, put at the places of
+/// `plans` in that order, so their ids go in that order.
+fn on_ground(rows: &[&str], settings: CrowdSettings, plans: Vec<Plan>) -> Scenario {
+    let config = Config {
+        radius: 300,
+        resolution: 50,
+        settings,
+        ..Config::default()
+    };
+    let map = Map::drawn(rows);
+    let mesh = map
+        .terrain()
+        .generate(&Layer::new(config.radius, config.resolution))
+        .unwrap();
+    Scenario::new(map, mesh, plans, config)
+}
+
+/// A plan for a unit of weight 1.
+fn plan(letter: char, start: Point, goal: Option<Point>) -> Plan {
+    Plan {
+        letter,
+        start,
+        goal,
+        weight: 1,
+    }
+}
+
+/// Three units that go east from the west end of `LANE` and three that go west
+/// from the east end, 700 mm apart (touching is 600): `a`, `b`, `c` east, with
+/// `c` at the front, and `x`, `y`, `z` west, with `z` at the front. The lane is
+/// one unit wide, so the two fronts cannot pass. Run for 600 ticks.
+fn two_columns_head_on(wait_ticks: u32) -> Scenario {
+    let mut plans = Vec::new();
+    for k in 0..3 {
+        let along = 700 * k;
+        plans.push(plan(
+            (b'a' + k as u8) as char,
+            p(1000 + along, 1500),
+            Some(p(24_000, 1500)),
+        ));
+        plans.push(plan(
+            (b'x' + k as u8) as char,
+            p(25_000 - along, 1500),
+            Some(p(2000, 1500)),
+        ));
+    }
+    let mut run = on_ground(&LANE, waiting(wait_ticks), plans);
+    run.run(600);
+    run
+}
+
+/// The tick at which unit `unit` (by place) last made progress along a route
+/// that is one straight leg to `goal`: the last tick at which it was at least
+/// `stall_progress` nearer to `goal` than it had been at any tick.
+fn last_progress(run: &Scenario, unit: usize, goal: Point) -> u64 {
+    let progress = i64::from(run.settings.follow.stall_progress);
+    let (mut best, mut last) = (i64::MAX, 0);
+    for (tick, seen) in run.trace.iter().enumerate() {
+        let left = dist(seen[unit].at.point, goal);
+        if left + progress < best {
+            (best, last) = (left, tick as u64);
+        }
+    }
+    last
+}
+
+#[test]
+fn two_columns_head_on_in_a_lane_one_unit_wide_still_report_and_the_fronts_report_when_they_did() {
+    let (off, on) = (two_columns_head_on(0), two_columns_head_on(300));
+    let (stall, wait) = (
+        u64::from(off.settings.follow.stall_ticks),
+        u64::from(on.settings.wait_ticks),
+    );
+    assert_eq!((stall, wait), (100, 300));
+    let goal = |run: &Scenario, unit: usize| {
+        if run.units[unit].letter < 'x' {
+            p(24_000, 1500)
+        } else {
+            p(2000, 1500)
+        }
+    };
+    // All six report, with the wait and without it: two units that meet head
+    // on do not wait for each other, and the units behind each front are not
+    // held up by the front of the other column, which goes the other way.
+    assert_eq!(stalled_letters(&off), "abcxyz");
+    assert_eq!(stalled_letters(&on), "abcxyz");
+    assert_eq!(arrived(&off) + arrived(&on), 0);
+    for unit in 0..6 {
+        let letter = off.units[unit].letter;
+        // With no wait every unit reports `stall_ticks` after its last
+        // progress, to the tick: this is the test of "last progress" itself.
+        let at = stall_tick(&off, unit).unwrap();
+        assert_eq!(
+            at,
+            last_progress(&off, unit, goal(&off, unit)) + stall,
+            "{letter}"
+        );
+        // With the wait it reports no later than `wait_ticks + stall_ticks` after.
+        let at = stall_tick(&on, unit).unwrap();
+        let last = last_progress(&on, unit, goal(&on, unit));
+        assert!(at >= last + stall, "{letter}: {at}, last progress {last}");
+        assert!(
+            at <= last + wait + stall,
+            "{letter}: {at}, last progress {last}"
+        );
+    }
+    // The two at the front, `c` and `z`, meet each other head on and report at
+    // the same tick as with no wait: 157.
+    let (c, z) = (off.unit('c'), off.unit('z'));
+    for (front, name) in [(c, 'c'), (z, 'z')] {
+        assert_eq!(stall_tick(&off, front), Some(157), "{name}");
+        assert_eq!(stall_tick(&on, front), Some(157), "{name}");
+    }
+    // The units behind them, `b` and `y`, are within twice the two radii of
+    // the unit ahead, which is on its way and goes their way, until it
+    // reports, and so report later than they did: 242, not 174. The last in
+    // each column, `a` and `x`, hang back (they are more than 1.5 m, and
+    // twice the two radii is 1.2 m, from the unit ahead for all of the ticks
+    // that matter), are held up by nobody, and report as they did, on tick
+    // 198.
+    let at = |run: &Scenario, letter| stall_tick(run, run.unit(letter)).unwrap();
+    assert_eq!([at(&off, 'b'), at(&off, 'y')], [174, 174]);
+    assert_eq!([at(&on, 'b'), at(&on, 'y')], [242, 242]);
+    assert_eq!([at(&off, 'a'), at(&off, 'x')], [198, 198]);
+    assert_eq!([at(&on, 'a'), at(&on, 'x')], [198, 198]);
+}
+
+#[test]
+fn a_unit_behind_a_unit_at_rest_reports_when_it_did_with_the_wait_on() {
+    // A unit that stands in a lane one unit wide, a hundred times heavier than
+    // the walker, which comes up behind it and cannot get by. The unit at rest
+    // is not on its way, so the walker is held up by nothing, and its ticks
+    // count as they did: the whole run is the same, tick for tick, and the
+    // walker reports `Stalled` at the same tick.
+    let rows = [
+        "##########################",
+        "..w........s..........W...",
+        "##########################",
+    ];
+    let run_with = |wait_ticks: u32| {
+        let config = Config {
+            radius: 300,
+            resolution: 50,
+            standing: vec!['s'],
+            weights: vec![('s', 100)],
+            settings: waiting(wait_ticks),
+            ..Config::default()
+        };
+        let mut run = Scenario::configured(&rows, config);
+        run.run(400);
+        run
+    };
+    let (off, on) = (run_with(0), run_with(300));
+    let walker = off.unit('w');
+    assert!(stall_tick(&off, walker).is_some());
+    assert_eq!(stall_tick(&on, walker), stall_tick(&off, walker));
+    assert_eq!(on.trace, off.trace);
+    assert_eq!(on.events, off.events);
+}
+
+#[test]
+fn a_unit_waits_at_most_the_wait_behind_a_unit_that_is_on_its_way() {
+    // A dead end of ground one unit wide, 14 m long. Four units, 600 mm
+    // across, stand in a row with no space between them at its end (the
+    // front one at x = 13700, as far as the ground goes), and each is sent to
+    // a point far past the end: they are on their way, and not one of them
+    // can move. A stall takes `stall_ticks` = 8 ticks and the wait is 10.
+    //
+    // Every unit makes its progress on the first tick, when the best it has
+    // done so far is nothing, and none after: the last progress is tick 0.
+    // With no wait each reports when its count of idle ticks reaches 8, on
+    // tick 8, all four together. With a wait of 10:
+    //   unit 0 (the front) has nothing ahead of it but the wall, is held up
+    //     by no unit, and reports on tick 8;
+    //   unit 1 is held up by unit 0, which is on its way, on ticks 1 to 8, which
+    //     is 8 of its 10: and from tick 9, when unit 0 has reported and is not
+    //     on its way, its ticks count. Its eighth is on tick 16, which is
+    //     within the wait and the stall (10 + 8 = 18): 16;
+    //   unit 2 is held up by unit 1 on ticks 1 to 16, but only 10 of them are
+    //     its to use: the ticks after the tenth count, 11 to 18, and it reports
+    //     on tick 18 = 10 + 8: the wait used up, to the tick;
+    //   unit 3 is held up by unit 2 (and unit 1) up to tick 18, the same: 18.
+    // So the answer is 8, 16, 18, 18, and none waits more than the wait.
+    let rows = ["###############", "..............#", "###############"];
+    let run_with = |wait_ticks: u32| {
+        let mut settings = waiting(wait_ticks);
+        settings.follow.stall_ticks = 8;
+        let plans = (0..4)
+            .map(|k| plan((b'a' + k as u8) as char, p(13_700 - 600 * k, 1500), None))
+            .collect();
+        let mut run = on_ground(&rows, settings, plans);
+        for unit in 0..4 {
+            let start = run.units[unit].start;
+            let far = Path {
+                points: vec![start, p(40_000, 1500)],
+                corridor: Vec::new(),
+            };
+            assert!(run.give(unit, far));
+        }
+        run.run(60);
+        run
+    };
+    let ticks =
+        |run: &Scenario| -> Vec<Option<u64>> { (0..4).map(|unit| stall_tick(run, unit)).collect() };
+    let off = run_with(0);
+    assert_eq!(ticks(&off), [Some(8); 4]);
+    let on = run_with(10);
+    assert_eq!(ticks(&on), [Some(8), Some(16), Some(18), Some(18)]);
+    // Units 2 and 3 waited the whole 10, and no more.
+    for unit in [2, 3] {
+        assert_eq!(stall_tick(&on, unit), Some(10 + 8));
+    }
+    // With a wait that is more than the longest queue needs, the last unit
+    // reports on tick 32, 4 stalls from the first, and not later.
+    let long = run_with(100);
+    assert_eq!(ticks(&long), [Some(8), Some(16), Some(24), Some(32)]);
+}
+
+/// 22 units at places that were drawn at random, no two nearer than 750 mm,
+/// in a block of ground on the left of a wall with a gap one unit wide,
+/// each sent to a place at random on the right of it.
+fn jostling_plans() -> Vec<Plan> {
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut places = |x: usize| {
+        let mut places: Vec<Point> = Vec::new();
+        while places.len() < 22 {
+            let at = p(
+                x as i32 + rng.below(9500) as i32,
+                1500 + rng.below(6000) as i32,
+            );
+            if places.iter().all(|&other| dist(at, other) >= 750) {
+                places.push(at);
+            }
+        }
+        places
+    };
+    let (starts, goals) = (places(2000), places(17_000));
+    (0..22)
+        .map(|k| plan((b'a' + k as u8) as char, starts[k], Some(goals[k])))
+        .collect()
+}
+
+/// A wall across the map with a gap one unit wide, as `BLOCK_AT_A_GAP`.
+const WALL_WITH_A_GAP: [&str; 9] = [
+    "..............#...............",
+    "..............#...............",
+    "..............#...............",
+    "..............#...............",
+    "..............................",
+    "..............#...............",
+    "..............#...............",
+    "..............#...............",
+    "..............#...............",
+];
+
+#[test]
+fn units_added_in_another_order_make_the_same_run_with_the_wait_on() {
+    // The crowd staggers the sight checks and the wall fetches of a unit by
+    // its id; with both made on every tick, and with no two units at the same
+    // distance from another, the places of the units each tick do not depend on
+    // the ids. So the same 22 units, added in other orders, are in the same
+    // places in every tick, by their place in the scene and not by id: with the
+    // wait on and with it off.
+    let run_with = |wait_ticks: u32, shuffle: fn(&mut Vec<Plan>)| {
+        let mut settings = waiting(wait_ticks);
+        settings.follow.sight_every = 1;
+        settings.wall_refresh = 1;
+        let mut plans = jostling_plans();
+        shuffle(&mut plans);
+        let mut run = on_ground(&WALL_WITH_A_GAP, settings, plans);
+        run.run(700);
+        run
+    };
+    // By letter: the places of each unit in every tick, and its events.
+    let by_letter = |run: &Scenario| {
+        let mut places: Vec<(char, Vec<Seen>)> = (0..run.units.len())
+            .map(|unit| {
+                let seen = run.trace.iter().map(|tick| tick[unit]).collect();
+                (run.units[unit].letter, seen)
+            })
+            .collect();
+        places.sort_by_key(|&(letter, _)| letter);
+        let mut events: Vec<(u64, char, String)> = run
+            .events
+            .iter()
+            .filter_map(|&(tick, event)| {
+                let id = match event {
+                    Event::Corner { agent, .. } => agent,
+                    Event::Arrived(id) | Event::Stalled(id) | Event::NeedsRoute(id) => id,
+                    Event::GroupArrived(_) => return None,
+                };
+                let unit = run.units.iter().find(|unit| unit.id == id).unwrap();
+                let kind = format!("{:?}", event)
+                    .split('(')
+                    .next()
+                    .unwrap()
+                    .to_string();
+                Some((tick, unit.letter, kind))
+            })
+            .collect();
+        events.sort();
+        (places, events)
+    };
+    let orders: [fn(&mut Vec<Plan>); 3] = [
+        |_| {},
+        |plans| plans.reverse(),
+        |plans| {
+            plans.rotate_left(7);
+            plans.swap(1, 11);
+        },
+    ];
+    for wait_ticks in [0, 300] {
+        let first = by_letter(&run_with(wait_ticks, orders[0]));
+        for shuffle in &orders[1..] {
+            assert_eq!(first, by_letter(&run_with(wait_ticks, *shuffle)));
+        }
+    }
+    // And the wait does change this run: it is not a scene that it leaves be.
+    let (off, on) = (run_with(0, orders[0]), run_with(300, orders[0]));
+    assert_ne!(off.trace, on.trace);
+    assert!(stalled_letters(&off).len() > stalled_letters(&on).len());
+}
+
+#[test]
+fn a_wait_of_none_is_the_default_and_makes_the_run_of_the_default_settings() {
+    assert_eq!(CrowdSettings::default().wait_ticks, 0);
+    // The block at a gap, and two columns head on: runs with the wait set to 0
+    // by hand are the runs of the default settings, tick for tick.
+    let default = {
+        let mut run = Scenario::configured(
+            &BLOCK_AT_A_GAP,
+            Config {
+                radius: 300,
+                resolution: 50,
+                settings: CrowdSettings::default(),
+                ..Config::default()
+            },
+        );
+        run.run(900);
+        run
+    };
+    let off = block_at_a_gap(0);
+    assert_eq!(off.trace, default.trace);
+    assert_eq!(off.events, default.events);
+    let (default, off) = (
+        {
+            let mut plans = Vec::new();
+            for k in 0..3 {
+                let along = 700 * k;
+                plans.push(plan(
+                    (b'a' + k as u8) as char,
+                    p(1000 + along, 1500),
+                    Some(p(24_000, 1500)),
+                ));
+                plans.push(plan(
+                    (b'x' + k as u8) as char,
+                    p(25_000 - along, 1500),
+                    Some(p(2000, 1500)),
+                ));
+            }
+            let mut run = on_ground(&LANE, CrowdSettings::default(), plans);
+            run.run(600);
+            run
+        },
+        two_columns_head_on(0),
+    );
+    assert_eq!(off.trace, default.trace);
+    assert_eq!(off.events, default.events);
 }

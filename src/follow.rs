@@ -121,8 +121,13 @@ pub struct Follow {
     pace: Vec<u32>,
     /// The least distance left to go so far, along the route.
     best: i64,
-    /// Ticks since the distance left last fell by `stall_progress`.
+    /// Ticks since the distance left last fell by `stall_progress`, not
+    /// counting those spent waiting (see [`Follow::update_held`]).
     idle: u32,
+    /// Ticks since the distance left last fell by `stall_progress` that were
+    /// spent waiting, and so are not in `idle`. Always 0 for a route that no
+    /// crowd tells it is held up.
+    waited: u32,
     stagger: u32,
     status: Status,
     /// Where the unit was at the last sight check that saw the point it steers
@@ -174,6 +179,7 @@ impl Follow {
             pace,
             best: i64::MAX,
             idle: 0,
+            waited: 0,
             stagger: 0,
             status: Status::Moving,
             anchor: None,
@@ -362,6 +368,29 @@ impl Follow {
         settings: &FollowSettings,
         tick: u64,
     ) -> Option<Status> {
+        self.update_held(mesh, mover, settings, tick, false, 0)
+    }
+
+    /// [`update`](Follow::update), told by a crowd whether the unit is held up
+    /// this tick by a unit ahead of it that is on its way (`held`), and for how
+    /// many ticks, since the unit last made progress, it may wait so (`wait`).
+    ///
+    /// A tick without progress that is `held` is not counted toward
+    /// `stall_ticks` while fewer than `wait` such ticks have been spent since
+    /// the unit last made progress (the progress that sets the count back to
+    /// zero). Every other tick without progress counts, as in `update`, which
+    /// is this with `held` false and `wait` 0. So a unit that waits is stalled
+    /// no later than `wait + stall_ticks` ticks after its last progress, and
+    /// one that is never `held` exactly when it would be without this.
+    pub(crate) fn update_held(
+        &mut self,
+        mesh: &NavMesh,
+        mover: &Mover,
+        settings: &FollowSettings,
+        tick: u64,
+        held: bool,
+        wait: u32,
+    ) -> Option<Status> {
         if self.status != Status::Moving {
             return None;
         }
@@ -427,6 +456,9 @@ impl Follow {
         if left.saturating_add(i64::from(settings.stall_progress)) < self.best {
             self.best = left;
             self.idle = 0;
+            self.waited = 0;
+        } else if held && self.waited < wait {
+            self.waited += 1;
         } else {
             self.idle += 1;
             if self.idle >= settings.stall_ticks {
@@ -1023,5 +1055,91 @@ mod tests {
             look(&mesh, &mut mover, &mut follow, p(2000, 3000), 8),
             Some(Status::NeedsRoute)
         );
+    }
+
+    // ------------------------------------------------------------ waiting
+
+    /// Updates a route for a unit that stays where it is, for ticks 0, 1, 2
+    /// and so on, `held` being what a crowd says of each tick, and returns the
+    /// first tick that says `Stalled`, if any in `ticks`. The unit moves to
+    /// `closer` on tick `step`, if there is one, 600 mm along the room.
+    fn first_stall(
+        stall_ticks: u32,
+        ticks: u64,
+        wait: u32,
+        held: impl Fn(u64) -> bool,
+        step: Option<u64>,
+    ) -> Option<u64> {
+        let mesh = room(&[]);
+        let mut mover = mover_at(&mesh, START);
+        let mut follow = Follow::through(vec![START, GOAL]);
+        let settings = FollowSettings {
+            stall_ticks,
+            ..FollowSettings::default()
+        };
+        for tick in 0..ticks {
+            if step == Some(tick) {
+                mover.place(mesh.nearest(p(START.x + 600, START.y), 0).unwrap());
+            }
+            let said = follow.update_held(&mesh, &mover, &settings, tick, held(tick), wait);
+            if said == Some(Status::Stalled) {
+                return Some(tick);
+            }
+            assert_eq!(said, None, "tick {tick}");
+        }
+        None
+    }
+
+    #[test]
+    fn a_unit_that_is_never_held_up_stalls_as_update_stalls_it() {
+        // The first update is progress (the best so far is nothing), and then
+        // there is none: 5 ticks idle, so the fifth tick after is the stall.
+        assert_eq!(first_stall(5, 20, 100, |_| false, None), Some(5));
+        // `update` is `update_held` with no tick held up, and no wait.
+        let mesh = room(&[]);
+        let mover = mover_at(&mesh, START);
+        let settings = FollowSettings {
+            stall_ticks: 5,
+            ..FollowSettings::default()
+        };
+        let mut follow = Follow::through(vec![START, GOAL]);
+        let said: Vec<_> = (0..7)
+            .map(|tick| follow.update(&mesh, &mover, &settings, tick))
+            .collect();
+        assert_eq!(said[..5], [None; 5]);
+        assert_eq!(said[5], Some(Status::Stalled));
+        assert_eq!(said[6], None);
+    }
+
+    #[test]
+    fn ticks_held_up_are_not_counted_until_the_wait_is_used_up() {
+        // Held on every tick, and a wait of 3: ticks 1, 2 and 3 wait, and the
+        // stall comes 5 ticks of idleness after, on tick 8.
+        assert_eq!(first_stall(5, 20, 3, |_| true, None), Some(8));
+        // With no wait at all, held or not, the stall is on tick 5.
+        assert_eq!(first_stall(5, 20, 0, |_| true, None), Some(5));
+        // Held up on only some of the ticks: those it is not held up in count
+        // at once. Held up on ticks 1 to 3 and then not, a wait of 10 is
+        // not used up, and ticks 4 to 8 count.
+        assert_eq!(first_stall(5, 20, 10, |tick| tick <= 3, None), Some(8));
+        // Held up on the odd ticks only, a wait of 10: the even ticks 2, 4, 6,
+        // 8 and 10 count, so the stall is on tick 10.
+        assert_eq!(first_stall(5, 40, 10, |tick| tick % 2 == 1, None), Some(10));
+        // The same with a wait of 2: ticks 1 and 3 wait, and then the wait is
+        // used up, so the held ticks after it count as the others do: ticks 2,
+        // 4, 5, 6 and 7 are the five, and the stall is on tick 7.
+        assert_eq!(first_stall(5, 40, 2, |tick| tick % 2 == 1, None), Some(7));
+    }
+
+    #[test]
+    fn progress_gives_a_unit_its_wait_back() {
+        // Held on every tick, a wait of 3 and 5 ticks to a stall. On tick 4 the
+        // unit gets 600 mm nearer, which is progress: it counts nothing before
+        // it, and waits again on ticks 5, 6 and 7, and the stall is 5 ticks
+        // of idleness after, on tick 12.
+        assert_eq!(first_stall(5, 30, 3, |_| true, Some(4)), Some(12));
+        // Without a wait it is the same progress, and the stall comes 5 ticks
+        // after: tick 9.
+        assert_eq!(first_stall(5, 30, 0, |_| true, Some(4)), Some(9));
     }
 }

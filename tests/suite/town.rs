@@ -10,7 +10,11 @@
 //! its own place to its spot, as the README tells a game to do. The counts are
 //! asserted as they are, not as they should be: they are the baseline that
 //! later stages of the milestone change on purpose, and each change says which
-//! of them it moved.
+//! of them it moved. The order has waiting on (`wait_ticks` 300, see
+//! `town_map`); with it off, as before stage 4, the units that arrived with no
+//! new routes were 18, 20 and 23 and the units that reported in the first 300
+//! ticks 32, 31 and 33, and with new routes 52, 53 and 52 arrived, with 185,
+//! 207 and 199 new routes and 8, 7 and 8 still moving.
 
 use super::support::*;
 use super::town_map::{Order, Town, UNITS, way_across};
@@ -165,16 +169,15 @@ fn the_towns_are_as_the_generator_makes_them() {
 // The numbers asserted below are what the library does today. They are exact
 // integer arithmetic, so they must be the same on every machine (they are the
 // same in debug and in release here; CI checks Linux and Windows after a
-// push). Fewer than half of the 60 units arrive when nothing gives a unit that
-// reports a new route; that is the fault the milestone is about, and the
-// numbers move with it.
+// push). Where nothing gives a unit that reports a new route, no more than 35
+// of the 60 units arrive, and up to 11 report in the first 300 ticks; that is
+// the fault the milestone is about, and the numbers move with it.
 
 /// Asserts the counts of a run with no new routes.
 fn no_new_routes(seed: u64, arrived: usize, early: usize, unfinished: usize) {
     let got = run(seed, false);
-    // Units that were given an `Event::Arrived`: fewer than half of the 60.
+    // Units that were given an `Event::Arrived`.
     assert_eq!(got.arrived, arrived, "units that arrived, seed {seed}");
-    assert!(got.arrived < UNITS / 2);
     // Units whose first `Stalled` or `NeedsRoute` came in the first 300 ticks.
     assert_eq!(got.early, early, "reports in 300 ticks, seed {seed}");
     // Units still `Moving` at tick 5000: they neither arrived nor reported.
@@ -197,32 +200,32 @@ fn with_new_routes(seed: u64, arrived: usize, new_routes: usize, unfinished: usi
 
 #[test]
 fn town_1_with_no_new_routes() {
-    no_new_routes(1, 18, 32, 0);
+    no_new_routes(1, 30, 11, 0);
 }
 
 #[test]
 fn town_1_with_new_routes() {
-    with_new_routes(1, 52, 185, 8);
+    with_new_routes(1, 52, 149, 8);
 }
 
 #[test]
 fn town_2_with_no_new_routes() {
-    no_new_routes(2, 20, 31, 0);
+    no_new_routes(2, 27, 9, 0);
 }
 
 #[test]
 fn town_2_with_new_routes() {
-    with_new_routes(2, 53, 207, 7);
+    with_new_routes(2, 53, 146, 7);
 }
 
 #[test]
 fn town_3_with_no_new_routes() {
-    no_new_routes(3, 23, 33, 0);
+    no_new_routes(3, 35, 1, 0);
 }
 
 #[test]
 fn town_3_with_new_routes() {
-    with_new_routes(3, 52, 199, 8);
+    with_new_routes(3, 55, 117, 5);
 }
 
 #[test]

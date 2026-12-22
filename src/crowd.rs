@@ -30,6 +30,9 @@
 //!    depends on the order of the units. Then each unit's exact position,
 //!    velocity, radius and weight, and whether it is *on its way*: it has a
 //!    route and the route is [`Moving`](Status::Moving), or it is going home.
+//!    If [`wait_ticks`](CrowdSettings::wait_ticks) is above 0, also where the
+//!    route of each unit that is on its way steers it, as a vector from the
+//!    unit to its next corner.
 //! 2. **Neighbours.** The units are put in a grid of cells as wide as the
 //!    reach by counting sort. Each unit on its way looks in the nine cells
 //!    round it for units within `reach` of it, sorted by distance and then id,
@@ -55,7 +58,10 @@
 //!    are on their way choose first, and what they chose does not depend on
 //!    what the units at rest choose. A unit that has been held up for a while
 //!    pays more for standing still ([`Weights::restless`](crate::Weights)), so
-//!    that two units that each wait for the other do not wait for ever.
+//!    that two units that each wait for the other do not wait for ever. If
+//!    `wait_ticks` is above 0, a unit on its way also decides, from the
+//!    snapshot and the neighbours it has just looked at, whether a unit ahead
+//!    that is on its way holds it up (see [Waiting](#waiting)).
 //! 5. **Step.** Each unit takes a [`Mover::step`] toward the velocity it
 //!    chose.
 //! 6. **Separation.** Every pair of units whose centres are now closer than
@@ -68,10 +74,32 @@
 //! 7. **Update.** Each unit's route looks at where it got to. Events come out
 //!    in id order, and for each unit in the order things happened:
 //!    [`Event::Corner`] for every corner passed (those skipped count), then
-//!    the change of [`Status`], if there is one.
+//!    the change of [`Status`], if there is one. A unit that was held up in
+//!    step 4 does not count a tick without progress toward a stall, for at
+//!    most `wait_ticks` ticks.
 //! 8. **Groups.** A group whose members have all arrived says
 //!    [`Event::GroupArrived`] and is dissolved, after the events of the units.
 //!    Groups are taken in ascending id order, so their events are too.
+//!
+//! # Waiting
+//!
+//! A unit that gets no `stall_progress` nearer its goal in `stall_ticks` ticks
+//! reports [`Event::Stalled`] and stops. In a queue that is a mistake: the
+//! units at the back stand still because the units in front have not gone
+//! yet, and when each reports and stops it is in the way, and the game plans
+//! it the same route again. [`CrowdSettings::wait_ticks`], 0 and off by
+//! default, lets a unit that is held up by a unit ahead that is on its way
+//! and going its way leave those ticks out of the count, for at most that
+//! many ticks since it last made progress. The test is made in step 4, from
+//! the snapshot, with the unit's neighbours (see the setting for it, exactly).
+//! It leaves out two things that look alike. A unit behind a unit that is not
+//! on its way, at rest or stalled, counts as it did, and so does a unit that
+//! meets another head on, which goes the other way: two columns that meet in a
+//! lane one unit wide report together, the fronts at the tick they would have,
+//! and the units behind them after the units in front have stopped. So a queue
+//! with a head that is really stuck reports from the head back, and no unit
+//! reports later than `wait_ticks + stall_ticks` ticks after it last made
+//! progress.
 //!
 //! # Groups
 //!
@@ -254,7 +282,8 @@
 //!
 //! Avoidance is sampled, so units can still touch in crowds; separation
 //! resolves that. Two units head on in a gap one unit wide cannot both pass,
-//! and report [`Event::Stalled`].
+//! and report [`Event::Stalled`], with [`wait_ticks`](CrowdSettings::wait_ticks)
+//! or without.
 
 use crate::angle::Angle;
 use crate::avoid::{self, AvoidSettings, Neighbour, Wish};
@@ -318,6 +347,69 @@ pub struct CrowdSettings {
     /// The part of an overlap, in thousandths, that separation removes each
     /// tick, no more than 1000.
     pub stiffness: u32,
+    /// The most ticks, since a unit last made progress, that it may spend held
+    /// up by a unit ahead of it that is on its way without those ticks
+    /// counting toward `follow.stall_ticks`. 0 turns this off, and is the
+    /// default: every tick without progress counts, and a crowd is as it was
+    /// before there was this setting, tick for tick.
+    ///
+    /// A unit in a queue stands still because the units in front of it have not
+    /// gone yet, not because it is stuck; but a unit that reports
+    /// [`Stalled`](Event::Stalled) stops, and is then in the way, and the game
+    /// plans it the same route again. With this above 0, a tick of a unit on a
+    /// [`Moving`](Status::Moving) route that makes no progress is not counted
+    /// toward `follow.stall_ticks` if the unit is *held up* in it, and only
+    /// while fewer than `wait_ticks` such ticks have been spent since the unit
+    /// last made progress (the progress that sets its count back to zero:
+    /// `follow.stall_progress` nearer the goal than ever). A tick it is not
+    /// held up in, and every tick after the `wait_ticks`th, counts as it does
+    /// without this.
+    ///
+    /// A unit is held up in a tick when, of the neighbours it looks at in that
+    /// tick (the nearest `max_neighbours` within `reach`, as they were at the
+    /// start of the tick), there is one that fits all three of these:
+    ///
+    /// - is *on its way*: it has a route and the route is
+    ///   [`Moving`](Status::Moving). A unit at rest, one going home, one that has
+    ///   arrived and one that has reported [`Stalled`](Event::Stalled) is not;
+    /// - is *ahead*: the vector from the unit to it, `d`, makes less than a
+    ///   quarter turn with the vector from the unit to the point it steers for
+    ///   (the next corner of its route), `t` (`d · t > 0`); it is in the way,
+    ///   no further to one side of the line to that point than the two radii
+    ///   together (`|d × t| <= (r + r') · |t|`); and the two centres are no
+    ///   more than twice the two radii together apart. A neighbour beyond
+    ///   `reach` is not looked at: the default 8 m is twice the two radii of
+    ///   units 2 m in radius, so for wider units the test reaches less far
+    ///   than that;
+    /// - *goes the unit's way*: the vector from it to the point that it steers
+    ///   for, `t'`, makes less than a quarter turn with `t` (`t · t' > 0`).
+    ///   Whether it moves is no part of this, so a queue that stands still
+    ///   before a door waits. Two units that meet head on, each ahead of the
+    ///   other, go opposite ways, so neither waits for the other.
+    ///
+    /// All of it is read from the snapshot of the tick and from the unit's own
+    /// route, in exact integer arithmetic, so the order of the units changes
+    /// nothing. A queue whose head is really stuck still reports, from the
+    /// head back: the head is held up by no unit that goes its way, so it
+    /// reports after `follow.stall_ticks` as it does without this, and stops;
+    /// the unit behind it is then held up by a unit that is not on its way, and
+    /// counts its ticks from then, and so on down the queue. No unit reports
+    /// later than `wait_ticks + follow.stall_ticks` ticks after its last
+    /// progress, and one that is never held up reports exactly as it does
+    /// without this.
+    ///
+    /// A game picks it by how long its longest queue takes to clear. Too low,
+    /// and units at the back of a queue report [`Stalled`](Event::Stalled)
+    /// when they have only waited their turn; too high, and a real jam (two
+    /// units in a doorway that does not let both through, or a unit stuck
+    /// against a wall with others passing it) reports up to that many ticks
+    /// later than it would, and its units stay in the way for so long. With
+    /// `follow.stall_ticks` at 100 and 20 ticks a second, 300 (15 s) is a
+    /// queue of a few units, or a minute of slow going, ahead of its stall.
+    /// Do not use `u32::MAX`: two units whose routes cross at less than a
+    /// quarter turn can each be ahead of the other and going its way, and hold
+    /// each other up, and would then never report.
+    pub wait_ticks: u32,
     /// How far, in millimetres, a unit at rest may be from its home before it
     /// goes back: more than this, and it waits for it to be quiet. It goes
     /// until it is within `follow.arrive_reach`. See [`Crowd::home`] and
@@ -367,6 +459,8 @@ impl Default for CrowdSettings {
     /// (5 s at 20 ticks a second) without 500 mm of progress, not the 40 of a
     /// unit on its own: in a crowd a unit can wait that long for others to
     /// pass, and a unit that is called stalled stops, and is then in the way.
+    /// A unit that waits behind another that is on its way counts every tick
+    /// without progress (`wait_ticks` 0); see `wait_ticks`.
     fn default() -> Self {
         Self {
             follow: FollowSettings {
@@ -380,6 +474,7 @@ impl Default for CrowdSettings {
             max_walls: 8,
             wall_refresh: 16,
             stiffness: 500,
+            wait_ticks: 0,
             home_reach: 300,
             home_quiet: 20,
             home_quiet_reach: 4000,
@@ -464,6 +559,11 @@ struct Agent {
     /// For how many ticks it has been held up: on its way, but going slowly.
     /// Never more than `settings.avoid.patience`.
     waited: u32,
+    /// It is held up this tick by a unit ahead that is on its way and goes its
+    /// way: its tick without progress does not count toward a stall (see
+    /// `CrowdSettings::wait_ticks`). Set in step 4, and only when
+    /// `wait_ticks` is above 0.
+    held: bool,
     /// The group it is in, if any.
     group: Option<GroupId>,
     /// The spot it was given with its group, which means something only
@@ -533,6 +633,17 @@ impl Agent {
         self.follow
             .as_ref()
             .is_some_and(|follow| follow.status() == Status::Moving)
+    }
+
+    /// If it is on its way, the vector, in micrometres, from where it is to
+    /// the point its route steers for. A unit going home has none.
+    fn wants(&self) -> Option<(i64, i64)> {
+        let corner = self.follow.as_ref()?.next_corner()?;
+        let (x, y) = self.mover.exact();
+        Some((
+            i64::from(corner.x) * 1000 - x,
+            i64::from(corner.y) * 1000 - y,
+        ))
     }
 
     /// Step 1, for one unit: whether it is away from home and waiting for it
@@ -626,6 +737,11 @@ struct Body {
     /// It is at rest in its place: it has a home, and is within reach of it.
     /// A unit going home goes round it, and does not push it off.
     settled: bool,
+    /// If it is on its way, where its route steers it, as a vector in
+    /// micrometres from where it is: what a unit held up by it reads to tell
+    /// that it goes the same way. `None` for a unit that is not on its way, and
+    /// for every unit when `wait_ticks` is 0.
+    wants: Option<(i64, i64)>,
 }
 
 /// Points sorted into square cells by counting sort, so that the points near
@@ -813,6 +929,7 @@ impl Crowd {
             walls_at: at.point,
             walls_valid: false,
             waited: 0,
+            held: false,
             group: None,
             spot: None,
             cap: u32::MAX,
@@ -1479,6 +1596,11 @@ fn snapshot(
         active: agent.on_its_way() || agent.homing,
         homing: agent.homing,
         settled: !agent.on_its_way() && !agent.homing && !agent.waiting && agent.home.is_some(),
+        wants: if settings.wait_ticks > 0 {
+            agent.wants()
+        } else {
+            None
+        },
     }));
 }
 
@@ -1691,6 +1813,9 @@ fn choose_one(
         near.truncate(most_neighbours);
     }
     near.sort_unstable();
+    if settings.wait_ticks > 0 && on_its_way {
+        agent.held = held_up(bodies, i, near);
+    }
     let homing = agent.homing;
     if active {
         for &(_, j) in near.iter() {
@@ -1753,6 +1878,43 @@ fn choose_one(
         nearest,
         &settings.avoid,
     )
+}
+
+/// Step 4, for a unit on its way, when `wait_ticks` is above 0: whether it is
+/// held up this tick, which is whether one of its neighbours `near` (the
+/// nearest few within reach, as squared distance in micrometres and place) is
+/// on its way, ahead of it and going its way. See [`CrowdSettings::wait_ticks`]
+/// for the three tests in words.
+///
+/// With `d` the vector from the unit to the neighbour, `t` the vector from the
+/// unit to the point it steers for, `t'` the neighbour's, and `r` the two
+/// radii together, all in micrometres: the neighbour is on its way if it has a
+/// `t'`; ahead if `d · t > 0`, `|d × t| <= r · |t|` and `|d|² <= 4 r²`; and
+/// goes the unit's way if `t · t' > 0`.
+fn held_up(bodies: &[Body], i: usize, near: &[(i64, u32)]) -> bool {
+    let me = &bodies[i];
+    let Some((tx, ty)) = me.wants else {
+        return false;
+    };
+    let (tx, ty) = (i128::from(tx), i128::from(ty));
+    // The parts of t are below 2^42, so the squares fit, and so does r * |t|.
+    let length = (tx * tx + ty * ty).unsigned_abs().isqrt() as i128;
+    near.iter().any(|&(apart, j)| {
+        let other = &bodies[j as usize];
+        let Some((ux, uy)) = other.wants else {
+            return false;
+        };
+        let together = (i128::from(me.radius.max(0)) + i128::from(other.radius.max(0))) * 1000;
+        // The parts of d are at most 2^26, so the products are below 2^69.
+        let (dx, dy) = (
+            i128::from(other.at.0 - me.at.0),
+            i128::from(other.at.1 - me.at.1),
+        );
+        let ahead = dx * tx + dy * ty > 0
+            && (dx * ty - dy * tx).abs() <= together * length
+            && i128::from(apart) <= 4 * together * together;
+        ahead && tx * i128::from(ux) + ty * i128::from(uy) > 0
+    })
 }
 
 /// Step 6: pushes every pair of overlapping units apart.
@@ -1859,7 +2021,14 @@ fn update_routes(
         };
         let mesh = meshes[usize::from(agent.spec.layer)];
         let before = follow.next_index();
-        let status = follow.update(mesh, &agent.mover, &settings.follow, tick);
+        let status = follow.update_held(
+            mesh,
+            &agent.mover,
+            &settings.follow,
+            tick,
+            agent.held,
+            settings.wait_ticks,
+        );
         for index in before..follow.next_index() {
             events.push(Event::Corner {
                 agent: agent.id,
@@ -2443,5 +2612,166 @@ mod tests {
             scene.crowd.home(scene.units[0]),
             none.crowd.home(none.units[0])
         );
+    }
+
+    // ------------------------------------------------------------ waiting
+
+    /// A unit of radius 500 mm at (`x`, `y`) mm that steers for the point
+    /// (`to_x`, `to_y`) mm, or is not on its way if `to` is `None`.
+    fn body(x: i64, y: i64, to: Option<(i64, i64)>) -> Body {
+        Body {
+            at: (x * 1000, y * 1000),
+            velocity: Velocity::ZERO,
+            radius: 500,
+            weight: 1,
+            active: to.is_some(),
+            homing: false,
+            settled: false,
+            wants: to.map(|(tx, ty)| ((tx - x) * 1000, (ty - y) * 1000)),
+        }
+    }
+
+    /// Whether unit 0 of `bodies` is held up by unit 1, which is the only
+    /// neighbour it has.
+    fn held_by_the_other(bodies: &[Body]) -> bool {
+        let (dx, dy) = (
+            bodies[1].at.0 - bodies[0].at.0,
+            bodies[1].at.1 - bodies[0].at.1,
+        );
+        held_up(bodies, 0, &[(dx * dx + dy * dy, 1)])
+    }
+
+    #[test]
+    fn a_unit_ahead_that_is_on_its_way_and_goes_the_same_way_holds_a_unit_up() {
+        // The unit at 0 steers for 10 m on; the other is 1 m ahead of it and
+        // steers for 20 m on, so both go east.
+        let ahead = [
+            body(0, 0, Some((10_000, 0))),
+            body(1000, 0, Some((20_000, 0))),
+        ];
+        assert!(held_by_the_other(&ahead));
+        // The one behind is not held up by the one ahead, nor the other way
+        // round: the unit at 0 is behind.
+        let behind = [
+            body(0, 0, Some((10_000, 0))),
+            body(-1000, 0, Some((20_000, 0))),
+        ];
+        assert!(!held_by_the_other(&behind));
+        // Going the same way is a quarter turn or less: it steers
+        // north-east, an eighth of a turn off, and holds the unit up; due north,
+        // a quarter turn off, it does not.
+        let slant = [
+            body(0, 0, Some((10_000, 0))),
+            body(1000, 0, Some((11_000, 10_000))),
+        ];
+        assert!(held_by_the_other(&slant));
+        let across = [
+            body(0, 0, Some((10_000, 0))),
+            body(1000, 0, Some((1000, 10_000))),
+        ];
+        assert!(!held_by_the_other(&across));
+    }
+
+    #[test]
+    fn a_unit_that_meets_another_head_on_is_not_held_up_by_it() {
+        // Each is ahead of the other, and on its way: they go opposite ways.
+        let head_on = [
+            body(0, 0, Some((10_000, 0))),
+            body(1000, 0, Some((-10_000, 0))),
+        ];
+        assert!(!held_by_the_other(&head_on));
+        let reversed = [head_on[1], head_on[0]];
+        assert!(!held_by_the_other(&reversed));
+        // A little off the line they are on, they still go against each
+        // other, and a unit that has not turned all the way round still goes
+        // against the unit ahead of it.
+        let off = [
+            body(0, 0, Some((10_000, 0))),
+            body(1000, 0, Some((-10_000, 9_000))),
+        ];
+        assert!(!held_by_the_other(&off));
+    }
+
+    #[test]
+    fn what_stands_still_is_not_what_tells_a_unit_going_its_way() {
+        // Both are at rest at the head of a queue (the same places as above,
+        // and no speed): the test reads only where their routes steer them.
+        let queue = [
+            body(0, 0, Some((10_000, 0))),
+            body(1000, 0, Some((20_000, 0))),
+        ];
+        assert!(queue.iter().all(|b| b.velocity == Velocity::ZERO));
+        assert!(held_by_the_other(&queue));
+    }
+
+    #[test]
+    fn a_unit_that_is_not_on_its_way_holds_nothing_up() {
+        // At rest (and so arrived, stalled, or standing), or going home: no
+        // route is steering it, so it has no `wants`.
+        let at_rest = [body(0, 0, Some((10_000, 0))), body(1000, 0, None)];
+        assert!(!held_by_the_other(&at_rest));
+        // And a unit that is not on its way is held up by nothing.
+        let unrouted = [body(0, 0, None), body(1000, 0, Some((10_000, 0)))];
+        assert!(!held_by_the_other(&unrouted));
+    }
+
+    #[test]
+    fn a_unit_holds_another_up_within_twice_the_two_radii_and_not_beyond() {
+        // Two radii of 500 mm: 2000 mm is the furthest, centre to centre.
+        let at = |x| [body(0, 0, Some((10_000, 0))), body(x, 0, Some((20_000, 0)))];
+        assert!(held_by_the_other(&at(2000)));
+        assert!(!held_by_the_other(&at(2001)));
+        // The test is made on micrometres: 2000 mm and 1 um is out.
+        let mut bodies = at(2000);
+        bodies[1].at.0 += 1;
+        assert!(!held_by_the_other(&bodies));
+    }
+
+    #[test]
+    fn a_unit_holds_another_up_when_it_is_in_the_way_and_not_when_it_is_beside_it() {
+        // The unit at 0 steers for 10 m east. A unit 1000 mm ahead and 1000 mm
+        // to one side (the two radii together) is just in the way; one that is
+        // 1001 mm to the side is not.
+        let at = |y| {
+            [
+                body(0, 0, Some((10_000, 0))),
+                body(1000, y, Some((20_000, y))),
+            ]
+        };
+        for y in [1000, -1000] {
+            assert!(held_by_the_other(&at(y)), "{y}");
+        }
+        for y in [1001, -1001] {
+            assert!(!held_by_the_other(&at(y)), "{y}");
+        }
+        // Level with it, or just behind, it is not ahead.
+        let level = [
+            body(0, 0, Some((10_000, 0))),
+            body(0, 1000, Some((10_000, 1000))),
+        ];
+        assert!(!held_by_the_other(&level));
+    }
+
+    #[test]
+    fn the_neighbours_are_looked_at_in_any_order() {
+        // A unit held up by one of three neighbours is held up whichever
+        // place that one has in the list.
+        let bodies = [
+            body(0, 0, Some((10_000, 0))),
+            body(-1000, 0, Some((20_000, 0))),
+            body(1000, 0, Some((-10_000, 0))),
+            body(1500, 0, Some((20_000, 0))),
+        ];
+        let near = |order: [u32; 3]| {
+            order.map(|j| {
+                let (dx, dy) = (bodies[j as usize].at.0, bodies[j as usize].at.1);
+                (dx * dx + dy * dy, j)
+            })
+        };
+        for order in [[1, 2, 3], [3, 2, 1], [2, 1, 3], [2, 3, 1]] {
+            assert!(held_up(&bodies, 0, &near(order)), "{order:?}");
+        }
+        // And by none of them if the one going its way is not among them.
+        assert!(!held_up(&bodies, 0, &near([1, 2, 1])));
     }
 }
