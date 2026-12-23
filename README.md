@@ -7,7 +7,10 @@ steering that give the same result on every machine in a lockstep match.
 up on it, finding paths across it, laying obstacles over it at run time,
 moving units along a route over the ground, and keeping a crowd of units off
 each other and off the walls, and sending units to one place together as a
-group, work and are tested.
+group, work and are tested. A mesh built from polygons may also carry a height
+for each vertex. Where one surface passes over another, as a deck over a road,
+lookups, routes, followers, obstacles and crowds then tell the two apart. That
+works and is tested too. A generated mesh has no heights.
 
 VigNav is an independent project built from published algorithms. Its feature
 set is modelled on what commercial navigation middleware such as NavPower
@@ -88,6 +91,10 @@ file formats with it.
   out of its spot by mates that have arrived swap spots with one of them.
   Members that have arrived can still be pushed off their spots by others: see
   Groups below.
+- **Heights.** A mesh built with a height for each vertex tells two surfaces
+  apart where one passes over another, as a deck over a road. Build, Look up,
+  Route, Obstruct, Move, Steer and Group above say what reads the heights. What
+  they cannot tell apart is under Height in Limits.
 
 ```rust
 use vignav::geom::grow_convex;
@@ -139,6 +146,10 @@ with several unit classes keeps one mesh per class.
    `_with_heights` form of either. `from_polygons_with_heights` joins two
    edges only when their ends agree in height as well as in position, so a
    deck that lies exactly over a road is not joined to it.
+   `from_linked_polygons_with_heights` keeps the links as given, and does not
+   compare heights across them. A list that is not one height for each vertex
+   is refused with `MeshError::HeightCount`, and a height beyond the coordinate
+   limit with `MeshError::HeightOutOfRange`.
 
 A corner may dent inwards by up to 2 mm (`CONVEX_SLACK`), which absorbs the
 rounding of a mesh that was built in floating point. Anything else that is
@@ -893,70 +904,78 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
 
 - **Unit size.** Routes touch the corners of the mesh and of obstacles, so the
   mesh must already be shrunk, and each obstacle grown, by the unit's radius.
-- **Height.** A mesh may carry heights, and `height_at` reads them. Lookups
-  can go by height: `locate_at`, `nearest_at` and `nearest_reachable_at` take
-  the height of the surface the caller means and choose the polygon whose
-  ground there is nearest to it, a tie going to the lowest id, and
-  `spots_round_at` stands a group round a centre found that way. A mesh with no
-  heights gives the same answers as the plain lookups. The plain lookups
-  (`locate`, `nearest`, `nearest_reachable`, `spots_round`, `find_path` and
-  `find_path_toward`) still take the lowest id where one surface passes over
-  another. To route to a surface, find each end with `nearest_at` or
-  `nearest_reachable_at` and route between the two places with
-  `find_path_between`. A route on a mesh with heights records the height of
-  each of its points, and a follower made from it with `Follow::new` keeps its
-  level: it sees, passes and arrives at a point only on that point's level
-  (see Levels under Moving units). A route followed with `Follow::through`
-  has no heights and is judged by the plan, and can be reported arrived on the
-  surface under or over its goal. The routes of the members of a group are not
-  such: a crowd on a mesh with heights makes them with `Follow::through_at`
-  from a route that has heights, and keeps the levels apart in the other
-  things it does (see Levels under Crowds). An obstacle
-  laid with `add_obstacle` cuts every surface it lies over; one laid with
-  `add_obstacle_between` cuts only the surfaces whose ground under it is in its
-  range of heights (see By height under Obstacles). A polygon that is not flat
-  is judged at the corners of the part under the shape only, so ground between
-  them that is higher or lower than all of them is not read. A follower
-  cannot put a unit on another surface: a unit that comes to a corner several
-  surfaces share on the wrong one goes on over that surface and is stalled
-  under its goal. What the levels cannot tell apart:
-  - Two surfaces whose heights differ by no more than `level_gap` plus the
-    distance on the plan are taken for one level. A deck 6 m over the ground, as
-    the platform is, is told apart from it only within 4 m on the plan (the 6 m
-    less the gap of 2 m); further apart than that the units on the two steer
-    round each other. In the tests, a unit that walks 14 m along the platform
-    and one that walks the other way under it (both from 22 m to 36 m on the
-    same line) go 0.62 and 0.63 m off the way they go alone, and arrive 2 ticks
-    late (about 70 ticks a walk). With `level_gap` 0 they are told apart within
-    6 m, and go 0.27 and 0.28 m off and 1 tick late. A gap as great as the
-    height between two surfaces takes them for one.
-  - Ground steeper than 1 in 1 can be taken for another level: two places on a
-    ramp more than `level_gap / (slope - 1)` apart on the plan are more than the
-    gap plus their distance apart in height, so a unit on a steep ramp is taken
-    for one on another level by a unit far enough up or down the same ramp (4 m,
-    at a slope of 1.5 and a gap of 2 m).
-  - `walls_near`, `walls_near_into` and the lookups by a bare point
-    (`locate`, `nearest`, `find_path` and the others) judge by the plan. A
-    crowd leaves out the walls of another level itself, and a game that steers
-    by `walls_near` has to do the same.
-  - `assign` shares the spots out by their distance on the plan, and does not
-    tell two levels apart. Swapping homes and swapping spots choose mates by
-    their distance on the plan too, so mates on two levels can swap across them.
-    A unit that takes a home it cannot see waits.
-  - A unit has no height of its own: it is on the ground under it. Headroom
-    under a deck is the mesh maker's care.
-  `nearest_at` limits the distance on the plan, and the height chooses among
-  what is within it. It judges each piece of ground at its point nearest on
-  the plan, not at its best point, so on a ramp a place further up can suit the
-  height better than the one it finds. A height beyond the coordinate limit is
-  read as the limit.
-- **One point, two polygons.** The same is true at a corner where two walls
-  meet: the polygons on its two sides touch only there, do not join, and a
-  point on the corner is on both. `locate` and `find_path` take the lowest id,
-  which may not be the polygon a unit standing there is on. A route planned
-  from the point for a unit on the higher one starts on the lower, and its
-  first leg can be one the unit cannot walk: it gets nowhere and reports
-  `Stalled`. Plan a unit's route from its own `Location` with
+- **Height.** A mesh may carry heights, and `height_at` reads them (a
+  generated mesh has none: see Generation). First what goes by height, then
+  what goes by the plan, then what the level rule cannot tell apart, and last
+  what the mesh maker must see to:
+  - *Lookups.* `locate_at`, `nearest_at` and `nearest_reachable_at` take the
+    height of the surface the caller means and choose the polygon whose ground
+    there is nearest to it, a tie going to the lowest id, and `spots_round_at`
+    stands a group round a centre found that way. `nearest_at` limits the
+    distance on the plan, and the height chooses among what is within it. It
+    judges each piece of ground at its point nearest on the plan, not at its
+    best point, so on a ramp a place further up can suit the height better than
+    the one it finds. A height beyond the coordinate limit is read as the
+    limit. A mesh with no heights gives the same answers as the plain lookups.
+    To route to a surface, find each end with `nearest_at` or
+    `nearest_reachable_at` and route between the two places with
+    `find_path_between`.
+  - *Routes and followers.* A route on a mesh with heights records the height
+    of each of its points, and a follower made from it with `Follow::new` keeps
+    its level: it sees, passes and arrives at a point only on that point's
+    level (see Levels under Moving units). A crowd on a mesh with heights makes
+    the route of each member of a group with `Follow::through_at`, from a route
+    that has heights, so that a member keeps its level too, and keeps the
+    levels apart in the other things it does (see Levels under Crowds).
+  - *Obstacles.* An obstacle laid with `add_obstacle` cuts every surface it
+    lies over; one laid with `add_obstacle_between` cuts only the surfaces
+    whose ground under it is in its range of heights (see By height under
+    Obstacles). A polygon that is not flat is judged at the corners of the part
+    under the shape only, so ground between them that is higher or lower than
+    all of them is not read.
+  - *By the plan.* The plain lookups (`locate`, `nearest`, `nearest_reachable`,
+    `spots_round`, `find_path` and `find_path_toward`) take the lowest id where
+    one surface passes over another. `walls_near` and `walls_near_into` judge
+    by the plan too: a crowd leaves out the walls of another level itself, and
+    a game that steers by `walls_near` has to do the same. A route followed
+    with `Follow::through` has no heights and is judged by the plan, and can be
+    reported arrived on the surface under or over its goal. `assign` shares the
+    spots out by their distance on the plan, and does not tell two levels
+    apart. Swapping homes and swapping spots choose mates by their distance on
+    the plan too, so mates on two levels can swap across them. A unit that
+    takes a home it cannot see waits. A slope does not slow a unit or lengthen
+    a route: a move reads no height, and the length of a route is its length
+    on the plan.
+  - *Two levels taken for one.* Two surfaces whose heights differ by no more
+    than `level_gap` plus the distance on the plan are taken for one level. A
+    deck 6 m over the ground, as the platform is, is told apart from it only
+    within 4 m on the plan (the 6 m less the gap of 2 m); further apart than
+    that the units on the two steer round each other. In the tests, a unit that
+    walks 14 m along the platform and one that walks the other way under it
+    (both from 22 m to 36 m on the same line) go 0.62 and 0.63 m off the way
+    they go alone, and arrive 2 ticks late (about 70 ticks a walk). With
+    `level_gap` 0 they are told apart within 6 m, and go 0.27 and 0.28 m off
+    and 1 tick late. A gap as great as the height between two surfaces takes
+    them for one.
+  - *One level taken for two.* Ground steeper than 1 in 1 can be taken for
+    another level: two places on a ramp more than `level_gap / (slope - 1)`
+    apart on the plan are more than the gap plus their distance apart in
+    height, so a unit on a steep ramp is taken for one on another level by a
+    unit far enough up or down the same ramp (4 m, at a slope of 1.5 and a gap
+    of 2 m).
+  - *The mesh maker's care.* A unit has no height of its own: it is on the
+    ground under it. Headroom under a deck is the mesh maker's care. A follower
+    cannot put a unit on another surface: a unit that comes to a corner several
+    surfaces share on the wrong one goes on over that surface and is stalled
+    under its goal. A ramp that lies flush against the ground beside it makes
+    such a corner (see One point, two polygons).
+- **One point, two polygons.** As where one surface passes over another, a
+  point is on two polygons at a corner where two walls meet: the polygons on
+  its two sides touch only there and do not join. `locate` and `find_path` take
+  the lowest id, which may not be the polygon a unit standing there is on. A
+  route planned from the point for a unit on the higher one starts on the
+  lower, and its first leg can be one the unit cannot walk: it gets nowhere and
+  reports `Stalled`. Plan a unit's route from its own `Location` with
   `find_path_between`, and for a goal it may not reach, find the point with
   `nearest_reachable` first. A wall with no thickness is the same case. Where
   two surfaces lie on two sides of one line and do not join, as a ramp does
@@ -1259,9 +1278,9 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
 - **Ground only.** A unit moves over one mesh, on the surface it is on. It
   does not climb or fall between surfaces that overlap.
 - **Generation.** The input is a grid of square cells; blocked ground follows
-  cell edges, and heights are used only to tell steep cells. Polygons are
-  stacked from horizontal runs, so ground beside a ragged edge comes out as
-  long thin strips.
+  cell edges, and heights are used only to tell steep cells, so a generated
+  mesh has none. Polygons are stacked from horizontal runs, so ground beside a
+  ragged edge comes out as long thin strips.
 - **Meshes cut elsewhere.** Every link must run along a whole edge on both
   sides. A mesh with obstacles already cut into it does not load; load the
   mesh without them and lay them as obstacles.
@@ -1269,8 +1288,8 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
 
 ## Conventions
 
-- Coordinates are integer millimetres (`i32`, 1 m = 1000) on the ground plane.
-  Speeds are micrometres a tick, and angles 2^32 to a turn.
+- Coordinates are integer millimetres (`i32`, 1 m = 1000) on the ground plane,
+  and so are heights. Speeds are micrometres a tick, and angles 2^32 to a turn.
 - Everything the simulation reads uses exact integer arithmetic. No floats, no
   platform math library.
 - No iteration over hash containers. Ties break by polygon id.
@@ -1331,12 +1350,73 @@ Rust 1.98 or newer, edition 2024; the toolchain is pinned in
    a start rule by which no member walks to the route's start, were built,
    measured and dropped: see Distances and the size of a unit under Crowds,
    and Where a group starts under Limits.
-8. **Later.** Heights; a minimum turning radius; provably shortest routes;
-   links along part of an edge; tiles, streaming and serialisation; jump and
-   point-to-point links; generation from arbitrary 3D geometry; flying and
-   swimming volumes; debug tooling; ORCA as a second avoider; formations that
-   hold a shape on the way; flow fields for very large groups; saving a crowd
-   to bytes.
+8. **Heights.** Done, within the limits above. A mesh built with a height for
+   each vertex (`from_polygons_with_heights` and
+   `from_linked_polygons_with_heights`) tells two surfaces apart where one
+   passes over another. Lookups take the height of the surface meant
+   (`locate_at`, `nearest_at`, `nearest_reachable_at`, `spots_round_at`); a
+   route records the height of each of its points (`Path::heights`); a
+   follower keeps its level (`Follow::through_at`, `level_gap`, 2 m by
+   default); an obstacle can be laid on the surfaces in a range of heights only
+   (`add_obstacle_between`); and a crowd keeps units on two levels out of each
+   other's way. A mesh with no heights answers as it did, and the eight
+   recorded fingerprints did not change; a ninth, `RECORDED_HEIGHTS`, holds
+   what a mesh with heights answers.
+
+   Lookups, on a flyover (a road with a deck 20 m over it) and a platform (6 m
+   over a plaza, reached by a ramp): by a bare point, `locate` and `nearest`
+   under the deck gave the road, whatever was meant, and all 6 spots round a
+   point of the platform were on the plaza under it. With a height, each height
+   gets its own surface, with the polygons numbered either way, and 6 of 6
+   spots are on the platform. Obstacles, on the flyover: a crate 2 m square
+   laid on the road with `add_obstacle` cuts the deck over it too, and bends
+   the route along the deck from 2 points and 40,000 mm to 4 points and 40,053
+   mm; laid with `add_obstacle_between` from 0 to 3 m, it leaves the deck route
+   at 2 points and 40,000 mm.
+
+   Followers, on block maps of two storeys (seeds 1 to 20, 600 routes): followed
+   by the plan alone, one of the routes arrives on the storey under its goal;
+   followed with heights, all 600 arrive on the level of their goal. A goal on
+   ground to avoid on the deck of the flyover ended on the road under it, after
+   a way round and down the ramp; it now ends on the deck.
+
+   Crowds, on the flyover: a unit on the road and one on the deck that cross
+   went up to 4.3 m and 2.6 m off the runs they make alone, and arrived 17 and
+   10 ticks later; now each goes as it goes alone, tick for tick. A unit parked
+   on the deck was pushed 2.2 m by a unit that drove under it; now it is not
+   moved. Of two streams of 20, one along the road and one along the deck, 14
+   and 10 arrived; now all 40 arrive, each as with its stream alone. Walls, on
+   the platform: a unit on the plaza under the high end of the ramp was given
+   both sides of the ramp, 1 m from it on the plan and 4.2 m over it; a crowd
+   now gives it neither, and none of the platform's walls.
+
+   Groups, on block maps of two storeys, measured with a loop that is not kept
+   (7578 walks of a group of four from the ground to a deck, 1000 ticks, no new
+   routes): 689 walks had a member that arrived on the wrong level (2094
+   members); none has now. 6094 groups arrive, where 5886 did. Of the 6889
+   walks in which no member arrived on the wrong level before, 6828 end the
+   same on the same ticks, 26 end the same on other ticks, 31 end better and 4
+   worse. The four were traced to the walls: a unit on a deck is no longer
+   pushed by a wall of the ground 6 m under it.
+
+   Speed: a mesh with no heights takes the time it took (see Tests for the
+   figures of the timing example). On a mesh that carries heights (the same
+   map with a height of 0 at every vertex), a tick of two armies of 250 takes
+   about 0.05 ms longer than on a mesh with none, about 5 per cent.
+
+   What stays a limit: a generated mesh has no heights; a slope does not slow a
+   unit or lengthen a route; a unit has no height of its own; a deck is told
+   from the ground under it only within its height less `level_gap` on the
+   plan; a ramp that lies flush against the ground beside it can leave a
+   follower stalled under its goal; `assign` and the swaps of homes and spots
+   go by the plan, and so do the lookups by a bare point and `walls_near`. See
+   Height, One point, two polygons and Generation under Limits.
+9. **Later.** Heights for generated meshes; slopes that slow a unit or lengthen
+   a route; a minimum turning radius; provably shortest routes; links along
+   part of an edge; tiles, streaming and serialisation; jump and point-to-point
+   links; generation from arbitrary 3D geometry; flying and swimming volumes;
+   debug tooling; ORCA as a second avoider; formations that hold a shape on the
+   way; flow fields for very large groups; saving a crowd to bytes.
 
 ## Tests
 

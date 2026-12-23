@@ -205,23 +205,44 @@
 //! ```
 //!
 //! Where one surface passes over another, such as a deck over a road, a mesh
-//! with heights can look a point up by the height of the surface meant:
-//! [`NavMesh::locate_at`], [`NavMesh::nearest_at`] and
-//! [`NavMesh::nearest_reachable_at`] choose the surface nearest to the height,
-//! where the plain lookups take the lowest id. [`NavMesh::spots_round_at`]
-//! takes the spots round a centre, a place found by height with
-//! [`NavMesh::nearest_reachable_at`], and they follow the centre's surface.
-//! A route on such a mesh records the height of each of its points
-//! ([`Path::heights`]), and a [`Follow`] made from it sees, passes and arrives
-//! at a point only on that point's level ([`FollowSettings::level_gap`]). A
-//! [`Crowd`] on such a mesh keeps the levels apart too: units on another level
-//! are not neighbours, are not pushed and do not keep a unit waiting, a unit
-//! gets the walls of its own level, a home holds on its level, and a member of
-//! a group arrives on the level of its spot (see [Levels](crate::crowd#levels)
-//! in the crowd docs). An
-//! obstacle laid with [`NavMesh::add_obstacle_between`] cuts only the surfaces
-//! whose ground under it is in the range of heights given; one laid with
-//! [`NavMesh::add_obstacle`] cuts every surface it lies over.
+//! can carry a height for each vertex
+//! ([`NavMesh::from_polygons_with_heights`]), and what goes by height tells the
+//! two apart. A mesh with no heights answers as it always did. A lookup takes
+//! the height of the surface meant ([`NavMesh::locate_at`],
+//! [`NavMesh::nearest_at`] and [`NavMesh::nearest_reachable_at`]), where the
+//! plain lookups take the lowest id, and [`NavMesh::spots_round_at`] gives a
+//! group its spots round a centre found that way. A route records the height of
+//! each of its points ([`Path::heights`]), and a [`Follow`] made from it sees,
+//! passes and arrives at a point only on that point's level
+//! ([`FollowSettings::level_gap`]). A [`Crowd`] keeps the levels apart too (see
+//! [Levels](crate::crowd#levels) in the crowd docs). An obstacle laid with
+//! [`NavMesh::add_obstacle_between`] cuts only the surfaces whose ground under
+//! it is in a range of heights, where [`NavMesh::add_obstacle`] cuts every
+//! surface it lies over:
+//!
+//! ```
+//! use vignav::{Location, NavMesh, ObstacleKind, Point, PolyId};
+//!
+//! // A road 20 m long and 4 m wide, and a deck 5 m over it on the same ground.
+//! let metres = |x: i32, y: i32| Point::new(x * 1_000, y * 1_000);
+//! let ground = [metres(0, 0), metres(20, 0), metres(20, 4), metres(0, 4)];
+//! let vertices = [ground, ground].concat();
+//! let heights = [0, 0, 0, 0, 5_000, 5_000, 5_000, 5_000];
+//! let polygons = [[0, 1, 2, 3], [4, 5, 6, 7]];
+//! let mut mesh = NavMesh::from_polygons_with_heights(&vertices, &heights, &polygons)?;
+//!
+//! // A bare point takes the road, the lowest id; a height takes the surface meant.
+//! assert_eq!(mesh.locate(metres(10, 2)), Some(PolyId(0)));
+//! assert_eq!(mesh.locate_at(metres(10, 2), 5_000), Some(PolyId(1)));
+//!
+//! // A crate on the road, from the ground to 3 m, leaves the deck over it whole.
+//! let shape = [metres(9, 1), metres(11, 1), metres(11, 3), metres(9, 3)];
+//! mesh.add_obstacle_between(&shape, ObstacleKind::Blocked, 0, 3_000)?;
+//! let deck = |x| Location { poly: PolyId(1), point: metres(x, 2) };
+//! let path = mesh.find_path_between(deck(1), deck(19)).ok_or("no route")?;
+//! assert_eq!((path.points.len(), path.heights), (2, vec![5_000, 5_000]));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 //!
 //! One route is for units that walk on one mesh. A group of more than one class
 //! of unit, each class on its own mesh, is sent with
