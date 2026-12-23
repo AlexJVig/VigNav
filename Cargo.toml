@@ -14,3 +14,8 @@ missing_docs = "warn"
 [lints.clippy]
 # A lockstep simulation must not depend on hash iteration order.
 iter_over_hash_type = "warn"
+
+# The suite runs whole crowds for thousands of ticks, so the tests are built
+# with some optimisation. Overflow checks and debug assertions stay on.
+[profile.test]
+opt-level = 1

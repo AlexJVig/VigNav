@@ -1738,6 +1738,11 @@ cargo fmt --check
 CI runs all three on every push to `main`, with the tests on Linux, macOS and
 Windows.
 
+The tests are built with some optimisation (`opt-level = 1`, under
+`[profile.test]` in `Cargo.toml`), because the suite runs whole crowds for
+thousands of ticks: it takes about 20 seconds so, and about 4 minutes with
+none. Overflow checks and debug assertions stay on.
+
 The suite lives in `tests/suite/`, one module per flow:
 
 | Module | What it covers |
