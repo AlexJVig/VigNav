@@ -979,6 +979,7 @@ mod tests {
             accel: top,
             brake: top,
             turn: Angle::HALF,
+            turning: crate::motion::Turning::Slowing,
         }
     }
 

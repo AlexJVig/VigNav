@@ -284,5 +284,5 @@ pub use geom::{Coord, Point};
 pub use group::{GroupId, assign};
 pub use live::{ORDINARY_COST, ObstacleEdit, ObstacleId, ObstacleKind};
 pub use mesh::{Location, MeshError, NavMesh, PolyId};
-pub use motion::{Hit, Kinematics, Mover, Velocity};
+pub use motion::{Hit, Kinematics, Mover, Turning, Velocity};
 pub use path::{Path, PathError};

@@ -337,9 +337,19 @@ assert_eq!(follow.status(), Status::Arrived);
   cannot hold. Angles are `Angle`, 2^32 to a turn, 0 along +x and
   counter-clockwise, from an integer sine table: no floats and no platform
   sine.
-- **Turning.** A unit turns by at most `turn` a tick, slows while the turn it
-  still has to make is large, and does not move at all while it is more than
-  a quarter turn off the way it wants to go. It turns on the spot.
+- **Turning.** A unit turns by at most `turn` a tick, and its kind says what
+  its speed does while it turns. With `Turning::Slowing`, the default, it
+  slows while the turn it still has to make is large, and does not move at all
+  while it is more than a quarter turn off the way it wants to go. It turns on
+  the spot. A kind can opt in to `Turning::Driving { pivot }` with
+  `Kinematics::driving(pivot)`, as in
+  `Kinematics::per_second(3500, 9000, 4500, 9000, 1820, 20).driving(Angle::HALF)`.
+  Such a unit keeps its speed while it turns, so it drives an arc of radius
+  speed ÷ turn rate. It stands to turn on the spot only while the turn it still
+  has to make is more than `pivot`, braking to a stop by no more than `brake`
+  a tick. A pivot of a half turn never stands. `Follow` and `Crowd` steer a
+  driving unit as they steer a slowing one: they do not yet take its arc into
+  account.
 - **Walls.** `move_along` stops a unit at a wall and slides what is left of
   the move along it. `cast` is the same walk without the slide, and gives the
   point of impact and the wall that was hit. `walls_near` lists the walls round
@@ -1444,6 +1454,7 @@ The suite lives in `tests/suite/`, one module per flow:
 | `sight` | Straight-line tests, and ground that overlaps |
 | `corners` | The walls at each corner of a route: worked out by hand on an L, a building passed on each hand, ground to be avoided and a winding corridor; ground that overlaps; routes that are stale or nonsense; and on random maps, the walls against `walls_near`, the hand of each wall worked out again, and the same answers when a map is built twice or moved |
 | `motion` | Angles, limits, `cast`, `move_along`, `walls_near` and `Mover`, with known answers and on random maps; and two obstacles that meet at a point, which no move passes: a move through the point, a move to it and a slide along a wall into it, a `Mover` driven at it and one pushed at it, obstacles at an angle, a point in the middle of an edge of the ground, two polygons that touch at a corner, and random grids of blocks laid corner to corner, where no move ends further off by route than it is long |
+| `turning` | Units whose kind drives through its turns (`Turning::Driving`), on open ground, for three kinds of unit and pivots of 15°, a quarter turn and a half turn: the pivot is exact (in 64 directions, a unit at rest does not move while the turn left after the tick's turn is more than the pivot, and moves on the first tick that it is not; a unit moves with a pivot that is exactly the turn left, and stands with a pivot `Angle(1)` smaller); with a pivot of a half turn a unit moves on the first tick in all 64 directions; asked for top speed a quarter turn to its left, a unit drives a circle whose radius is its top speed over its turn rate, within 2 per cent; through 4,000 ticks of scripted wishes the speed changes by no more than `accel` and `brake`, and a unit at speed that has to stand brakes to do it; the same run twice, and on ground moved by an offset; and `Turning::Slowing` is the default, which `driving` changes, with no other field |
 | `following` | One unit on a route: a run worked out by hand, corners, a unit put off its route, a stuck unit, a heavy one, units on overlapping surfaces, and a route that is cut: a unit put behind a wall that goes on as it did, a first leg that cannot be walked, a wall laid across the leg in front of a unit, across a later leg, between its anchor and the goal, behind it and while it is out of sight, an obstacle laid elsewhere, and the same run when a map is moved or a unit copied; and a unit on the corner where two walls meet, which a route planned by its point leaves stalled and one planned from its own place takes round |
 | `avoidance` | Crowds: units passing head on, a gap one unit wide, eight swapping places, heavy against light, a unit at rest that gives way and one that holds its place, a goal that touches a unit at rest, separation, a wall laid in front of a unit, and routes given in a different order. Waiting (`wait_ticks`): a block of 24 units at a gap one unit wide, three of which report `Stalled` with no wait and none with it; two columns that meet head on in a lane one unit wide, which still report, the fronts at the same tick as with no wait and every unit within `wait_ticks + stall_ticks` of its last progress; a unit behind a unit at rest, which reports at the same tick; a queue pressed against a dead end, where the units report at the ticks worked out by hand, the longest wait being exactly `wait_ticks`; units added in other orders, which make the same run where the ids cannot matter, with a sight check and a wall fetch on every tick (an id staggers both: see Crowds) and no two units at one distance from another; and a wait of 0, which is the default and the run of the default settings. `CrowdSettings::for_radius`: the default for 500 and for any radius below it (zero and negative included), the four distances it scales (`follow.corner_reach`, `follow.lost_reach`, `follow.arrive_reach` and `home_reach`) each times the radius over 500 for 2000 and 3500, compared whole against settings made by hand, rounded down for 753, 999 and 501, the other four distances (`reach`, `wall_reach`, `home_quiet_reach` and `follow.stall_progress`) and every other field left as the default has them, the biggest radius without overflow (and a crowd that runs with it), and the order of the distances kept, none falling, over a sweep of radii |
 | `random` | Random maps, checked against independent searches, units that follow routes across them, units put out of sight of their corner, and crowds and groups that cross open ground and mazes, with and without sending a stalled unit again |

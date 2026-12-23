@@ -10,8 +10,8 @@ pub use vignav::geom::{COORD_LIMIT, convex_hull, cross, dist, dist_sq, grow_conv
 pub use vignav::{
     AgentId, AgentSpec, AgentView, Angle, Coord, Crowd, CrowdSettings, Event, Follow,
     FollowSettings, GenerateError, GroupId, Hit, Kinematics, Layer, Location, MeshError, Mover,
-    NavMesh, ObstacleId, ObstacleKind, Path, PathError, Point, PolyId, Status, Terrain, Velocity,
-    assign,
+    NavMesh, ObstacleId, ObstacleKind, Path, PathError, Point, PolyId, Status, Terrain, Turning,
+    Velocity, assign,
 };
 
 /// One metre.
@@ -457,6 +457,36 @@ impl Scattered {
 /// 5 m/s each second, losing 10, turning 6 rad/s.
 pub fn typical_limits() -> Kinematics {
     Kinematics::per_second(500, 5_000, 5_000, 10_000, 6_000, 20)
+}
+
+/// Name and kinematics of the three kinds of unit that the tests of turning
+/// use, at 20 ticks a second. All three are in the suite already: "small" is
+/// [`typical_limits`], which the random maps use (`random`), and the two others
+/// are the kinds of the town order (`town_map`). At top speed their turning
+/// radius (the speed over the turn rate) is 0.83 m, 1.35 m and 4.95 m, and a
+/// half turn takes 11, 10 and 35 ticks.
+pub fn turning_kinds() -> [(&'static str, Kinematics); 3] {
+    [
+        ("small", typical_limits()),
+        (
+            "town-small",
+            Kinematics::per_second(2000, 9000, 4500, 9000, 6670, 20),
+        ),
+        (
+            "town-large",
+            Kinematics::per_second(3500, 9000, 4500, 9000, 1820, 20),
+        ),
+    ]
+}
+
+/// Name and angle of the three pivots that the tests of turning use: 15
+/// degrees, a quarter turn and a half turn.
+pub fn pivots() -> [(&'static str, Angle); 3] {
+    [
+        ("drive15", Angle(178_956_970)),
+        ("drive90", Angle::QUARTER),
+        ("drive180", Angle::HALF),
+    ]
 }
 
 /// A place on the ground.

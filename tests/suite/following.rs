@@ -15,6 +15,7 @@ fn limits(top: u32, accel: u32, brake: u32, turn: Angle) -> Kinematics {
         accel,
         brake,
         turn,
+        turning: Turning::Slowing,
     }
 }
 

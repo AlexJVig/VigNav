@@ -104,8 +104,30 @@ impl Velocity {
     }
 }
 
-/// What a kind of unit can do: how fast it goes, and how quickly it speeds
-/// up, slows down and turns.
+/// How a unit turns: what its speed does while it turns. Either way it turns
+/// by no more than [`Kinematics::turn`] a tick, and its speed changes by no
+/// more than [`Kinematics::accel`] and [`Kinematics::brake`] a tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum Turning {
+    /// The unit slows for its turns. It goes for the speed it is asked for
+    /// times the cosine of the turn it still has to make, and for no speed at
+    /// all while that turn is a quarter turn or more. At rest it turns on the
+    /// spot. This is the default.
+    #[default]
+    Slowing,
+    /// The unit keeps the speed it is asked for while it turns. At a speed of
+    /// `s` and a turn of `w` radians a tick it drives an arc of radius `s / w`.
+    /// It goes for no speed only while the turn it still has to make is more
+    /// than `pivot`: then it brakes, and once at rest it turns on the spot.
+    Driving {
+        /// The most turn left that the unit drives through. With more left to
+        /// turn it stands. A pivot of a half turn never stands.
+        pivot: Angle,
+    },
+}
+
+/// What a kind of unit can do: how fast it goes, how quickly it speeds up,
+/// slows down and turns, and how it turns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Kinematics {
     /// The unit's radius in millimetres. The mesh a unit walks on is already
@@ -118,15 +140,26 @@ pub struct Kinematics {
     pub accel: u32,
     /// The most speed it loses in a tick, in micrometres a tick.
     pub brake: u32,
-    /// The most it turns in a tick. A unit turns on the spot: there is no
-    /// minimum turning radius.
+    /// The most it turns in a tick. A unit at rest turns on the spot: there is
+    /// no minimum turning radius.
     pub turn: Angle,
+    /// How it turns: it slows for the turn, or drives through it.
+    pub turning: Turning,
 }
 
 impl Kinematics {
+    /// The same limits for a unit that drives through its turns: it keeps its
+    /// speed while it turns, and stands to turn only while the turn it still
+    /// has to make is more than `pivot`. See [`Turning::Driving`].
+    pub fn driving(mut self, pivot: Angle) -> Self {
+        self.turning = Turning::Driving { pivot };
+        self
+    }
+
     /// Limits from per-second values, as a game's unit data gives them. Each
     /// value is rounded to the nearest whole unit once, from exact integer
-    /// arithmetic.
+    /// arithmetic. The unit slows for its turns ([`Turning::Slowing`]);
+    /// [`driving`](Kinematics::driving) changes that.
     ///
     /// A speed of `top_mm_s` millimetres a second at `ticks_per_second`
     /// ticks a second is `top_mm_s · 1000 / ticks_per_second` micrometres a
@@ -155,6 +188,7 @@ impl Kinematics {
             accel: micro(accel_mm_s2, ticks * ticks),
             brake: micro(brake_mm_s2, ticks * ticks),
             turn: Angle::per_tick(turn_mrad_s, ticks_per_second),
+            turning: Turning::Slowing,
         }
     }
 }
@@ -898,14 +932,17 @@ impl Mover {
     /// One tick toward the velocity `want`, and the velocity it moved at.
     ///
     /// The mover turns toward the heading of `want`, by no more than
-    /// `limits.turn`, keeping its heading if `want` is zero. It then slows to
-    /// the speed it can go while the turn that is left is large: the wanted
-    /// speed, no more than `limits.top_speed`, times the cosine of what is
-    /// left of the turn, and nothing at all once that is more than a quarter
-    /// turn. Its speed then rises toward that by at most `limits.accel`, or
-    /// falls toward it by at most `limits.brake`. Last it moves along its
-    /// heading at that speed with [`NavMesh::move_along`], so a wall stops it
-    /// or turns its move to run along the wall.
+    /// `limits.turn`, keeping its heading if `want` is zero. It then finds the
+    /// speed to go for from the turn that is left, as `limits.turning` says.
+    /// For [`Turning::Slowing`] that is the wanted speed, no more than
+    /// `limits.top_speed`, times the cosine of what is left of the turn, and
+    /// nothing at all once that is more than a quarter turn. For
+    /// [`Turning::Driving`] it is the wanted speed, no more than
+    /// `limits.top_speed`, and nothing at all while what is left of the turn is
+    /// more than the pivot. Its speed then rises toward that by at most
+    /// `limits.accel`, or falls toward it by at most `limits.brake`. Last it
+    /// moves along its heading at that speed with [`NavMesh::move_along`], so a
+    /// wall stops it or turns its move to run along the wall.
     ///
     /// If the move gets where it is going, the remainder below a millimetre
     /// is kept. If a wall stops it and it slides, the part of the remainder
@@ -924,12 +961,23 @@ impl Mover {
             return self.velocity;
         }
 
-        // Turn, and slow for the turn that is left.
+        // Turn, and find the speed the turn that is left allows.
         let wanted = want.speed().min(limits.top_speed);
         let toward = Angle::of(i64::from(want.x), i64::from(want.y)).unwrap_or(self.heading);
         self.heading = self.heading.turn_toward(toward, limits.turn);
-        let facing = i64::from((toward - self.heading).unit().0).max(0);
-        let cap = ((u64::from(wanted) * facing as u64) >> 30) as u32;
+        let cap = match limits.turning {
+            Turning::Slowing => {
+                let facing = i64::from((toward - self.heading).unit().0).max(0);
+                ((u64::from(wanted) * facing as u64) >> 30) as u32
+            }
+            Turning::Driving { pivot } => {
+                if self.heading.between(toward).unsigned_abs() <= u64::from(pivot.0) {
+                    wanted
+                } else {
+                    0
+                }
+            }
+        };
         self.speed = if self.speed < cap {
             cap.min(self.speed.saturating_add(limits.accel))
         } else {
