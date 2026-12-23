@@ -649,21 +649,21 @@ fn crowds_of_units_half_a_gap_wide_sent_again_when_stalled_get_through_random_ma
 
 /// What came of 12 maps with 4 groups of 10 units each.
 #[derive(Debug, Default)]
-struct GroupsCrossing {
+pub(super) struct GroupsCrossing {
     /// Groups that were sent: they had a route and room for their spots.
     sent: usize,
     /// Groups that could not be sent: no route, or no room for 10 spots.
-    not_sent: usize,
+    pub(super) not_sent: usize,
     /// Units that were in a group and arrived.
-    arrived: usize,
+    pub(super) arrived: usize,
     /// Units that were in a group and did not arrive, and how they ended.
     lost: Vec<String>,
     /// Units still on their way when the time was up, out of those in `lost`.
-    unfinished: usize,
+    pub(super) unfinished: usize,
     /// Routes given to members after they said `Stalled` or `NeedsRoute`.
-    regrouped: usize,
+    pub(super) regrouped: usize,
     /// How many times `GroupArrived` came.
-    groups_arrived: usize,
+    pub(super) groups_arrived: usize,
     /// Members that were further than `arrive_reach` from their spot in the
     /// tick their group arrived: each had arrived, and been pushed aside
     /// since by units passing, or by the members that came after it.
@@ -673,14 +673,14 @@ struct GroupsCrossing {
     /// its own, for members that swapped homes stand on each other's. 300
     /// more ticks are run after the time is up, with no route given again,
     /// for the groups that arrived late.
-    settled: Vec<i64>,
+    pub(super) settled: Vec<i64>,
     /// The same 300 ticks after the group arrived.
-    settled_later: Vec<i64>,
+    pub(super) settled_later: Vec<i64>,
     /// The most, in millimetres, that two units of one group stayed
     /// overlapped for 11 ticks running.
-    sustained_mates: f64,
+    pub(super) sustained_mates: f64,
     /// The same for two units of different groups.
-    sustained_others: f64,
+    pub(super) sustained_others: f64,
 }
 
 /// 12 maps of 20 by 14 m, each with `blocked(seed)` per cent of its cells
@@ -700,9 +700,35 @@ fn groups_cross_random_maps(
     ticks: u32,
     singly: bool,
 ) -> GroupsCrossing {
+    groups_cross_random_maps_turning(
+        radius,
+        blocked,
+        regroups,
+        ticks,
+        singly,
+        Turning::Slowing,
+        1..=12,
+        &mut |_| {},
+    )
+}
+
+/// [`groups_cross_random_maps`] for the maps of `seeds` only, with every unit
+/// turning as `turning` says. `each` is given the run of each map when it is
+/// over, for what else a test counts in it.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn groups_cross_random_maps_turning(
+    radius: Coord,
+    blocked: impl Fn(u64) -> usize,
+    regroups: u32,
+    ticks: u32,
+    singly: bool,
+    turning: Turning,
+    seeds: std::ops::RangeInclusive<u64>,
+    each: &mut dyn FnMut(Scenario),
+) -> GroupsCrossing {
     let mut crossing = GroupsCrossing::default();
     let spacing = 2 * radius + 100;
-    for seed in 1..=12_u64 {
+    for seed in seeds {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let map = Map::random(&mut rng, 20, 14, blocked(seed));
         let mesh = map
@@ -728,6 +754,12 @@ fn groups_cross_random_maps(
             .collect();
         let config = Config {
             radius,
+            // The limits a scenario has of itself, but for how units turn.
+            limits: Some(Kinematics {
+                radius,
+                turning,
+                ..typical_limits()
+            }),
             ..Config::default()
         };
         let mut run = Scenario::new(map, mesh, plans, config);
@@ -883,6 +915,7 @@ fn groups_cross_random_maps(
                 *worst = worst.max(held);
             }
         }
+        each(run);
     }
     crossing
 }

@@ -116,29 +116,6 @@ fn crowd(run: &Run, seed: u64, turning: Turning) -> (Outcome, Scenario) {
     (outcome, scenario)
 }
 
-/// What `run` gives for each of `cases`, each on a thread of its own, in the
-/// order of `cases` whichever thread ends first.
-fn on_threads<C: Send, R: Send>(
-    cases: impl IntoIterator<Item = C>,
-    run: impl Fn(C) -> R + Sync,
-) -> Vec<R> {
-    std::thread::scope(|scope| {
-        let run = &run;
-        let threads: Vec<_> = cases
-            .into_iter()
-            .map(|case| scope.spawn(move || run(case)))
-            .collect();
-        threads
-            .into_iter()
-            .map(|thread| {
-                thread
-                    .join()
-                    .unwrap_or_else(|why| std::panic::resume_unwind(why))
-            })
-            .collect()
-    })
-}
-
 /// Run `number` of [`RUNS`] over its 12 maps, for each of [`TURNINGS`].
 fn measured(number: usize) -> [Outcome; 3] {
     static MEASURED: [OnceLock<[Outcome; 3]>; 5] = [const { OnceLock::new() }; 5];

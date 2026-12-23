@@ -34,25 +34,36 @@ use super::town_map::{Order, Town, UNITS, way_across};
 const TICKS: u32 = 5000;
 
 /// What a run counted.
-struct Counts {
+pub(super) struct Counts {
     /// Units that were given an `Event::Arrived` at some tick.
-    arrived: usize,
+    pub(super) arrived: usize,
     /// Units whose first `Stalled` or `NeedsRoute` came in the first 300 ticks.
-    early: usize,
+    pub(super) early: usize,
     /// New routes given: with `set_member_route` to a unit that reported.
-    new_routes: usize,
+    pub(super) new_routes: usize,
     /// Units whose route is still `Moving` at the end of the run. With no new
     /// routes that means they neither arrived nor reported; with new routes,
     /// they are on the last route they were given.
-    unfinished: usize,
+    pub(super) unfinished: usize,
 }
 
 /// Runs the order across the town that `seed` makes, with or without new
 /// routes, and checks every 20 ticks that no unit has left its mesh.
 fn run(seed: u64, new_routes: bool) -> Counts {
+    run_turning(seed, new_routes, Turning::Slowing, &mut |_| {})
+}
+
+/// [`run`] with every unit turning as `turning` says. `each` is given, after
+/// every tick, where each unit is, in the order of the units in the grid.
+pub(super) fn run_turning(
+    seed: u64,
+    new_routes: bool,
+    turning: Turning,
+    each: &mut dyn FnMut(&[Point]),
+) -> Counts {
     let town = Town::new(seed);
     let meshes = [&town.small, &town.large];
-    let mut order = Order::new(&town);
+    let mut order = Order::with_turning(&town, turning);
 
     let mut arrived = [false; UNITS];
     let mut first_report: [Option<u32>; UNITS] = [None; UNITS];
@@ -72,6 +83,12 @@ fn run(seed: u64, new_routes: bool) -> Counts {
         if new_routes {
             given += order.reroute(&town, &events);
         }
+        let places: Vec<Point> = order
+            .units
+            .iter()
+            .map(|&id| order.crowd.agent(id).unwrap().at.point)
+            .collect();
+        each(&places);
         if tick % 20 == 0 {
             for (k, &id) in order.units.iter().enumerate() {
                 let at = order.crowd.agent(id).unwrap().at;

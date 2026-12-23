@@ -669,6 +669,31 @@ impl<'a> Drive<'a> {
     }
 }
 
+// ------------------------------------------------------------ threads
+
+/// What `run` gives for each of `cases`, each on a thread of its own, in the
+/// order of `cases` whichever thread ends first.
+pub fn on_threads<C: Send, R: Send>(
+    cases: impl IntoIterator<Item = C>,
+    run: impl Fn(C) -> R + Sync,
+) -> Vec<R> {
+    std::thread::scope(|scope| {
+        let run = &run;
+        let threads: Vec<_> = cases
+            .into_iter()
+            .map(|case| scope.spawn(move || run(case)))
+            .collect();
+        threads
+            .into_iter()
+            .map(|thread| {
+                thread
+                    .join()
+                    .unwrap_or_else(|why| std::panic::resume_unwind(why))
+            })
+            .collect()
+    })
+}
+
 // ------------------------------------------------------------ crowds
 
 /// What one unit of a crowd was doing at the end of a tick.

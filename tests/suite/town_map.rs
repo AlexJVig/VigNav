@@ -16,7 +16,7 @@
 use vignav::geom::grow_convex;
 use vignav::{
     AgentId, AgentSpec, Angle, Coord, Crowd, CrowdSettings, Event, Kinematics, Layer, Location,
-    NavMesh, ObstacleKind, Path, Point, Terrain, assign,
+    NavMesh, ObstacleKind, Path, Point, Terrain, Turning, assign,
 };
 
 /// The side of a cell of the town, in millimetres: 4 m.
@@ -518,6 +518,16 @@ impl Order {
     /// If a place, a spot or a route cannot be found, which would be a fault
     /// of the town.
     pub fn new(town: &Town) -> Self {
+        Self::with_turning(town, Turning::Slowing)
+    }
+
+    /// [`new`](Order::new), with every unit of both classes turning as
+    /// `turning` says.
+    ///
+    /// # Panics
+    ///
+    /// As [`new`](Order::new) does.
+    pub fn with_turning(town: &Town, turning: Turning) -> Self {
         let meshes = [&town.small, &town.large];
         let mut crowd = Crowd::new(CrowdSettings {
             wait_ticks: WAIT_TICKS,
@@ -540,7 +550,10 @@ impl Order {
             let at = meshes[usize::from(layer)]
                 .nearest(place, 20_000)
                 .expect("a place to stand");
-            let limits = Kinematics::per_second(radius, 9000, 4500, 9000, turn, 20);
+            let limits = Kinematics {
+                turning,
+                ..Kinematics::per_second(radius, 9000, 4500, 9000, turn, 20)
+            };
             units.push(crowd.add(
                 AgentSpec {
                     layer,

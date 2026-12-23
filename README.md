@@ -994,6 +994,73 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   spot, while it stays in its group with the group's speed. A game plans one
   for each member that reports `Stalled` or `NeedsRoute`, and does not send
   the whole group again.
+- **Groups of units that drive.** A group of units whose kind drives through
+  its turns (`Turning::Driving`; see Turning under Moving units) is sent as
+  any group is, and its members steer by the rules of any unit that drives.
+
+  The figures below are for the four group runs of the `random` tests (4
+  groups of 10 on a map, on open ground with and without new routes and in
+  mazes with them), with every unit slowing and then every unit driving. The
+  arrivals, new routes and overlaps on 12 maps a run are what the
+  `turning_groups` tests measure. The figures on 36 maps a run, the sweeps,
+  the counts of units settled on their spots and the two scenes of the
+  `groups` tests named below were measured once, with a harness that is not
+  in the repository. A pair is 50 or 100 mm deep as under Units that drive
+  (Crowds).
+
+  | | Slowing | Driving, pivot of a half turn | Driving, pivot of a quarter turn |
+  |---|---|---|---|
+  | 12 maps: units that arrive in groups | 1305 | 1404 | 1337 |
+  | 12 maps: new routes given | 1090 | 892 | 1014 |
+  | 12 maps: pairs 50 mm / 100 mm deep | 4 / 0 | 5 / 0 | 9 / 4 |
+  | 36 maps: units that arrive in groups | 3200 | 3401 | 3263 |
+  | 36 maps: new routes given | 1793 | 1364 | 1655 |
+  | 36 maps: pairs 50 mm / 100 mm deep | 23 / 12 | 23 / 8 | 21 / 12 |
+  | Open ground, no new routes: arrive in groups / one by one | 360 / 354 | 382 / 371 | 373 / 364 |
+  | Open ground, new routes: arrive in groups / one by one | 437 / 437 | 462 / 456 | 445 / 451 |
+
+  On 12 maps the most that two units stay overlapped for 11 ticks running,
+  in any of the four runs, is 82 mm slowing, 78 mm with a half turn and 142 mm
+  with a quarter turn.
+
+  The three towns of the `town` tests, with the order of Big groups under
+  Limits, for seeds 1, 2 and 3 in turn (the `turning_town` tests measure
+  these). The pairs are those of the three towns together, counted from the
+  300th tick on, as the grid the units start in overlaps by design.
+
+  | | Slowing | Driving, pivot of a half turn | Driving, pivot of a quarter turn |
+  |---|---|---|---|
+  | No new routes: units that arrive | 38, 33, 48 | 37, 43, 52 | 37, 36, 52 |
+  | No new routes: pairs 100 mm deep | 66 | 113 | 82 |
+  | New routes: units that arrive | 57, 58, 57 | 59, 60, 60 | 60, 60, 57 |
+  | New routes: new routes given | 78, 74, 65 | 45, 46, 10 | 30, 58, 49 |
+  | New routes: pairs 100 mm deep | 167 | 161 | 210 |
+
+  One run of a small scene is a coin flip, so two were swept. Two groups that
+  cross head on, over 68 runs (17 spacings, 4 pairs of goal rows): the group
+  arrives in 61 slowing, 63 with a half turn and 60 with a quarter turn. Eight
+  units that file through a gap onto a block of spots, over 50 runs: the group
+  has not arrived within 600 ticks in 18 slowing, 14 with a half turn and 10
+  with a quarter turn.
+
+  What is worse than with slowing units:
+
+  - Fewer groups end with every unit on its own spot. In the 68 runs of the
+    crossing every unit is within 200 mm of its own spot 100 ticks after the
+    group arrives in 15 slowing, 9 with a half turn and 12 with a quarter
+    turn.
+  - Settled units are less exact. On open ground with no new routes, 100
+    ticks after a group arrives, 41 of 50 members of the groups that arrive
+    whole are within 200 mm of a spot of their group slowing, 60 of 90 with a
+    half turn and 38 of 60 with a quarter turn (the median 3, 3 and 4 mm).
+    300 ticks after, none of 50, 5 of 90 and 2 of 60 are more than a metre
+    away.
+  - In a town with no new routes driving units overlap more: 113 pairs 100 mm
+    deep with a half turn and 82 with a quarter turn, against 66.
+  - With a half turn, in the crossing of two groups that the `groups` tests
+    make, the furthest unit is 4.2 m from its spot when the second group
+    arrives, against 4.0 m, and in their gap scene the group is done by tick
+    191, against 149.
 
 ## Limits
 
@@ -1266,6 +1333,21 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   ends, 88 per cent are within 200 mm of their goals. The rest are blocked in
   by units in their places, which the straight walk home cannot get round, or
   wait on busy ground. A unit's weight is all that tells who gives way.
+- **Driving units settle less exactly.** Driving units settle on their spots
+  less exactly than slowing units (see Groups of units that drive under
+  Groups). A kind that must hold a tight formation is best served by
+  `Turning::Slowing`. A pivot of a quarter turn is between the two by one
+  measure and no better than a half turn by another: in the crossing of two
+  groups every unit ends on its own spot in 15 of 68 runs slowing, 12 with a
+  quarter turn and 9 with a half turn; on open ground 41 of 50 settled units
+  are within 200 mm of a spot slowing, 38 of 60 with a quarter turn and 60 of
+  90 with a half turn.
+- **The overlap bars are noisy.** The tests of `random` hold their bars on
+  overlaps over 12 maps a run, and one pair can decide a run. Measured once on
+  36 maps, slowing units break some of those bars of 100 mm: 145 mm in the
+  crowds of units half a gap wide in mazes, 412 mm between two units of one
+  group in the groups of that width, and 125 mm between two units of different
+  groups in the groups one gap wide.
 - **One set of distances.** A crowd has one set of distances, so a crowd of
   very different sizes of unit uses those of its widest (see
   `CrowdSettings::for_radius`), and its smaller units pass corners, arrive and
@@ -1344,27 +1426,30 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   | New routes: new routes given | 182, 187, 165 | 78, 74, 65 |
   | New routes: units still moving at tick 5000 | 6, 5, 4 | 3, 2, 3 |
 
-  The aim, all 60 units arriving when a new route is given to each that
-  reports, is not met: 3, 2 and 3 are still moving at the end, on the last
-  route they were given. With no new routes 12 to 27 of the 60 report and
-  stop, so a game still has to plan again for a unit that reports; the crowd
-  does not plan. On the three towns together (180 units), with each part
-  added to those before it, the waiting rule took the units that report in the
-  first 300 ticks from 96 to 21 and the new routes from 591 to 412; swapping
-  spots took the units that arrive with new routes from 160 to 171 and the new
-  routes from 412 to 331; and `for_radius` took the units that arrive with no
-  new routes from 96 to 119 and the new routes from 331 to 217. One group
-  with a route for each layer did not by itself bring more units in on these
-  towns: with the default settings 165 arrived with new routes as two groups
-  and 157 as one, because a member that has arrived holds its spot against a
-  mate of the other class as well (see Groups). It is there because a route
-  found on one class's mesh can cross ground that is blocked for the other
-  (tested, in a hall with a fence that blocks the small class only). The two
-  settings that are off by default stay off: what each costs is said under
-  Avoiding and Swapping spots above. For the distances, see Distances and the
-  size of a unit under Crowds, and One set of distances above. The towns are
-  generated, and these figures say how this crowd does on them, not on a
-  game's maps.
+  The table is for units that slow for their turns. The aim, all 60 units
+  arriving when a new route is given to each that reports, is not met for them:
+  3, 2 and 3 are still moving at the end, on the last route they were given.
+  Units that drive come nearer: with a pivot of a half turn 59, 60 and 60
+  arrive, and one unit of the first town is still moving at the end (see Groups
+  of units that drive under Groups). With no new routes 12 to 27 of the 60
+  slowing units report and stop, so a game still has to plan again for a unit
+  that reports; the crowd does not plan. On the three towns together (180
+  units), with each part added to those before it, the waiting rule took the
+  units that report in the first 300 ticks from 96 to 21 and the new routes
+  from 591 to 412; swapping spots took the units that arrive with new routes
+  from 160 to 171 and the new routes from 412 to 331; and `for_radius` took the
+  units that arrive with no new routes from 96 to 119 and the new routes from
+  331 to 217. One group with a route for each layer did not by itself bring
+  more units in on these towns: with the default settings 165 arrived with new
+  routes as two groups and 157 as one, because a member that has arrived holds
+  its spot against a mate of the other class as well (see Groups). It is there
+  because a route found on one class's mesh can cross ground that is blocked
+  for the other (tested, in a hall with a fence that blocks the small class
+  only). The two settings that are off by default stay off: what each costs is
+  said under Avoiding and Swapping spots above. For the distances, see
+  Distances and the size of a unit under Crowds, and One set of distances
+  above. The towns are generated, and these figures say how this crowd does on
+  them, not on a game's maps.
 - **Where a group starts.** A member that cannot see the second point of the
   route from where it stands first walks to the route's start (see Groups), so
   every member of a layer that starts without sight of that point heads for
@@ -1452,12 +1537,12 @@ Rust 1.98 or newer, edition 2024; the toolchain is pinned in
    60 units of two classes arrives 38, 33 and 48 with no new routes, where it
    was 18, 20 and 23, and 57, 58 and 57 when each unit that reports is given a
    new route, where it was 54, 55 and 56, with 78, 74 and 65 new routes where
-   it was 182, 187 and 165. The aim, all 60, is not met: 3, 2 and 3 units are
-   still moving at the end, and a game still plans again for each unit that
-   reports. Scaling all eight distances of the settings with the radius, and
-   a start rule by which no member walks to the route's start, were built,
-   measured and dropped: see Distances and the size of a unit under Crowds,
-   and Where a group starts under Limits.
+   it was 182, 187 and 165. The aim, all 60, is not met by units that slow for
+   their turns: 3, 2 and 3 units are still moving at the end, and a game still
+   plans again for each unit that reports. Scaling all eight distances of the
+   settings with the radius, and a start rule by which no member walks to the
+   route's start, were built, measured and dropped: see Distances and the size
+   of a unit under Crowds, and Where a group starts under Limits.
 8. **Heights.** Done, within the limits above. A mesh built with a height for
    each vertex (`from_polygons_with_heights` and
    `from_linked_polygons_with_heights`) tells two surfaces apart where one
@@ -1553,12 +1638,14 @@ The suite lives in `tests/suite/`, one module per flow:
 | `corners` | The walls at each corner of a route: worked out by hand on an L, a building passed on each hand, ground to be avoided and a winding corridor; ground that overlaps; routes that are stale or nonsense; and on random maps, the walls against `walls_near`, the hand of each wall worked out again, and the same answers when a map is built twice or moved |
 | `motion` | Angles, limits, `cast`, `move_along`, `walls_near` and `Mover`, with known answers and on random maps; and two obstacles that meet at a point, which no move passes: a move through the point, a move to it and a slide along a wall into it, a `Mover` driven at it and one pushed at it, obstacles at an angle, a point in the middle of an edge of the ground, two polygons that touch at a corner, and random grids of blocks laid corner to corner, where no move ends further off by route than it is long |
 | `turning` | Units whose kind drives through its turns (`Turning::Driving`), on open ground, for three kinds of unit and pivots of 15°, a quarter turn and a half turn: the pivot is exact (in 64 directions, a unit at rest does not move while the turn left after the tick's turn is more than the pivot, and moves on the first tick that it is not; a unit moves with a pivot that is exactly the turn left, and stands with a pivot `Angle(1)` smaller); with a pivot of a half turn a unit moves on the first tick in all 64 directions; asked for top speed a quarter turn to its left, a unit drives a circle whose radius is its top speed over its turn rate, within 2 per cent; through 4,000 ticks of scripted wishes the speed changes by no more than `accel` and `brake`, and a unit at speed that has to stand brakes to do it; the same run twice, and on ground moved by an offset; and `Turning::Slowing` is the default, which `driving` changes, with no other field |
-| `turning_routes` | Lone units that drive through their turns (`Turning::Driving`) following routes, beside units that slow for their turns on the same ground and from the same start, for the kinds and pivots of `turning`, with the follow distances of `CrowdSettings::for_radius` for each radius. From 96 starts round a goal (six distances by 16 headings), with and without the time of a half turn added to `stall_ticks`, every unit arrives, and the worst of them takes no more ticks over the time at top speed than 1.35 times the worst slowing one, and 2 ticks. A U-turn from rest and one at speed, with a half-turn pivot: no tick standing, no later, no further to the side than 1 and 2.1 turning radii, and at speed no more than a quarter as far again past the place where the unit is turned round. L corridors 2 to 16 m wide and hairpins round walls 1 and 4 m thick, with quarter and half-turn pivots: no later, at least half as fast again at the slowest near an L corner (and, with a half-turn pivot, three times as fast in a hairpin), and held by a wall for no more than 8 ticks in the 2 m L, none in a wider one and 1 in a hairpin. 360 routes on random maps: every unit stops within 120 mm of its goal, ticks held by a wall are no more than 1.15 times a slowing unit's, and with a half-turn pivot no tick is spent standing. 300 routes a kind across the town of seed 1: every unit arrives and none needs a new route, the ticks of all units together are no more than 1.002 times a slowing unit's (1.04 for a 15° pivot), the ticks held by a wall no more than 1.15 times (2.1 for the large kind) with no run over 30, and with a half-turn pivot no tick is spent standing. With a 15° pivot, no more than 15 per cent later than a slowing unit on the U-turns, the corridors and the random maps, and from the 96 starts the last unit to arrive is no more than 15 per cent later than the last slowing one. A slowing unit of the large kind is reported `Stalled` in a U-turn at speed without the time of a half turn and arrives with it; and the ticks that `with_turn_time` adds |
+| `turning_routes` | Lone units that drive through their turns (`Turning::Driving`) following routes, beside units that slow for their turns on the same ground and from the same start, for the kinds and pivots of `turning`, with the follow distances of `CrowdSettings::for_radius` for each radius. From 96 starts round a goal (six distances by 16 headings), with and without the time of a half turn added to `stall_ticks`, every unit arrives, and the worst of them takes no more ticks over the time at top speed than 1.35 times the worst slowing one, and 2 ticks. A U-turn from rest and one at speed, with a half-turn pivot: no tick standing, no later, no further to the side than 1 and 2.1 turning radii, and at speed no more than a quarter as far again past the place where the unit is turned round. L corridors 2 to 16 m wide and hairpins round walls 1 and 4 m thick, with quarter and half-turn pivots: no later, at least half as fast again at the slowest near an L corner (and, with a half-turn pivot, three times as fast in a hairpin), and held by a wall for no more than 8 ticks in the 2 m L, none in a wider one and 1 in a hairpin. 360 routes on random maps: every unit stops within 120 mm of its goal, ticks held by a wall are no more than 1.15 times a slowing unit's, and with a half-turn pivot no tick is spent standing. 300 routes a kind across the town of seed 1: every unit arrives and none needs a new route, the ticks of all units together are no more than 1.002 times a slowing unit's (1.04 for a 15° pivot), the ticks held by a wall no more than 1.15 times (2.1 for the large kind) with no run over 30, and with a half-turn pivot no tick is spent standing. With a 15° pivot, no more than 15 per cent later than a slowing unit on the U-turns, the corridors and the random maps, and from the 96 starts the last unit to arrive is no more than 15 per cent later than the last slowing one. A slowing unit of the large kind is reported `Stalled` in a U-turn at speed without the time of a half turn and arrives with it; the ticks that `with_turn_time` adds; and a driving unit passes a point where its route goes straight on at top speed, and a right-angled corner at the speed that the pace worked out for the corner allows, which is more than a slowing unit's |
 | `following` | One unit on a route: a run worked out by hand, corners, a unit put off its route, a stuck unit, a heavy one, units on overlapping surfaces, and a route that is cut: a unit put behind a wall that goes on as it did, a first leg that cannot be walked, a wall laid across the leg in front of a unit, across a later leg, between its anchor and the goal, behind it and while it is out of sight, an obstacle laid elsewhere, and the same run when a map is moved or a unit copied; and a unit on the corner where two walls meet, which a route planned by its point leaves stalled and one planned from its own place takes round |
 | `avoidance` | Crowds: units passing head on, a gap one unit wide, eight swapping places, heavy against light, a unit at rest that gives way and one that holds its place, a goal that touches a unit at rest, separation, a wall laid in front of a unit, and routes given in a different order. Waiting (`wait_ticks`): a block of 24 units at a gap one unit wide, three of which report `Stalled` with no wait and none with it; two columns that meet head on in a lane one unit wide, which still report, the fronts at the same tick as with no wait and every unit within `wait_ticks + stall_ticks` of its last progress; a unit behind a unit at rest, which reports at the same tick; a queue pressed against a dead end, where the units report at the ticks worked out by hand, the longest wait being exactly `wait_ticks`; units added in other orders, which make the same run where the ids cannot matter, with a sight check and a wall fetch on every tick (an id staggers both: see Crowds) and no two units at one distance from another; and a wait of 0, which is the default and the run of the default settings. `CrowdSettings::for_radius`: the default for 500 and for any radius below it (zero and negative included), the four distances it scales (`follow.corner_reach`, `follow.lost_reach`, `follow.arrive_reach` and `home_reach`) each times the radius over 500 for 2000 and 3500, compared whole against settings made by hand, rounded down for 753, 999 and 501, the other four distances (`reach`, `wall_reach`, `home_quiet_reach` and `follow.stall_progress`) and every other field left as the default has them, the biggest radius without overflow (and a crowd that runs with it), and the order of the distances kept, none falling, over a sweep of radii |
 | `random` | Random maps, checked against independent searches, units that follow routes across them, units put out of sight of their corner, and crowds and groups that cross open ground and mazes, with and without sending a stalled unit again |
 | `turning_crowds` | The five crowd runs of `random`, each on the same 12 maps with every unit slowing for its turns and with every unit driving through them, with a pivot of a half turn and of a quarter turn. With a half turn, no two units stay overlapped for 11 ticks running by as much as the bar of the run in `random`; with a quarter turn, by as much as that bar on open ground, or by 150 mm in the mazes. Over the five runs together, driving units are 100 mm deep in no more than 1 pair more than slowing units, and 50 mm deep in no more than 2 more; with a half turn at least 40 more units arrive, on at least 50 fewer new routes; with a quarter turn no more than 15 fewer arrive, on no more than 10 more new routes. No check of the harness stops a run, and a crowd of driving units built twice takes the same places, tick for tick |
-| `overlap` | The counts that `turning_crowds` makes of a run, with known answers: what a pair stayed overlapped by for 11 ticks running, the pairs that held 50 and 100 mm, the ticks of a pair 100 mm deep, some pairs only, and from a given tick on |
+| `turning_groups` | The four group runs of `random`, each on the same 12 maps with every unit slowing for its turns and with every unit driving through them, with a pivot of a half turn and of a quarter turn, and the two runs on open ground also with the same units sent one by one. With a half turn no two units, of one group or of two, stay overlapped for 11 ticks running by more than 100 mm; with a quarter turn, by more than 150 mm. On open ground, with a half turn no fewer units arrive in groups than one by one, and with a quarter turn no more than 10 fewer. Over the four runs together, with a half turn at least 50 more units arrive in groups than slowing ones, and with a quarter turn no fewer |
+| `turning_town` | The three towns of `town`, with no new routes and with them, with every unit of both classes slowing and driving, with a pivot of a half turn and of a quarter turn. With new routes, with a half turn at least 59 of 60 units arrive in each town on no more than three quarters of the new routes of slowing units; with a quarter turn no fewer arrive in each town, and over the three no more than three quarters of the new routes are given. With no new routes, over the three towns at least 8 more units arrive with a half turn than slowing, and no fewer with a quarter turn, and in no town more than 2 fewer. From the 300th tick on, driving units are 100 mm deep in no more than twice as many pairs as slowing units with no new routes, and in no more than half as many again with them |
+| `overlap` | The counts that `turning_crowds`, `turning_groups` and `turning_town` make of a run, with known answers: what a pair stayed overlapped by for 11 ticks running, the pairs that held 50 and 100 mm, the ticks of a pair 100 mm deep, some pairs only, and from a given tick on |
 | `homing` | A unit going home: its home from where it starts, from a route's end, from `place` and with none while it is on a route; a unit pushed aside that waits for quiet and goes back; one that never gets quiet; no event while it goes; no sight of home; a crowd passing; members after their group is gone; giving up and taking its place; and two runs the same |
 | `levels` | Routes that record heights and followers that keep their level. The platform, with a ramp 2 m wide in a gap of 4 m and a wall a metre thick at each side of it, as a mesh shrunk by the radius of its unit has: the route `[(35 m, 2 m), (10 m, 8 m), (10 m, 9 m), (30 m, 10 m)]` over polygons 1, 0, 4 and 5, heights 0, 0, 0 and 6 m; `Follow::new` of it, which comes within a metre of the foot of the ramp and arrives on the platform, with a level gap of 2 m, 0 and below 0; and the same points followed with `Follow::through`, which arrive on the platform too. The same platform with its ramp flush against the plaza, a wall of no thickness (the limit under One point, two polygons): `Follow::through` ends `Arrived` under the platform on tick 50; `Follow::new` does not say `Arrived` there and ends `Stalled`, because the mover reaches the end of the wall on polygon 1, which does not join the ramp; and the unit put on polygon 0 there climbs and arrives on the platform. On block maps of seeds 1 to 20 (30 routes a seed between cell centres, on the ground and on decks): all 600 routes followed with `Follow::new` arrive on the level of their goal, where one of 600 followed with `Follow::through` arrives under its goal. Heights of every route on a flyover, a platform, the hand-made mesh of `heights` and block maps, with and without obstacles of all three kinds: one for each point, the first and last read at the start and goal, each point on a polygon of its corridor in order with its height to 1 mm, and a route that passes `check_path` (`check_route` with obstacles); none on a mesh with no heights. Routes that do not move: the same `points` and `corridor` on block maps built with and without heights, with the same obstacles. A goal on `Avoid` ground over a deck stays on the deck. `through_at` and `new` the same tick for tick, and the panics for the wrong number of heights; the gap (10 m takes the plaza for the platform's level, and the run is the plan-only run tick for tick; 0 and below 0 the same; on a flush ramp 10 m says `Arrived` under the goal and 5 m does not); `for_radius` and the default of 2 m; heights on a mesh with none ignored; and a route cut on a deck found as it is on one surface. Unit tests of the walk that arrives on a level are in `src/path.rs` and of the walks that test a cut route in `src/cut.rs`. |
 | `crowd_levels` | Crowds on two levels. On the flyover: a unit on the road and one on the deck that crosses over it, going as each goes with the other standing far off, tick for tick (place, velocity and heading) and arriving on the same ticks, where on a mesh built from the same polygons with no heights they go up to 4.3 m and 2.6 m off and arrive 17 and 10 ticks late; a unit parked on the deck that a unit drives under, which does not move, where on a mesh with no heights it is pushed 2.2 m; two streams of 20 units, one along the road and one along the deck, all 40 arriving and every unit as it is with its stream alone, tick for tick, where with no heights 14 and 10 arrive and none goes as it does alone; the same units added in another order of streams (ids that agree modulo 16, with stand-ins at rest between); a mesh whose heights are all 0, with the same two streams as a mesh with no heights; a unit pushed off its place under the deck that goes back on the tick it does alone though a unit crosses over it, where with no heights it is back 52 ticks later; and `place` of a unit on the road under its old home. On the platform: the lists `walls_near` gives, which judge by the plan (11 walls at (17 m, 10 m) with reach 8 m, both sides of the ramp among them); a unit on the platform and one that walks the other way under it, from 22 m to 36 m on one line, which go 0.62 and 0.63 m off the way they go alone and arrive 2 ticks late (0.27 and 0.28 m and 1 tick with `level_gap` 0), the limit under Height; and two units at rest, one over the other, which are not pushed. Groups: four units sent up a ramp to spots on a platform, and to spots on the other storey of six walks on block maps (seeds 2, 15, 16, 18 and 20), where every member arrives on the level of its spot and the group arrives. Measured once, with a loop that is not kept, before members were judged by the level: 689 of 7578 such walks (seeds 1 to 20, from each cell of ground with an even column plus row to each deck, four units standing 2.2 m apart round the middle of the cell) had a member that said `Arrived` on the ground under its spot or the deck over it, 2094 members in all, and none has now; the first of the six had 3 of 4 on the wrong level and a member that never arrived. |

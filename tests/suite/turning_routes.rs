@@ -611,6 +611,70 @@ fn a_unit_that_stands_for_sharp_turns_arrives_no_more_than_15_per_cent_later() {
     }
 }
 
+// ------------------------------------------------------- the corner pace
+
+#[test]
+fn a_driving_unit_slows_for_a_sharp_corner_and_not_for_a_straight_one() {
+    // The unit of the slowing test in `following`: 500 mm in radius, 250 000
+    // um a tick at most, braking by 25 000 um a tick, turning 6000 mrad/s,
+    // which is 300 mrad a tick.
+    let limits = typical_limits();
+    let mesh = field();
+    let (start, corner, goal) = (p(2 * M, 10 * M), p(10 * M, 10 * M), p(18 * M, 10 * M));
+    // An arc of radius r through a right angle swings r (1 - cos 90 degrees),
+    // which is r, away from the corner. So the arc that stays within the unit's
+    // radius of the corner has a radius of 500 mm, and a unit that turns 300
+    // mrad a tick drives it at 500 mm times 0.3, 150 000 um a tick.
+    let pace = i128::from(limits.radius) * 300;
+    assert_eq!(pace, 150_000);
+
+    for pivot in [Angle::HALF, Angle::QUARTER] {
+        // The speed at the tick that passes the corner, and how far from the
+        // corner, in micrometres, that tick began.
+        let passing = |points: Vec<Point>| {
+            let follow = Follow::through(points).with_stagger(1);
+            let mut run = Drive::new(
+                &mesh,
+                standing(&mesh, start),
+                Angle::ZERO,
+                follow,
+                limits.driving(pivot),
+            );
+            run.settings.sight_every = u32::MAX;
+            run.run(400);
+            assert_eq!(run.follow.status(), Status::Arrived);
+            let at = run.trace.iter().position(|s| s.next == 2).unwrap();
+            let (x, y) = run.trace[at - 1].exact;
+            let (dx, dy) = (
+                i128::from(corner.x) * 1000 - i128::from(x),
+                i128::from(corner.y) * 1000 - i128::from(y),
+            );
+            let left = (dx * dx + dy * dy).unsigned_abs().isqrt() as i128;
+            (i128::from(run.trace[at].speed), left)
+        };
+
+        // Straight on, at top speed.
+        let (straight, _) = passing(vec![start, corner, goal]);
+        assert_eq!(straight, 250_000);
+
+        // Round the right angle the unit brakes for the pace of the corner, so
+        // at the tick that passes it, which begins `left` from the corner, it
+        // goes at the most speed v from which braking by b a tick slows to the
+        // pace in that distance: v (v + b) <= 2 b left + pace (pace + b).
+        let (speed, left) = passing(vec![start, corner, p(10 * M, 18 * M)]);
+        let brake = i128::from(limits.brake);
+        let room = 2 * brake * left + pace * (pace + brake);
+        assert!(
+            speed * (speed + brake) <= room && (speed + 1) * (speed + 1 + brake) > room,
+            "{speed} um a tick, {left} um from the corner"
+        );
+        // Slower than straight on, and faster than a unit that slows for its
+        // turns, which means to stop on the corner and passes it at no more
+        // than 165 000 um a tick.
+        assert_eq!(speed, 227_617, "{left} um from the corner");
+    }
+}
+
 // ----------------------------------------------------- many routes at once
 
 /// One route to be followed.
