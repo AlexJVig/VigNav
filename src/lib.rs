@@ -93,6 +93,29 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
+//! That unit slows for its turns, as a kind of unit does unless it says
+//! otherwise, and where it is more than a quarter turn off it turns on the
+//! spot. A kind can drive through its turns instead ([`Turning::Driving`], set
+//! with [`Kinematics::driving`]): it keeps its speed while it turns, so it
+//! drives an arc, and it stands to turn only while the turn left is more than
+//! its pivot. A [`Follow`] and a [`Crowd`] allow for that. A unit that turns
+//! about gets no nearer its goal meanwhile, so
+//! [`FollowSettings::with_turn_time`] adds the ticks of a half turn to
+//! [`stall_ticks`](FollowSettings::stall_ticks):
+//!
+//! ```
+//! use vignav::{Angle, FollowSettings, Kinematics, Turning};
+//!
+//! // A unit 7 m across at 20 ticks a second, that turns 1.82 rad/s at most.
+//! // With a pivot of a half turn it never stands to turn.
+//! let limits = Kinematics::per_second(3500, 9000, 4500, 9000, 1820, 20).driving(Angle::HALF);
+//! assert_eq!(limits.turning, Turning::Driving { pivot: Angle::HALF });
+//!
+//! // A half turn takes it 35 ticks, which are added to the default 40.
+//! let settings = FollowSettings::default().with_turn_time(&limits);
+//! assert_eq!(settings.stall_ticks, 75);
+//! ```
+//!
 //! A [`Crowd`] moves many units at once, each along its own route, and has
 //! each steer round the others and be pushed off any it still overlaps. Two
 //! units meet head on in ground just two units wide, and pass on the right:

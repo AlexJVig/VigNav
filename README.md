@@ -7,10 +7,12 @@ steering that give the same result on every machine in a lockstep match.
 up on it, finding paths across it, laying obstacles over it at run time,
 moving units along a route over the ground, and keeping a crowd of units off
 each other and off the walls, and sending units to one place together as a
-group, work and are tested. A mesh built from polygons may also carry a height
-for each vertex. Where one surface passes over another, as a deck over a road,
-lookups, routes, followers, obstacles and crowds then tell the two apart. That
-works and is tested too. A generated mesh has no heights.
+group, work and are tested. A kind of unit may drive through its turns instead
+of slowing for them, and followers and crowds allow for it. That works and is
+tested. A mesh built from polygons may also carry a height for each vertex.
+Where one surface passes over another, as a deck over a road, lookups, routes,
+followers, obstacles and crowds then tell the two apart. That works and is
+tested too. A generated mesh has no heights.
 
 VigNav is an independent project built from published algorithms. Its feature
 set is modelled on what commercial navigation middleware such as NavPower
@@ -58,14 +60,17 @@ file formats with it.
   nothing else reads it: see Obstacles.
 - **Move.** `Mover` carries a unit over the ground a tick at a time, within
   the speed, acceleration, braking and turn rate of its `Kinematics`, sliding
-  along walls. `Follow` steers it along a route and says when it has arrived,
-  stalled or left the route, or when the route is shown to be cut: a unit that
-  cannot see the corner it steers for, and finds by straight walks that no way
-  leads to it and that some way is cut, needs a new route at its next sight
-  check. On a mesh with heights, a follower made from a route that records
-  heights counts a point as seen, passed or arrived at only on that point's
-  level (`level_gap`, 2 m). `cast`, `move_along` and `walls_near` are the
-  queries behind them.
+  along walls. A kind of unit slows for its turns (`Turning::Slowing`, the
+  default) or drives through them (`Turning::Driving`): see Turning under
+  Moving units, and for the second also Driving units there and Units that
+  drive under Crowds. `Follow` steers a unit along a route and says when it has
+  arrived, stalled or left the route, or when the route is shown to be cut: a
+  unit that cannot see the corner it steers for, and finds by straight walks
+  that no way leads to it and that some way is cut, needs a new route at its
+  next sight check. On a mesh with heights, a follower made from a route that
+  records heights counts a point as seen, passed or arrived at only on that
+  point's level (`level_gap`, 2 m). `cast`, `move_along` and `walls_near` are
+  the queries behind them.
 - **Steer.** `Crowd` runs many units at once, each along its own route. Each
   tick every unit chooses a velocity among its neighbours and the walls near
   it (`avoid::choose`, sampled velocity obstacles), steps, and is pushed off
@@ -828,7 +833,7 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   index, so the answer is always the same. The walks are then tested for
   crossing, exactly, and any two that cross are swapped, which is always
   shorter, so no two walks cross. The cost is about *n*² · *m* steps
-  for *n* units and *m* spots, and is given under Cost below.
+  for *n* units and *m* spots; the times are given under Groups in Limits.
 - **One route, one speed.** Every member follows the route's points after the
   first, then goes to its own spot; a member that cannot see the route's
   second point from where it stands first walks to the route's start. A member
@@ -1066,16 +1071,6 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
 
 - **Unit size.** Routes touch the corners of the mesh and of obstacles, so the
   mesh must already be shrunk, and each obstacle grown, by the unit's radius.
-- **Driving units.** Routes are planned for a disc that can turn on the spot,
-  not for a turning circle. So a unit that drives through its turns swings wide
-  of its route where it turns about, nearly 2 turning radii to the side in a
-  U-turn at speed, and is held by walls more than a unit that slows for its
-  turns: the large unit of the tests on 592 ticks against 300 over the town
-  routes (see Lone driving units under Moving units). `stall_ticks` must be
-  longer than the time of a half turn, or a unit that turns about can be
-  reported `Stalled`: `FollowSettings::with_turn_time` adds that time. A kind
-  whose turning radius at top speed is many times its own radius is not served.
-  The three kinds of the tests have one of at most 1.7 times their own radius.
 - **Height.** A mesh may carry heights, and `height_at` reads them (a
   generated mesh has none: see Generation). First what goes by height, then
   what goes by the plan, then what the level rule cannot tell apart, and last
@@ -1260,16 +1255,72 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   shortest, so it can touch a corner and turn away from it. The wall is then
   on the other hand from the turn. On the random maps of the tests, 22 of 8228
   corners did.
-- **Moving.** A unit can turn on the spot: there is no minimum turning
-  radius. It slides along one wall at a time, so a unit that is pushed into a
-  corner stops in it. `walls_near` looks at no more than 256 pieces of ground,
-  and leaves out walls beyond that.
+- **Moving.** A unit that slows for its turns can turn on the spot: it has no
+  minimum turning radius. One that drives through them takes room to turn: see
+  Driving units below. A unit slides along one wall at a time, so a unit that
+  is pushed into a corner stops in it. `walls_near` looks at no more than 256
+  pieces of ground, and leaves out walls beyond that.
+- **A unit can be held on the tip of a wedge of ground.** Measured once, with a
+  harness that is not in the repository: a unit of either way of turning that
+  stands on the tip of a wedge of ground, where two walls meet at 45 degrees
+  (the generated mazes of the tests have such tips), can have its heading into
+  one wall and its slide along that wall into the other. Every step then moves
+  it 0 mm. The same was seen in an inner corner of 90 degrees. Avoidance keeps
+  choosing such a heading: when the velocity a unit wishes for itself already
+  meets a wall that the unit touches, the walls count for none of the
+  velocities it tries, so only the neighbours decide. The held units were
+  counted over the crowd and group runs of the `random` tests (5 crowd runs, 4
+  group runs and the 4 with the same units sent one by one, 12 maps each), a
+  tick being counted when the speed of a unit is a quarter of its top speed or
+  more and its own step moves it less than a tenth of that speed: slowing units
+  were held so on 45,950 unit-ticks, the longest run of one unit 502 ticks,
+  nearly all of them in the mazes (1 tick on open ground). It is not what causes the deep overlaps of
+  driving units: of 33 pairs of driving units 100 mm deep in an early form of
+  the rules, 10 had a held unit.
+- **Driving units.** These limit a unit whose kind drives through its turns
+  (`Turning::Driving`; see Turning and Driving units under Moving units):
+  - *Turning.* There is no fixed least turning radius: a driving unit that goes
+    slower turns tighter, and one at rest turns on the spot. There is no
+    reverse gear and no three-point turn. There is no turn acceleration: a unit
+    reaches its turn rate at once. There is no arrival heading: a unit ends
+    facing the way it came.
+  - *Routes.* Routes are planned for a disc that can turn on the spot, not for
+    a turning circle. So a unit that drives through its turns swings wide of
+    its route where it turns about, nearly 2 turning radii to the side in a
+    U-turn at speed, and is held by walls more than a unit that slows for its
+    turns: the large unit of the tests on 592 ticks against 300 over the town
+    routes (see Lone driving units, measured under Moving units).
+  - *`stall_ticks`.* `stall_ticks` must be longer than the time of a half turn,
+    or a unit that turns about can be reported `Stalled`:
+    `FollowSettings::with_turn_time` adds that time.
+  - *Slow turners.* A kind whose turning radius at top speed is many times its
+    own radius is not served. The three kinds of the tests have one of at most
+    1.7 times their own radius. A kind with a turning radius of 10 times its
+    own radius was served by neither way of turning (measured while the rules
+    were chosen, with a harness that is not in the repository). Slowing for its
+    turns, it went round and round a goal that it had overshot. That is a limit
+    of slow turners with `Turning::Slowing`, and it was so before a kind could
+    drive through its turns.
+  - *Avoidance.* Avoidance judges straight velocities, not the arc of a unit
+    that drives through its turns, and the rule that slows such a unit (see
+    Units that drive under Crowds) looks at units, not at walls.
+  - *Towns.* In a town with no new routes driving units overlap more: 113
+    pairs 100 mm deep with a half turn and 82 with a quarter turn, against 66
+    (see Groups of units that drive under Groups).
+  - *Settling.* Driving units settle on their spots less exactly than slowing
+    units (see Groups of units that drive under Groups). A kind that must hold
+    a tight formation is best served by `Turning::Slowing`. A pivot of a
+    quarter turn is between the two by one measure and no better than a half
+    turn by another: in the crossing of two groups every unit ends on its own
+    spot in 15 of 68 runs slowing, 12 with a quarter turn and 9 with a half
+    turn; on open ground 41 of 50 settled units are within 200 mm of a spot
+    slowing, 38 of 60 with a quarter turn and 60 of 90 with a half turn.
+  - *A small pivot.* A pivot of 15 degrees is slower than slowing for turns:
+    the figures are at the end of Lone driving units, measured under Moving
+    units.
 - **Avoiding.** Avoidance is sampled: a unit tries a fixed set of velocities, so
   in a crowd units can still touch, and separation resolves it. A unit looks
-  at six neighbours and eight walls. Avoidance judges straight velocities, not
-  the arc of a unit that drives through its turns, and the rule that slows such
-  a unit (see Units that drive under Crowds) looks at units, not at walls. Two
-  units that meet head on in ground
+  at six neighbours and eight walls. Two units that meet head on in ground
   only one unit wide cannot pass: one waits, or both stall and the crowd
   reports `Stalled`; backing one off is the game's choice. A crowd stalls a
   unit after 100 ticks (5 s) without 500 mm of progress, not the 40 of a unit on
@@ -1333,15 +1384,6 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   ends, 88 per cent are within 200 mm of their goals. The rest are blocked in
   by units in their places, which the straight walk home cannot get round, or
   wait on busy ground. A unit's weight is all that tells who gives way.
-- **Driving units settle less exactly.** Driving units settle on their spots
-  less exactly than slowing units (see Groups of units that drive under
-  Groups). A kind that must hold a tight formation is best served by
-  `Turning::Slowing`. A pivot of a quarter turn is between the two by one
-  measure and no better than a half turn by another: in the crossing of two
-  groups every unit ends on its own spot in 15 of 68 runs slowing, 12 with a
-  quarter turn and 9 with a half turn; on open ground 41 of 50 settled units
-  are within 200 mm of a spot slowing, 38 of 60 with a quarter turn and 60 of
-  90 with a half turn.
 - **The overlap bars are noisy.** The tests of `random` hold their bars on
   overlaps over 12 maps a run, and one pair can decide a run. Measured once on
   36 maps, slowing units break some of those bars of 100 mm: 145 mm in the
@@ -1604,12 +1646,86 @@ Rust 1.98 or newer, edition 2024; the toolchain is pinned in
    follower stalled under its goal; `assign` and the swaps of homes and spots
    go by the plan, and so do the lookups by a bare point and `walls_near`. See
    Height, One point, two polygons and Generation under Limits.
-9. **Later.** Heights for generated meshes; slopes that slow a unit or lengthen
-   a route; a minimum turning radius; provably shortest routes; links along
-   part of an edge; tiles, streaming and serialisation; jump and point-to-point
-   links; generation from arbitrary 3D geometry; flying and swimming volumes;
-   debug tooling; ORCA as a second avoider; formations that hold a shape on the
-   way; flow fields for very large groups; saving a crowd to bytes.
+9. **Units that turn on the move.** Done, within the limits above. A kind of
+   unit says how its speed behaves in a turn (`Kinematics::turning`). With
+   `Turning::Slowing`, the default, it slows for its turns, and turns on the
+   spot where it is more than a quarter turn off, as every unit did before.
+   With `Turning::Driving { pivot }`, set with `Kinematics::driving(pivot)`, it
+   keeps its speed while it turns, so it drives an arc, and stands only while
+   the turn left is more than `pivot`. `Follow` slows a driving unit only as
+   its arc needs, `FollowSettings::with_turn_time` adds the ticks of a half
+   turn to `stall_ticks`, and a crowd slows a driving unit whose nose is not
+   yet clear of another unit. A unit that slows for its turns answers as it
+   did, and the nine recorded fingerprints did not change; a tenth,
+   `RECORDED_TURNING`, holds what driving units do.
+
+   The figures that follow set driving units, with a pivot of a half turn
+   where none is said, beside the same units slowing for their turns.
+
+   Lone units, three kinds of 0.5, 2 and 3.5 m in radius: no driving unit
+   stood for a tick on a U-turn or across the town of seed 1 of the tests,
+   where the slowing units stood for 372, 326 and 1,414 ticks, and they crossed
+   the town in about the same time (528,646, 299,299 and 297,988 ticks against
+   529,356, 300,409 and 298,832). Walls held them more, on 492, 465 and 592
+   ticks against 452, 442 and 300. A U-turn at speed takes them 1.84 to 1.92
+   turning radii to the side, against 0.56 to 1.54: 9.1 m for the large unit,
+   against 2.8 m. The latest arrival of the large unit from 96 starts round its
+   goal is 50 ticks over the time at top speed, against 40. With a pivot of 15
+   degrees a driving unit is slower than one that slows for its turns, by up to
+   12 per cent in a U-turn and by 6.7 to 15.5 per cent over the starts round a
+   goal. See Lone driving units, measured under Moving units.
+
+   Crowds, the five crowd runs of the `random` tests on 36 maps each: 4264
+   units arrive where 4130 did, with 1244 new routes where there were 1473
+   (4162 and 1380 with a quarter turn). But a pair was 100 mm deep, for 11
+   ticks running or not, on 868 ticks against 191 (761 with a quarter turn),
+   most of them one stuck pair in one maze. See Units that drive under Crowds.
+
+   Groups, the four group runs of the `random` tests on 36 maps each: 3401
+   units arrive in groups where 3200 did, with 1364 new routes where there were
+   1793 (3263 and 1655 with a quarter turn). Settled units are less exact: on
+   open ground with no new routes, 60 of 90 members of the groups that arrive
+   whole are within 200 mm of a spot 100 ticks later (38 of 60 with a quarter
+   turn), against 41 of 50. In 68 runs of two groups that cross, every unit
+   ends on its own spot in 9 (12 with a quarter turn), against 15. In the gap
+   scene of the `groups` tests the group is done by tick 191, against 149. With
+   a quarter turn, on 12 maps a run, 4 pairs were 100 mm deep, against none.
+   See Groups of units that drive under Groups.
+
+   Towns, the order of Big groups under Limits on the towns of seeds 1, 2 and
+   3: with new routes 59, 60 and 60 of the 60 units arrive where 57, 58 and 57
+   did, with 45, 46 and 10 new routes where there were 78, 74 and 65. With no
+   new routes 37, 43 and 52 arrive where 38, 33 and 48 did, but the driving
+   units overlap more: 113 pairs 100 mm deep over the three towns against 66
+   (82 with a quarter turn). With new routes, a quarter turn leaves 210 pairs
+   100 mm deep against 167. See Groups of units that drive under Groups.
+
+   Speed: a unit that slows for its turns takes the time it took. The crowd
+   lines of the timing example, and its line of a thousand followers, are
+   within 3 per cent of what they were, with the same arrivals, new routes and
+   allocations. A tick of a thousand driving followers takes about 0.02 ms
+   longer than one of slowing ones, about 6 per cent, and a tick of the two
+   armies of 250, driving, about 0.03 ms longer, about 3 per cent (five runs of
+   each line, at a load of 5 to 14: see Tests).
+
+   What stays a limit: a driving unit swings wide where it turns about and is
+   held by walls more; there is no fixed least turning radius, reverse gear,
+   turn acceleration or arrival heading; a kind whose turning radius is many
+   times its own radius is not served; driving units settle less exactly, and
+   overlap more in a town with no new routes; a pivot of 15 degrees is slower
+   than slowing for turns; and a unit of either way of turning can be held on
+   the tip of a wedge of ground. See Driving units and A unit can be held on
+   the tip of a wedge of ground under Limits.
+10. **Later.** Heights for generated meshes; slopes that slow a unit or lengthen
+    a route; a fixed least turning radius and a reverse gear; an approach to a
+    spot that brakes for the turn ahead, so that a driving unit does not pass
+    its spot and come round; freeing a unit that is held on the tip of a wedge
+    of ground; an arrival heading; turn acceleration; routes planned for a
+    turning circle; provably shortest routes; links along part of an edge;
+    tiles, streaming and serialisation; jump and point-to-point links;
+    generation from arbitrary 3D geometry; flying and swimming volumes; debug
+    tooling; ORCA as a second avoider; formations that hold a shape on the way;
+    flow fields for very large groups; saving a crowd to bytes.
 
 ## Tests
 
