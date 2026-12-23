@@ -20,6 +20,13 @@
 //! which way a route goes and nothing else: how a unit moves, and whether its
 //! route is found cut, do not read it.
 //!
+//! A unit that drives through its turns (see [`Turning::Driving`]) keeps its
+//! speed while it turns, so it is slowed only as much as the arc it drives
+//! needs. It takes a corner at a speed whose arc stays by the corner, and it is
+//! no faster than lets it reach the point it heads for on the circle it turns
+//! in. Near its goal it slows for a turn as other units do, so that it does not
+//! circle the goal. [`want`](Follow::want) gives the three rules.
+//!
 //! Where one surface passes over another, a route that has heights (see
 //! [`Path::heights`]) is followed by level. A point of the route is seen,
 //! passed or arrived at only on its own level: a straight walk to it that
@@ -52,11 +59,15 @@ use crate::angle::Angle;
 use crate::cut::{self, Levels};
 use crate::geom::{Coord, Point, dist};
 use crate::mesh::{Location, NavMesh};
-use crate::motion::{Kinematics, Mover, Velocity};
+use crate::motion::{Kinematics, Mover, Turning, Velocity};
 use crate::path::{Path, same_level};
 
 /// The most corners a sight check skips at once.
 const MOST_SKIPPED: usize = 4;
+
+/// 2^32 / (2 pi), rounded: the radius of a turn of `turn` a tick at a speed of
+/// one unit a tick is this over `turn`.
+const TURN_RADIUS: u128 = 683_565_276;
 
 /// What a route follower reaches for, and what it puts up with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +110,23 @@ pub struct FollowSettings {
     /// the goal that lies on it. A gap as great as the height between two
     /// surfaces that pass over each other takes them for one level.
     pub level_gap: Coord,
+}
+
+impl FollowSettings {
+    /// These settings with the time of a half turn added to `stall_ticks`, for
+    /// a unit of these limits: a half turn over `limits.turn`, in ticks, rounded
+    /// up. Nothing is added for a unit whose `turn` is 0.
+    ///
+    /// A unit that turns about gets no nearer its goal while it turns. With
+    /// `stall_ticks` alone a unit that turns slowly can so be reported
+    /// [`Stalled`](Status::Stalled) though nothing is in its way.
+    pub fn with_turn_time(mut self, limits: &Kinematics) -> Self {
+        if limits.turn.0 > 0 {
+            let half_turn = Angle::HALF.0.div_ceil(limits.turn.0);
+            self.stall_ticks = self.stall_ticks.saturating_add(half_turn);
+        }
+        self
+    }
 }
 
 impl Default for FollowSettings {
@@ -156,10 +184,10 @@ pub struct Follow {
     since: usize,
     /// The length of the route from each point to the end, in millimetres.
     to_go: Vec<i64>,
-    /// For each point, the share of top speed, out of `Angle::UNIT`, that a
-    /// unit can have as it turns the corner there: the cosine of the turn,
-    /// and nothing for a quarter turn or more.
-    pace: Vec<u32>,
+    /// For each point, the cosine of the turn the route makes there, out of
+    /// `Angle::UNIT`, and so negative for more than a quarter turn. `UNIT` at
+    /// the ends of the route and wherever it makes no turn.
+    cosine: Vec<i32>,
     /// The least distance left to go so far, along the route.
     best: i64,
     /// Ticks since the distance left last fell by `stall_progress`, not
@@ -235,13 +263,13 @@ impl Follow {
                 i64::from(to.y) - i64::from(from.y),
             )
         };
-        let mut pace = vec![Angle::UNIT as u32; points.len()];
+        let mut cosine = vec![Angle::UNIT as i32; points.len()];
         for i in 1..points.len().saturating_sub(1) {
             if let (Some(coming), Some(going)) = (
                 heading(points[i - 1], points[i]),
                 heading(points[i], points[i + 1]),
             ) {
-                pace[i] = (going - coming).unit().0.max(0) as u32;
+                cosine[i] = (going - coming).unit().0;
             }
         }
         Self {
@@ -250,7 +278,7 @@ impl Follow {
             next: 1,
             since: 0,
             to_go,
-            pace,
+            cosine,
             best: i64::MAX,
             idle: 0,
             waited: 0,
@@ -270,9 +298,26 @@ impl Follow {
     /// The velocity the route asks for now: toward the next point, at top
     /// speed, or slower where the unit could not stop on the goal by braking
     /// from there, or slow enough for the next corner by braking from there,
-    /// and on the last leg never more than the distance left in a tick. A
-    /// corner allows top speed times the cosine of its turn: none for a
-    /// quarter turn or more. Zero unless [`Moving`](Status::Moving).
+    /// and on the last leg never more than the distance left in a tick. Zero
+    /// unless [`Moving`](Status::Moving).
+    ///
+    /// For a unit that slows for its turns ([`Turning::Slowing`]) a corner
+    /// allows top speed times the cosine of its turn: none for a quarter turn
+    /// or more.
+    ///
+    /// For a unit that drives through them ([`Turning::Driving`]):
+    ///
+    /// - A corner allows the speed whose arc, for the angle of the corner,
+    ///   stays within the unit's radius of the corner, and no more than top
+    ///   speed.
+    /// - It is no faster than lets it reach the point it heads for on the
+    ///   circle it turns in. A point more than a quarter turn off its heading
+    ///   counts as one a quarter turn off.
+    /// - When it steers for the goal and is nearer to it than the radius of
+    ///   the circle it turns in at top speed, the rule above does not apply.
+    ///   It is slowed for the turn that is left after this tick's turn, as a
+    ///   unit that slows for its turns is: its speed times the cosine of that
+    ///   turn, but no less than 1 mm a tick, so that it goes on turning.
     ///
     /// A unit that is near its leg of the route heads for the point on it a
     /// little ahead of where the unit is, or for the next point if that is
@@ -301,6 +346,19 @@ impl Follow {
         if self.next + 1 == self.points.len() {
             speed = speed.min(ahead);
         }
+        if let Turning::Driving { .. } = limits.turning {
+            if self.next + 1 == self.points.len() && ahead < turning_radius(limits) {
+                // The end of the way. `speed` is no more than top speed, so
+                // it fits.
+                let after = mover.heading.turn_toward(heading, limits.turn);
+                speed = u128::from(slowed_for_turn(speed as u32, heading - after));
+            } else {
+                // The differences are below 2^42, so the squares fit.
+                let (ex, ey) = (i128::from(aim_x - x), i128::from(aim_y - y));
+                let aimed = (ex * ex + ey * ey).unsigned_abs().isqrt();
+                speed = speed.min(turn_cap(limits, mover.heading, heading, aimed));
+            }
+        }
         if limits.brake > 0 {
             // The unit must be able to stop on the goal, however many
             // corners are still before it: the route to go is at most
@@ -309,12 +367,36 @@ impl Follow {
             speed = speed.min(braking_speed(limits.brake, left, 0));
             // And to turn the next corner at the pace it allows.
             if self.next + 1 < self.points.len() {
-                let pace = (u128::from(limits.top_speed) * u128::from(self.pace[self.next]))
-                    >> Angle::UNIT.ilog2();
+                let pace = match limits.turning {
+                    Turning::Slowing => {
+                        let share = self.cosine[self.next].max(0) as u32;
+                        (u128::from(limits.top_speed) * u128::from(share)) >> Angle::UNIT.ilog2()
+                    }
+                    Turning::Driving { .. } => self.driving_pace(limits, self.next),
+                };
                 speed = speed.min(braking_speed(limits.brake, ahead, pace));
             }
         }
         Velocity::of(heading, speed as u32)
+    }
+
+    /// The speed, in micrometres a tick, at which a unit that drives through
+    /// its turns takes the corner at the point `corner`: the speed whose arc,
+    /// for the angle of the corner, stays within the unit's radius of the
+    /// corner, and no more than top speed.
+    fn driving_pace(&self, limits: &Kinematics, corner: usize) -> u128 {
+        let top = u128::from(limits.top_speed);
+        // One less the cosine of the corner's angle, out of `Angle::UNIT`.
+        let spread = Angle::UNIT - i64::from(self.cosine[corner]);
+        if spread <= 0 {
+            return top;
+        }
+        // An arc of radius `r` through an angle swings `r` times `spread` out,
+        // and a unit that turns `turn` a tick drives it at `turn` times `r`.
+        // Below 2^32 * 2^41 * 2^30, so it fits.
+        let room = u128::from(limits.radius.max(0).unsigned_abs()) * 1000;
+        (u128::from(limits.turn.0) * room * Angle::UNIT as u128 / (TURN_RADIUS * spread as u128))
+            .min(top)
     }
 
     /// How far the unit has to go along the route, in millimetres, rounded
@@ -343,9 +425,6 @@ impl Follow {
     /// the unit turns in at top speed if that is more, so that a unit that
     /// turns slowly does not swing back and forth across the leg.
     fn aim(&self, here: (i64, i64), target: Point, limits: &Kinematics) -> (i64, i64) {
-        // 2^32 / (2 pi), rounded: the radius of a turn of `turn` a tick at a
-        // speed of one unit a tick is this over `turn`.
-        const TURN_RADIUS: u128 = 683_565_276;
         let end = (i64::from(target.x) * 1000, i64::from(target.y) * 1000);
         let start = self.points[self.next - 1];
         let (ax, ay) = (i128::from(start.x) * 1000, i128::from(start.y) * 1000);
@@ -355,12 +434,8 @@ impl Follow {
             .unsigned_abs()
             .isqrt() as i128;
         let top = u128::from(limits.top_speed);
-        let radius = match u128::from(limits.turn.0) {
-            0 => 0,
-            turn => top * TURN_RADIUS / turn,
-        };
         // Below 2^32 * 2^30, so it fits.
-        let lookahead = (4 * top).max(radius) as i128;
+        let lookahead = (4 * top).max(turning_radius(limits)) as i128;
         if length == 0 || lookahead == 0 {
             return end;
         }
@@ -797,11 +872,54 @@ fn apart(here: (i64, i64), to: Point) -> i128 {
     dx * dx + dy * dy
 }
 
+/// The radius, in micrometres, of the circle a unit turns in at top speed, or
+/// 0 if it cannot turn. No more than 2^62.
+fn turning_radius(limits: &Kinematics) -> u128 {
+    match u128::from(limits.turn.0) {
+        0 => 0,
+        turn => u128::from(limits.top_speed) * TURN_RADIUS / turn,
+    }
+}
+
+/// The most speed, in micrometres a tick, at which a unit facing `heading`
+/// that turns `limits.turn` a tick can reach a point `distance` micrometres
+/// away in the direction `direction`, rather than circle it.
+///
+/// The circle that touches the heading and passes through the point has the
+/// radius `distance / (2 sin e)`, with `e` the angle between heading and
+/// direction, and the circle the unit turns in at speed `v` has the radius `v`
+/// over its turn. `e` is taken as no more than a quarter turn. No cap
+/// (`u128::MAX`) if the point is dead ahead.
+fn turn_cap(limits: &Kinematics, heading: Angle, direction: Angle, distance: u128) -> u128 {
+    // At most a half turn, so it fits.
+    let off = heading.between(direction).unsigned_abs() as u32;
+    let sin = Angle(off.min(Angle::QUARTER.0)).unit().1;
+    if sin <= 0 {
+        return u128::MAX;
+    }
+    // Distances are below 2^43 um, the turn is below 2^32 and UNIT is 2^30, so
+    // the product is below 2^105.
+    distance * u128::from(limits.turn.0) * Angle::UNIT as u128 / (TURN_RADIUS * 2 * sin as u128)
+}
+
+/// The speed of a unit that slows for the turn it has `left`: `speed` times the
+/// cosine of that turn, and nothing for a quarter turn or more, but never less
+/// than 1 mm a tick, or than `speed` where that is less, so that a [`Mover`]
+/// still has a direction to turn to.
+pub(crate) fn slowed_for_turn(speed: u32, left: Angle) -> u32 {
+    let facing = i64::from(left.unit().0).max(0) as u64;
+    // No more than `speed`, so it fits.
+    (((u64::from(speed) * facing) >> 30) as u32).max(speed.min(1000))
+}
+
 /// What a unit asks for, in a straight line to `target` where it means to
 /// stop: the velocity, which is at top speed, or less where it could not stop
 /// on the point by braking, or more than the distance left in a tick; and how
 /// far there is to go, in millimetres, rounded up and no more than
 /// `u32::MAX`. The velocity is zero if the unit is on the point.
+///
+/// A unit that drives through its turns is also no faster than lets it reach
+/// the point on the circle it turns in (see [`Follow::want`]).
 pub(crate) fn toward(mover: &Mover, limits: &Kinematics, target: Point) -> (Velocity, u32) {
     let (x, y) = mover.exact();
     // The differences are below 2^42, so the squares fit.
@@ -817,6 +935,9 @@ pub(crate) fn toward(mover: &Mover, limits: &Kinematics, target: Point) -> (Velo
         return (Velocity::ZERO, left);
     };
     let mut speed = u128::from(limits.top_speed).min(ahead);
+    if let Turning::Driving { .. } = limits.turning {
+        speed = speed.min(turn_cap(limits, mover.heading, heading, ahead));
+    }
     if limits.brake > 0 {
         speed = speed.min(braking_speed(limits.brake, ahead, 0));
     }
