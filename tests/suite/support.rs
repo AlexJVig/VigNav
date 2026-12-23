@@ -1523,6 +1523,8 @@ struct BlockCell {
 /// ground and the cells beside each ramp cleared.
 pub struct BlockMap {
     pub mesh: NavMesh,
+    /// Where the corner of the grid, the bottom-left corner of cell `(0, 0)`, is.
+    pub origin: Point,
     ground: Vec<Option<PolyId>>,
     deck: Vec<Option<PolyId>>,
     ramp: Vec<Option<PolyId>>,
@@ -1547,12 +1549,20 @@ impl BlockMap {
     /// How many places one deck may try before the layout is given up.
     const PLACES: usize = 40;
 
-    /// The map of a seed. A layout that breaks a rule is drawn again from the
-    /// generator, a bounded number of times.
+    /// The map of a seed, with the corner of its grid at the origin. A layout
+    /// that breaks a rule is drawn again from the generator, a bounded number
+    /// of times.
     pub fn new(seed: u64) -> Self {
+        Self::at(seed, p(0, 0))
+    }
+
+    /// The map of a seed with the corner of its grid at `origin`: the map of
+    /// [`BlockMap::new`], moved by whole millimetres. The layout does not depend
+    /// on `origin`.
+    pub fn at(seed: u64, origin: Point) -> Self {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         for _ in 0..Self::DRAWS {
-            if let Some(map) = Self::draw(&mut rng) {
+            if let Some(map) = Self::draw(&mut rng, origin) {
                 return map;
             }
         }
@@ -1560,7 +1570,7 @@ impl BlockMap {
     }
 
     /// One try at a layout. `None` if a rule is broken.
-    fn draw(rng: &mut Rng) -> Option<Self> {
+    fn draw(rng: &mut Rng, origin: Point) -> Option<Self> {
         let mut cells = vec![BlockCell::default(); Self::COLS * Self::ROWS];
         for cell in &mut cells {
             cell.ground = rng.below(100) < 85;
@@ -1568,7 +1578,7 @@ impl BlockMap {
         for _ in 0..2 + rng.below(2) {
             Self::lay_deck(rng, &mut cells)?;
         }
-        Self::build(&cells)
+        Self::build(&cells, origin)
     }
 
     fn index(col: usize, row: usize) -> usize {
@@ -1658,7 +1668,7 @@ impl BlockMap {
     /// has no ground below it or no deck above it, a ramp with ground, a deck
     /// or a ramp in a cell beside it, a deck that cannot be reached from the
     /// ground, or no cell with both storeys.
-    fn build(cells: &[BlockCell]) -> Option<Self> {
+    fn build(cells: &[BlockCell], origin: Point) -> Option<Self> {
         let mut vertices = Vec::new();
         let mut heights = Vec::new();
         let mut polygons: Vec<[u32; 4]> = Vec::new();
@@ -1666,8 +1676,8 @@ impl BlockMap {
             let first = vertices.len() as u32;
             for ((dx, dy), height) in [(0, 0), (1, 0), (1, 1), (0, 1)].into_iter().zip(corners) {
                 let (x, y) = (
-                    (col + dx) as i32 * Self::CELL,
-                    (row + dy) as i32 * Self::CELL,
+                    origin.x + (col + dx) as i32 * Self::CELL,
+                    origin.y + (row + dy) as i32 * Self::CELL,
                 );
                 vertices.push(p(x, y));
                 heights.push(height);
@@ -1742,6 +1752,7 @@ impl BlockMap {
         });
         (both && landed && reached).then_some(Self {
             mesh,
+            origin,
             ground,
             deck,
             ramp,
@@ -1807,7 +1818,10 @@ impl BlockMap {
             for col in 0..Self::COLS {
                 // The cell to the east, and the one to the north, with the
                 // two ends of the edge they share.
-                let (x, y) = (col as i32 * Self::CELL, row as i32 * Self::CELL);
+                let (x, y) = (
+                    self.origin.x + col as i32 * Self::CELL,
+                    self.origin.y + row as i32 * Self::CELL,
+                );
                 let across = [
                     (col + 1 < Self::COLS).then(|| {
                         (
@@ -1857,6 +1871,6 @@ impl BlockMap {
     /// The centre of a cell.
     pub fn centre(&self, col: usize, row: usize) -> Point {
         let middle = |cell: usize| cell as i32 * Self::CELL + Self::CELL / 2;
-        p(middle(col), middle(row))
+        p(self.origin.x + middle(col), self.origin.y + middle(row))
     }
 }
