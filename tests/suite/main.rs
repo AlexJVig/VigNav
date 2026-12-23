@@ -16,6 +16,7 @@ mod build;
 mod corners;
 mod cost_following;
 mod costs;
+mod crowd_levels;
 mod determinism;
 mod following;
 mod generation;

@@ -441,11 +441,52 @@ fn on_walk(a: Point, b: Point, p: Point) -> bool {
 /// member is sent to the start of the route for standing on dear ground, which
 /// would crowd the members onto one point. With no cost area on the mesh the
 /// own-route case never comes up.
-pub(crate) fn member_route(mesh: &NavMesh, at: Location, route: &Path, spot: Point) -> Follow {
+///
+/// A route that has heights (see [`Path::heights`]), on a mesh that has heights,
+/// gives a member that keeps its level, made with [`Follow::through_at`]: the
+/// member's own place at the height of the ground it stands on, the points of
+/// the route at the route's heights, and the spot at the height of the ground of
+/// the spot's polygon (at the height of the route's last point if the spot's
+/// polygon is not one of this mesh's). A route of its own to the start or to the
+/// second point brings its own heights. The two sights above go to the level of
+/// the point they look at, with `gap` as the level gap (see
+/// [`FollowSettings::level_gap`](crate::FollowSettings::level_gap)): a member on
+/// the plaza does not take the platform over it to be the second point in
+/// sight. A route with no heights, or a mesh with none, gives the member of
+/// before, judged by the plan, and nothing here reads a height.
+pub(crate) fn member_route(
+    mesh: &NavMesh,
+    at: Location,
+    route: &Path,
+    spot: Location,
+    gap: Coord,
+) -> Follow {
+    // A height for each point of the route, a mesh that has heights, and a
+    // member that is on one of its polygons.
+    let levels = mesh.has_heights()
+        && !route.heights.is_empty()
+        && route.heights.len() == route.points.len()
+        && at.poly.index() < mesh.polygon_count();
     let mut points = vec![at.point];
-    let ahead = route.points.get(1).or(route.points.first());
-    if let Some(&ahead) = ahead {
-        match mesh.line_of_sight(at, ahead) {
+    let mut heights = if levels {
+        vec![mesh.height_at(at)]
+    } else {
+        Vec::new()
+    };
+    // The second point of the route, or its only one.
+    let index = usize::from(route.points.len() > 1);
+    if let Some(&ahead) = route.points.get(index) {
+        // The level of `ahead`, for the sights that go to it.
+        let level = levels.then(|| route.heights[index]);
+        let sight = match level {
+            Some(height) => mesh.line_of_sight_at(at, ahead, height, gap),
+            None => mesh.line_of_sight(at, ahead),
+        };
+        let no_dearer = || match level {
+            Some(height) => mesh.sight_no_dearer_at(at, ahead, height, gap),
+            None => mesh.sight_no_dearer(at, ahead),
+        };
+        match sight {
             None => {
                 let start = route.points[0];
                 // The route's first polygon is a polygon of the mesh it was
@@ -462,38 +503,72 @@ pub(crate) fn member_route(mesh: &NavMesh, at: Location, route: &Path, spot: Poi
                     .or_else(|| mesh.nearest(start, CONVEX_SLACK as Coord));
                 if let Some(path) = there.and_then(|there| mesh.find_path_between(at, there)) {
                     points = path.points;
+                    if levels {
+                        heights = path.heights;
+                    }
                 }
             }
             // The way is clear, and the second point is where the sight
             // arrives, but the way steps up onto ground that costs more than
             // the ground it leaves.
-            Some(there) if mesh.sight_no_dearer(at, ahead).is_none() => {
+            Some(there) if no_dearer().is_none() => {
                 if let Some(path) = mesh.find_path_between(at, there) {
                     points = path.points;
+                    if levels {
+                        heights = path.heights;
+                    }
                 }
             }
             Some(_) => {}
         }
-        let rest = if route.points.len() > 1 {
-            &route.points[1..]
-        } else {
-            &route.points[..]
-        };
-        points.extend_from_slice(rest);
+        // The route's points after the first, or its only point.
+        points.extend_from_slice(&route.points[index..]);
+        if levels {
+            heights.extend_from_slice(&route.heights[index..]);
+        }
     }
-    points.push(spot);
-    points.dedup();
-    Follow::through(points)
+    points.push(spot.point);
+    if !levels {
+        points.dedup();
+        return Follow::through(points);
+    }
+    heights.push(if spot.poly.index() < mesh.polygon_count() {
+        mesh.height_at(spot)
+    } else {
+        route.heights[route.heights.len() - 1]
+    });
+    // A place is a point and a height: two in a row that are at one point on
+    // another level are two places.
+    let (mut kept_points, mut kept_heights) = (Vec::new(), Vec::new());
+    for (&point, &height) in points.iter().zip(&heights) {
+        if kept_points.last() != Some(&point) || kept_heights.last() != Some(&height) {
+            kept_points.push(point);
+            kept_heights.push(height);
+        }
+    }
+    Follow::through_at(kept_points, kept_heights)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::follow::FollowSettings;
     use crate::live::ObstacleKind;
     use crate::mesh::PolyId;
 
     fn p(x: Coord, y: Coord) -> Point {
         Point::new(x, y)
+    }
+
+    /// [`super::member_route`] for a spot given as a point, with the default
+    /// level gap: every mesh here has no heights, so the polygon of the spot is
+    /// not read.
+    fn member_route(mesh: &NavMesh, at: Location, route: &Path, spot: Point) -> Follow {
+        let spot = Location {
+            poly: PolyId(0),
+            point: spot,
+        };
+        super::member_route(mesh, at, route, spot, FollowSettings::default().level_gap)
     }
 
     /// A 100 m square of ground in one polygon, with a 10 m square in the middle
@@ -868,5 +943,95 @@ mod tests {
         // Collinear and overlapping, the walks going opposite ways: a swap
         // gives two short walks for two long ones.
         assert!(swapping_is_shorter(p(0, 0), p(10, 0), p(8, 0), p(2, 0)));
+    }
+
+    /// A member's route on a mesh with heights, from the plaza of the platform
+    /// scene to spots at its top, and the same where there are none.
+    mod with_heights {
+        use super::super::member_route;
+        use super::p;
+        use crate::follow::{Follow, FollowSettings};
+        use crate::mesh::{Location, PolyId};
+        use crate::motion::tests::platform;
+
+        fn on(poly: u32, x: i32, y: i32) -> Location {
+            Location {
+                poly: PolyId(poly),
+                point: p(x, y),
+            }
+        }
+
+        fn follow_to(spot: Location, with_heights: bool) -> Follow {
+            let mesh = platform(true);
+            let from = on(1, 35_000, 2_000);
+            let route = mesh.find_path_between(from, on(5, 30_000, 10_000)).unwrap();
+            assert_eq!(route.heights, [0, 0, 0, 6_000]);
+            let route = if with_heights {
+                route
+            } else {
+                crate::path::Path {
+                    heights: Vec::new(),
+                    ..route
+                }
+            };
+            let gap = FollowSettings::default().level_gap;
+            let at = on(1, 33_000, 3_000);
+            member_route(&mesh, at, &route, spot, gap)
+        }
+
+        #[test]
+        fn a_member_keeps_the_heights_of_the_ground_it_walks_over() {
+            // The member stands on the plaza, sees the route's second point,
+            // and walks the route's points after the first and then its spot,
+            // on the platform.
+            let spot = on(5, 31_000, 10_000);
+            let follow = follow_to(spot, true);
+            assert_eq!(
+                follow.points(),
+                [
+                    p(33_000, 3_000),
+                    p(10_000, 8_000),
+                    p(10_000, 9_000),
+                    p(30_000, 10_000),
+                    p(31_000, 10_000)
+                ]
+            );
+            assert_eq!(follow.heights(), [0, 0, 0, 6_000, 6_000]);
+        }
+
+        #[test]
+        fn a_spot_under_the_goal_is_a_place_of_its_own() {
+            // The spot is on the plaza under the goal: the same point, 6 m
+            // lower. The two places are two places in a row, and both stay.
+            let spot = on(3, 30_000, 10_000);
+            let follow = follow_to(spot, true);
+            let n = follow.points().len();
+            assert_eq!(follow.points()[n - 2..], [p(30_000, 10_000); 2]);
+            assert_eq!(follow.heights()[n - 2..], [6_000, 0]);
+        }
+
+        #[test]
+        fn a_spot_on_a_polygon_the_mesh_does_not_have_takes_the_last_height_of_the_route() {
+            let spot = on(99, 31_000, 10_000);
+            let follow = follow_to(spot, true);
+            assert_eq!(follow.heights().last(), Some(&6_000));
+        }
+
+        #[test]
+        fn a_route_with_no_heights_gives_a_member_that_goes_by_the_plan() {
+            let spot = on(3, 30_000, 10_000);
+            let follow = follow_to(spot, false);
+            assert!(follow.heights().is_empty());
+            // The goal and the spot are one point, and one place.
+            assert_eq!(follow.points().last(), Some(&p(30_000, 10_000)));
+            assert_eq!(
+                follow
+                    .points()
+                    .iter()
+                    .filter(|&&q| q == p(30_000, 10_000))
+                    .count(),
+                1
+            );
+        }
     }
 }

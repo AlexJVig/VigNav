@@ -213,7 +213,12 @@
 //! [`NavMesh::nearest_reachable_at`], and they follow the centre's surface.
 //! A route on such a mesh records the height of each of its points
 //! ([`Path::heights`]), and a [`Follow`] made from it sees, passes and arrives
-//! at a point only on that point's level ([`FollowSettings::level_gap`]). An
+//! at a point only on that point's level ([`FollowSettings::level_gap`]). A
+//! [`Crowd`] on such a mesh keeps the levels apart too: units on another level
+//! are not neighbours, are not pushed and do not keep a unit waiting, a unit
+//! gets the walls of its own level, a home holds on its level, and a member of
+//! a group arrives on the level of its spot (see [Levels](crate::crowd#levels)
+//! in the crowd docs). An
 //! obstacle laid with [`NavMesh::add_obstacle_between`] cuts only the surfaces
 //! whose ground under it is in the range of heights given; one laid with
 //! [`NavMesh::add_obstacle`] cuts every surface it lies over.

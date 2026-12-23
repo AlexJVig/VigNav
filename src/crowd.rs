@@ -38,21 +38,27 @@
 //!    route and the route is [`Moving`](Status::Moving), or it is going home.
 //!    If [`wait_ticks`](CrowdSettings::wait_ticks) is above 0, also where the
 //!    route of each unit that is on its way steers it, as a vector from the
-//!    unit to its next corner.
+//!    unit to its next corner. On a mesh with heights, a unit is at home only on
+//!    the level of its home, and sees home only by a walk that arrives on that
+//!    level, and the snapshot has the height of the ground under each unit (see
+//!    [Levels](#levels)).
 //! 2. **Neighbours.** The units are put in a grid of cells as wide as the
 //!    reach by counting sort. Each unit on its way looks in the nine cells
 //!    round it for units within `reach` of it, sorted by distance and then id,
 //!    and keeps the nearest `max_neighbours`. A unit that is not on its way
 //!    looks too if one that is came within reach of it, and otherwise stands
 //!    still. (A unit that waits to go home counts the ticks that no unit on
-//!    its way has been near it, in the same grid.)
+//!    its way has been near it, in the same grid.) A unit on another level is
+//!    not a neighbour, and a unit on its way on another level is not traffic
+//!    for a unit that waits to go home (see [Levels](#levels)).
 //! 3. **Walls.** A unit's walls are fetched again if it has moved more than a
 //!    quarter of `wall_reach` since it last fetched them (a little more for
 //!    some units, by id, so that units that set out together do not all
 //!    fetch on one tick), every `wall_refresh`
 //!    ticks (offset by its id, so that units do not all do it on the same
 //!    tick), after [`obstacles_changed`](Crowd::obstacles_changed) and after
-//!    [`place`](Crowd::place).
+//!    [`place`](Crowd::place). On a mesh with heights, the walls are those on
+//!    the unit's level (see [Levels](#levels)).
 //! 4. **Choose.** A unit on a [`Moving`](Status::Moving) route asks its route
 //!    what it wants and how far it has to go (a unit going home, to be
 //!    stopped on its home in a straight line), and then
@@ -67,7 +73,8 @@
 //!    that two units that each wait for the other do not wait for ever. If
 //!    `wait_ticks` is above 0, a unit on its way also decides, from the
 //!    snapshot and the neighbours it has just looked at, whether a unit ahead
-//!    that is on its way holds it up (see [Waiting](#waiting)).
+//!    that is on its way holds it up (see [Waiting](#waiting)). A unit on another
+//!    level holds no unit up, as it is no neighbour.
 //! 5. **Step.** Each unit takes a [`Mover::step`] toward the velocity it
 //!    chose.
 //! 6. **Separation.** Every pair of units whose centres are now closer than
@@ -76,7 +83,9 @@
 //!    by weight as in avoidance: the lighter unit moves more. Pushes are
 //!    summed in whole micrometres and each unit is moved once, by
 //!    [`Mover::push`], so the order of the pairs does not matter. Centres
-//!    that coincide are pushed along x, the lower id toward -x.
+//!    that coincide are pushed along x, the lower id toward -x. On a mesh with
+//!    heights, units on different levels are not pushed (see
+//!    [Levels](#levels)).
 //! 7. **Update.** Each unit's route looks at where it got to. Events come out
 //!    in id order, and for each unit in the order things happened:
 //!    [`Event::Corner`] for every corner passed (those skipped count), then
@@ -311,6 +320,74 @@
 //! one with new routes arrive where 474 do), and a larger one, units left
 //! further off. `Coord::MAX` turns going home off.
 //!
+//! # Levels
+//!
+//! Where one surface passes over another, a deck over a road, the plan has two
+//! places at one point, and units at that point can be 20 m apart. On a mesh
+//! with heights a crowd keeps the two apart.
+//!
+//! Two places are on *different levels* when their heights differ by more than
+//! `follow.level_gap` plus their distance on the plan. That is the rule of
+//! [`FollowSettings::level_gap`], which a [`Follow`] keeps for a route that has
+//! heights, and `follow.level_gap` of [`CrowdSettings`] (2 m, and 0 if it is
+//! negative) is the one number the crowd has for levels: it is not scaled by
+//! [`CrowdSettings::for_radius`]. The height of a unit is the height of the
+//! ground under it, [`height_at`](NavMesh::height_at) its place. Only places on
+//! a mesh with heights are told apart. A unit on a mesh with no heights is on
+//! the same level as every unit, so a crowd on meshes with none does what it did
+//! before there were heights, bit for bit. A mesh whose heights are all 0 has
+//! one level.
+//!
+//! - **Neighbours.** A unit on another level is not a neighbour: it is not
+//!   steered round, does not use up one of the `max_neighbours`, does not make
+//!   a unit at rest give way, and does not hold a unit up (see
+//!   [Waiting](#waiting)).
+//! - **Quiet.** A unit on its way on another level is not traffic for a unit
+//!   that waits to go home, so a unit under a deck is not kept waiting by the
+//!   units that cross the deck.
+//! - **Pushes.** Units on different levels are not pushed apart, if they
+//!   overlap on the plan. The heights are read afresh in step 6, from the
+//!   places the units have moved to, and only for pairs that overlap.
+//! - **Walls.** A unit is given the walls on its level only. Each stretch of
+//!   wall is judged at its point nearest the unit on the plan: the height of
+//!   the wall there is the height of the ground of the polygon that the wall
+//!   bounds, and the wall is on the unit's level if the unit and that point
+//!   are, by the rule above, with their distance on the plan. So the sides of a
+//!   ramp are not walls of the plaza under it, and the walls of a platform are
+//!   not walls of the ground under the platform. A list is judged at the level
+//!   the unit had when it fetched it (see step 3 for when that is).
+//!   [`NavMesh::walls_near`] and [`NavMesh::walls_near_into`] judge by the plan,
+//!   as they did: a game that steers by them itself has to leave out the walls
+//!   of another level too.
+//! - **Homes.** A home is a point, and a point on a mesh with heights is on
+//!   more than one surface where one passes over another, so a home keeps the
+//!   height of the ground it was set on: where the unit was added or
+//!   [placed](Crowd::place), the last height of the route it arrived at, or
+//!   the place it gave up at. A unit is *at home* if it is within `home_reach`
+//!   of its home on the plan and on the level of its home. It goes home only
+//!   by a straight walk that arrives on that level. So a unit that is under its
+//!   home, say after it was pushed off a ramp, is away from home, and with no
+//!   way up in sight it waits, and does not settle there. [`Crowd::home`] still
+//!   gives the point.
+//! - **Members of a group.** A member of a group walks the group's route as it
+//!   always did, through its own place, and the route's points after the first.
+//!   If the route has heights, so do its points, the member's own place and its
+//!   spot have the height of the ground there, and the member follows them by
+//!   level: it sees a point, passes it and arrives at it only on that point's
+//!   level, and so does not arrive on the ground under its spot, or on the deck
+//!   over it. See [`move_group`](Crowd::move_group).
+//!
+//! What it does not do. Surfaces whose heights differ by less than `level_gap`
+//! plus the distance on the plan are taken for one level: a deck 6 m over the
+//! ground is told apart from it only where the two are within 4 m on the
+//! plan (see the README for what that costs). Ground steeper than 1 in 1 can be
+//! taken for another level, as the gap is a height and a ramp rises a height
+//! over a short run. A unit has no height of its own, only the ground under it:
+//! headroom is for the mesh's maker. Swapping homes and swapping spots choose
+//! mates by their distance on the plan, so mates on different levels can swap
+//! across them. A game that wants units to take no notice of heights sets
+//! `follow.level_gap` as high as the greatest height of its map.
+//!
 //! # What stays the game's
 //!
 //! - **Planning.** A crowd never plans a route. On [`Event::NeedsRoute`] and
@@ -324,7 +401,9 @@
 //! - **Crushing and passing through.** Units never pass through each other
 //!   here. A game where a tank crushes infantry, or friends pass through
 //!   each other, moves those units itself, or leaves them out of the crowd.
-//! - **Aircraft and heights.** A unit walks on one mesh, on one surface.
+//! - **Aircraft and heights.** A unit walks on one mesh, on one surface: it
+//!   has no height of its own, and is on the ground the mesh has under it (see
+//!   [Levels](#levels)).
 //! - **Holding a place.** A unit at rest gives way, as a unit that is on its
 //!   way does, and goes back to its home when it is quiet (see [Going
 //!   home](#going-home)). A game that wants a unit to hold its place gives it
@@ -344,9 +423,9 @@ use crate::avoid::{self, AvoidSettings, Neighbour, Wish};
 use crate::follow::{self, Follow, FollowSettings, Status};
 use crate::geom::{Coord, Point, dist_sq};
 use crate::group::{GroupId, member_route};
-use crate::mesh::{Location, NavMesh};
+use crate::mesh::{Location, NavMesh, PolyId};
 use crate::motion::{Kinematics, Mover, Velocity};
-use crate::path::Path;
+use crate::path::{Path, same_level};
 
 /// The furthest, in micrometres, that two units are looked at as neighbours.
 const MOST_REACH: i64 = 1 << 26;
@@ -382,7 +461,9 @@ pub struct AgentSpec {
 /// radius. For bigger units, start from [`CrowdSettings::for_radius`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CrowdSettings {
-    /// How routes are followed.
+    /// How routes are followed. Its [`level_gap`](FollowSettings::level_gap) is
+    /// also the crowd's one number for levels: see [Levels](crate::crowd#levels)
+    /// in the module docs.
     pub follow: FollowSettings,
     /// How units choose a velocity among others.
     pub avoid: AvoidSettings,
@@ -784,6 +865,10 @@ struct Agent {
     cap: u32,
     /// Where it goes back to when it has been pushed off, if it has a place.
     home: Option<Point>,
+    /// The height of the ground at `home`, or the polygon to read it from: it
+    /// means something only while `home` is `Some`, and is read only on a
+    /// mesh with heights.
+    home_ground: HomeGround,
     /// It is away from home, at rest, and waiting for it to be quiet.
     waiting: bool,
     /// It is walking home.
@@ -806,6 +891,19 @@ struct Agent {
     swapped: bool,
     /// What it asks for this tick, going home and getting nowhere.
     stuck: Stuck,
+}
+
+/// What is known of the height of the ground at a unit's home. A home is a
+/// point, and where one surface passes over another a point is on more than one
+/// surface, so the home keeps the height of the one it was set on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HomeGround {
+    /// Not read yet: the ground of this polygon at the home. A unit that is
+    /// added or placed has no mesh at hand to read it from, so the first tick
+    /// that needs it reads it.
+    Of(PolyId),
+    /// The height of the ground at the home, in millimetres.
+    Height(Coord),
 }
 
 /// What a unit that is going home and getting nowhere asks for.
@@ -856,6 +954,26 @@ impl Agent {
         ))
     }
 
+    /// The height of the ground at the unit's home, on a mesh with heights: read
+    /// from the polygon it was set on the first time it is asked, and kept.
+    /// `None` on a mesh with no heights, for a unit with no home, and for a home
+    /// on a polygon the mesh does not have.
+    fn home_height(&mut self, mesh: &NavMesh) -> Option<Coord> {
+        if !mesh.has_heights() {
+            return None;
+        }
+        let home = self.home?;
+        match self.home_ground {
+            HomeGround::Height(height) => Some(height),
+            HomeGround::Of(poly) => {
+                let height = (poly.index() < mesh.polygon_count())
+                    .then(|| mesh.height_in(poly.index(), home))?;
+                self.home_ground = HomeGround::Height(height);
+                Some(height)
+            }
+        }
+    }
+
     /// Step 1, for one unit: whether it is away from home and waiting for it
     /// to be quiet, and whether it is on its way home, this tick.
     ///
@@ -865,6 +983,12 @@ impl Agent {
     /// no nearer by that for `home_patience` ticks, when it asks to swap homes
     /// with a mate or take the place it is at for its home (see
     /// [`swap_homes`]), or it loses sight of home, when it waits again.
+    ///
+    /// On a mesh with heights a unit is at home only on its home's level: it
+    /// is within the reach on the plan, and its height and the height of its
+    /// home differ by no more than `follow.level_gap` plus the distance (see
+    /// [`same_level`]). It sees home only by a walk that arrives on that level.
+    /// A unit under its home, say, is away from home, and has no sight of it.
     fn decide_home(&mut self, settings: &CrowdSettings, mesh: &NavMesh) {
         self.waiting = false;
         self.swapped = false;
@@ -881,9 +1005,27 @@ impl Agent {
         );
         let apart = dx * dx + dy * dy;
         let within = |reach: Coord| apart <= (i128::from(reach) * 1000).pow(2);
+        let level = self
+            .home_height(mesh)
+            .map(|height| (height, settings.follow.level_gap));
+        // Whether the unit is at home: within `reach` of it, and on its level.
+        // The unit's own height is read only for a unit that is within reach.
+        let at_home = |unit: &Self, reach: Coord| {
+            within(reach)
+                && level.is_none_or(|(height, gap)| {
+                    height_of(mesh, unit.mover.at).is_none_or(|own| {
+                        same_level(
+                            own,
+                            height,
+                            gap,
+                            (apart.unsigned_abs().isqrt() / 1000) as i64,
+                        )
+                    })
+                })
+        };
         let arrive = settings.follow.arrive_reach;
         if self.homing {
-            if within(arrive) {
+            if at_home(self, arrive) {
                 self.homing = false;
                 self.quiet = 0;
                 return;
@@ -901,16 +1043,14 @@ impl Agent {
                 if self.band.is_some() && self.home_idle == settings.home_swap_after {
                     self.stuck = Stuck::Swap;
                 }
-                if mesh.line_of_sight(self.mover.at, home).is_none() {
+                if !sees_home(mesh, self.mover.at, home, level) {
                     self.homing = false;
                     self.waiting = true;
                 }
             }
-        } else if !within(settings.home_reach) {
+        } else if !at_home(self, settings.home_reach) {
             self.waiting = true;
-            if self.quiet >= settings.home_quiet
-                && mesh.line_of_sight(self.mover.at, home).is_some()
-            {
+            if self.quiet >= settings.home_quiet && sees_home(mesh, self.mover.at, home, level) {
                 self.homing = true;
                 self.waiting = false;
                 self.home_best = (apart.unsigned_abs().isqrt() / 1000) as i64;
@@ -920,6 +1060,43 @@ impl Agent {
             self.quiet = 0;
         }
     }
+}
+
+/// The height of the ground under a unit at `at`, on a mesh with heights; `None`
+/// on a mesh with none, and for a place on no polygon of the mesh. A unit with
+/// no height is on the same level as everything.
+fn height_of(mesh: &NavMesh, at: Location) -> Option<Coord> {
+    (mesh.has_heights() && at.poly.index() < mesh.polygon_count()).then(|| mesh.height_at(at))
+}
+
+/// Whether the unit at `at` can walk straight to `home`: on a mesh with
+/// heights, to the home's level (its height and the gap), as the sight of a
+/// follower that keeps its level does.
+fn sees_home(mesh: &NavMesh, at: Location, home: Point, level: Option<(Coord, Coord)>) -> bool {
+    match level {
+        Some((height, gap)) => mesh.line_of_sight_at(at, home, height, gap),
+        None => mesh.line_of_sight(at, home),
+    }
+    .is_some()
+}
+
+/// Whether two units are on different levels: both stand on ground that has
+/// heights, and their heights differ by more than `gap` plus their distance on
+/// the plan (see [`same_level`]). `apart_squared` is the square of the distance
+/// between them, in micrometres. It is worked out as a distance only where the
+/// heights differ by more than `gap`, so for two units on one level the test is
+/// a subtraction and a comparison, with no square root.
+fn other_level(a: Option<Coord>, b: Option<Coord>, gap: Coord, apart_squared: i128) -> bool {
+    let (Some(a), Some(b)) = (a, b) else {
+        return false;
+    };
+    !same_level(a, b, gap, 0)
+        && !same_level(
+            a,
+            b,
+            gap,
+            (apart_squared.unsigned_abs().isqrt() / 1000) as i64,
+        )
 }
 
 /// A set of units that move together: see [`Crowd::move_group`].
@@ -947,6 +1124,10 @@ struct Body {
     /// It is at rest in its place: it has a home, and is within reach of it.
     /// A unit going home goes round it, and does not push it off.
     settled: bool,
+    /// The height of the ground under it, in millimetres, if its mesh has
+    /// heights; `None` on a mesh with none, and then it is on the same level as
+    /// every unit.
+    height: Option<Coord>,
     /// If it is on its way, where its route steers it, as a vector in
     /// micrometres from where it is: what a unit held up by it reads to tell
     /// that it goes the same way. `None` for a unit that is not on its way, and
@@ -1144,6 +1325,7 @@ impl Crowd {
             spot: None,
             cap: u32::MAX,
             home: Some(at.point),
+            home_ground: HomeGround::Of(at.poly),
             waiting: false,
             homing: false,
             quiet: 0,
@@ -1222,6 +1404,7 @@ impl Crowd {
         agent.mover.place(at);
         agent.walls_valid = false;
         agent.home = Some(at.point);
+        agent.home_ground = HomeGround::Of(at.poly);
         agent.swaps = 0;
         true
     }
@@ -1281,6 +1464,20 @@ impl Crowd {
     /// round that ground where that is cheaper, and then follows the rest of
     /// the route; if there is no route, it heads for the second point as it
     /// is. Any route a member had is replaced.
+    ///
+    /// On a mesh with heights, a `route` that has heights (see
+    /// [`Path::heights`]) gives a member that keeps its level (see
+    /// [Levels](crate::crowd#levels)): the member's own place is at the height
+    /// of the ground it stands on, the points of the route at the route's
+    /// heights, and its spot at the height of the ground of the spot's polygon,
+    /// and the member sees, passes and arrives at each only on that point's
+    /// level ([`Follow::through_at`]). The two sights above go to the level of
+    /// the point they look at. So a member does not arrive on the ground under
+    /// its spot, or on the deck over it; one that cannot get to its spot's level
+    /// does not arrive, and reports [`Stalled`](Event::Stalled) or
+    /// [`NeedsRoute`](Event::NeedsRoute) as any member does. A route with no
+    /// heights, or a mesh with none, gives a member that goes by the plan, as
+    /// it did.
     ///
     /// The members move at the same speed: none goes faster than the slowest
     /// member's `top_speed`, in its steering ([`Follow::want`] and
@@ -1477,11 +1674,12 @@ impl Crowd {
             .next_group
             .checked_add(1)
             .expect("a crowd cannot make more than 2^32 groups over its life");
+        let gap = self.settings.follow.level_gap;
         for &(slot, spot) in &chosen {
             let agent = &mut self.agents[slot];
             let mesh = meshes[usize::from(agent.spec.layer)];
             let route = route_for(agent.spec.layer).expect("a route for the layer, checked above");
-            let route = member_route(mesh, agent.mover.at, route, spot.point);
+            let route = member_route(mesh, agent.mover.at, route, spot, gap);
             agent.follow = Some(route.with_stagger(agent.id.0));
             agent.home = None;
             agent.group = Some(id);
@@ -1551,6 +1749,10 @@ impl Crowd {
     /// been given a route, [`stop`](Crowd::stop)ped, or reported
     /// [`Event::Stalled`] or [`Event::NeedsRoute`] since, or is not in the
     /// crowd. See [`CrowdSettings::home_reach`].
+    ///
+    /// It is a point. On a mesh with heights the unit's home is also on a level,
+    /// the ground it was set on, and a unit is at home only there (see
+    /// [Levels](crate::crowd#levels)); the point does not say which.
     pub fn home(&self, id: AgentId) -> Option<Point> {
         self.agents[self.slot(id)?].home
     }
@@ -1720,6 +1922,7 @@ fn swap_homes(settings: &CrowdSettings, agents: &mut [Agent]) {
             // again, for no mate swaps while the group walks.
             if agent.band.is_none() || agent.group.is_none() {
                 agent.home = Some(agent.mover.at.point);
+                agent.home_ground = HomeGround::Of(agent.mover.at.poly);
                 agent.swaps = 0;
             }
         }
@@ -1789,6 +1992,7 @@ fn swap_with_mate(settings: &CrowdSettings, agents: &mut [Agent], slot: usize) -
     let (before, after) = agents.split_at_mut(high);
     let (a, b) = (&mut before[low], &mut after[0]);
     std::mem::swap(&mut a.home, &mut b.home);
+    std::mem::swap(&mut a.home_ground, &mut b.home_ground);
     for agent in [a, b] {
         agent.swaps += 1;
         agent.swapped = true;
@@ -1825,6 +2029,7 @@ fn snapshot(
         active: agent.on_its_way() || agent.homing,
         homing: agent.homing,
         settled: !agent.on_its_way() && !agent.homing && !agent.waiting && agent.home.is_some(),
+        height: height_of(meshes[usize::from(agent.spec.layer)], agent.mover.at),
         wants: if settings.wait_ticks > 0 {
             agent.wants()
         } else {
@@ -1850,6 +2055,7 @@ fn neighbours_and_quiet(settings: &CrowdSettings, agents: &mut [Agent], scratch:
     }
     let reach = (i64::from(settings.reach) * 1000).clamp(0, MOST_REACH);
     let quiet = (i64::from(settings.home_quiet_reach) * 1000).clamp(0, reach);
+    let gap = settings.follow.level_gap;
     points.clear();
     points.extend(bodies.iter().map(|body| body.at));
     grid.build(points, reach);
@@ -1866,8 +2072,11 @@ fn neighbours_and_quiet(settings: &CrowdSettings, agents: &mut [Agent], scratch:
             let body = &bodies[j];
             if j != i && body.active && !body.homing {
                 let (dx, dy) = (body.at.0 - here.0, body.at.1 - here.1);
-                // Each is at most 2^26, so the squares are at most 2^52.
-                busy |= dx * dx + dy * dy <= quiet * quiet;
+                // Each is at most 2^26, so the squares are at most 2^52. A unit
+                // on another level is not traffic.
+                let apart = dx * dx + dy * dy;
+                busy |= apart <= quiet * quiet
+                    && !other_level(bodies[i].height, body.height, gap, i128::from(apart));
             }
         });
         agent.quiet = if busy {
@@ -2012,16 +2221,28 @@ fn choose_one(
         agent
             .walls
             .reserve(WALLS_ROOM.saturating_sub(agent.walls.len()));
-        mesh.walls_near_into(agent.mover.at, settings.wall_reach, &mut agent.walls);
+        // On a mesh with heights, only the walls on the unit's level.
+        if mesh.has_heights() {
+            mesh.walls_on_level_into(
+                agent.mover.at,
+                settings.wall_reach,
+                settings.follow.level_gap,
+                &mut agent.walls,
+            );
+        } else {
+            mesh.walls_near_into(agent.mover.at, settings.wall_reach, &mut agent.walls);
+        }
         agent.walls_at = agent.mover.at.point;
         agent.walls_valid = true;
     }
 
-    // Neighbours: the nearest within reach, ties by id.
+    // Neighbours: the nearest within reach, ties by id. A unit on another
+    // level is none.
     let most_neighbours = usize::from(settings.max_neighbours);
     let active = bodies[i].active;
     near.clear();
-    let here = bodies[i].at;
+    let (here, height) = (bodies[i].at, bodies[i].height);
+    let gap = settings.follow.level_gap;
     grid.around(i, |j| {
         if j != i {
             let there = bodies[j].at;
@@ -2029,7 +2250,9 @@ fn choose_one(
             if dx.abs() <= reach && dy.abs() <= reach {
                 // Each is at most 2^26, so the squares are at most 2^52.
                 let apart = dx * dx + dy * dy;
-                if apart <= reach * reach {
+                if apart <= reach * reach
+                    && !other_level(height, bodies[j].height, gap, i128::from(apart))
+                {
                     near.push((apart, j as u32));
                 }
             }
@@ -2172,6 +2395,9 @@ fn separate(
     pushes.clear();
     pushes.resize(agents.len(), (0, 0));
     let stiffness = u128::from(settings.stiffness.min(1000));
+    // Whether any mesh has heights: if none has, no pair is on another level.
+    let levels = meshes.iter().any(|mesh| mesh.has_heights());
+    let gap = settings.follow.level_gap;
 
     let mut any = false;
     for i in 0..agents.len() {
@@ -2189,6 +2415,16 @@ fn separate(
             let apart = i128::from(dx) * i128::from(dx) + i128::from(dy) * i128::from(dy);
             if apart >= i128::from(together) * i128::from(together) {
                 return;
+            }
+            // Units on different levels do not push each other. The heights
+            // are read now, from where the units are after their steps, and
+            // only for a pair that overlaps on the plan.
+            if levels {
+                let height =
+                    |unit: &Agent| height_of(meshes[usize::from(unit.spec.layer)], unit.mover.at);
+                if other_level(height(&agents[i]), height(&agents[j]), gap, apart) {
+                    return;
+                }
             }
             // The overlap in micrometres, from the distance rounded down, so
             // it is at least a micrometre.
@@ -2279,7 +2515,7 @@ fn update_routes(
                 }
                 Some(_) => false,
             };
-        if asks && swap_spots(agents, meshes, slot) {
+        if asks && swap_spots(agents, meshes, settings.follow.level_gap, slot) {
             // The member has a new spot and a route to it, and is not stalled.
             continue;
         }
@@ -2288,11 +2524,14 @@ fn update_routes(
             Some(Status::Arrived) => {
                 events.push(Event::Arrived(agent.id));
                 // Where the route ended, its goal or its spot, is home.
-                let home = agent
-                    .follow
-                    .as_ref()
-                    .and_then(|f| f.points().last().copied());
-                agent.home = home;
+                let route = agent.follow.as_ref();
+                agent.home = route.and_then(|f| f.points().last().copied());
+                // On the level of the goal, or, for a route that has no
+                // heights, of the ground the unit is on.
+                agent.home_ground = match route.and_then(|f| f.heights().last()) {
+                    Some(&height) => HomeGround::Height(height),
+                    None => HomeGround::Of(agent.mover.at.poly),
+                };
                 agent.swaps = 0;
             }
             Some(Status::Stalled) => {
@@ -2325,7 +2564,7 @@ fn update_routes(
 /// home until it arrives. The mate keeps its status and has the member's spot
 /// for its spot and its home, and goes there at once if it sees it, and
 /// otherwise when it is quiet (see `decide_home`).
-fn swap_spots(agents: &mut [Agent], meshes: &[&NavMesh], slot: usize) -> bool {
+fn swap_spots(agents: &mut [Agent], meshes: &[&NavMesh], gap: Coord, slot: usize) -> bool {
     let unit = &agents[slot];
     let (Some(group), Some(own)) = (unit.group, unit.spot) else {
         return false;
@@ -2391,7 +2630,14 @@ fn swap_spots(agents: &mut [Agent], meshes: &[&NavMesh], slot: usize) -> bool {
         mate.quiet = 0;
         mate.home_idle = 0;
         mate.swaps = 0;
-        mate.homing = mesh.line_of_sight(mate.mover.at, own.point).is_some();
+        // On a mesh with heights, the mate keeps the level of the spot: it
+        // sees the spot only on that level.
+        let level = height_of(mesh, own).map(|height| (height, gap));
+        mate.home_ground = match level {
+            Some((height, _)) => HomeGround::Height(height),
+            None => HomeGround::Of(own.poly),
+        };
+        mate.homing = sees_home(mesh, mate.mover.at, own.point, level);
         mate.waiting = false;
         mate.home_best = if mate.homing {
             (apart_from(mate.mover.exact(), own.point)
@@ -3016,7 +3262,8 @@ mod tests {
     /// does, if `next_tick`.
     fn ask(scene: &mut Scene, k: usize, next_tick: bool) -> bool {
         let Scene { mesh, crowd, .. } = scene;
-        let swapped = swap_spots(&mut crowd.agents, &[&*mesh, &*mesh], k);
+        let gap = FollowSettings::default().level_gap;
+        let swapped = swap_spots(&mut crowd.agents, &[&*mesh, &*mesh], gap, k);
         if next_tick {
             for agent in &mut crowd.agents {
                 agent.swapped = false;
@@ -3215,6 +3462,7 @@ mod tests {
             active: to.is_some(),
             homing: false,
             settled: false,
+            height: None,
             wants: to.map(|(tx, ty)| ((tx - x) * 1000, (ty - y) * 1000)),
         }
     }
@@ -3361,5 +3609,213 @@ mod tests {
         }
         // And by none of them if the one going its way is not among them.
         assert!(!held_up(&bodies, 0, &near([1, 2, 1])));
+    }
+}
+
+#[cfg(test)]
+mod levels_tests {
+    //! Units on two levels, on scenes built by hand (a platform over a plaza,
+    //! and a flyover: see [`crate::motion::tests`]), where what is looked at is
+    //! private: the walls a unit fetches, whether it waits for home, goes, and
+    //! is held up. A game cannot put a unit away from its home without giving
+    //! it a new one, so these move a unit with the crowd's own `Mover`.
+
+    use super::*;
+    use crate::geom::dist;
+    use crate::motion::tests::{flyover, platform};
+
+    fn on(poly: u32, x: Coord, y: Coord) -> Location {
+        Location {
+            poly: PolyId(poly),
+            point: Point::new(x, y),
+        }
+    }
+
+    fn add(crowd: &mut Crowd, at: Location) -> AgentId {
+        let spec = AgentSpec {
+            layer: 0,
+            limits: crate::Kinematics::per_second(1000, 5_000, 5_000, 10_000, 6_000, 20),
+            weight: 1,
+        };
+        crowd.add(spec, at, Angle::ZERO)
+    }
+
+    /// Gives the unit a route from its place to `to`.
+    fn send(crowd: &mut Crowd, mesh: &NavMesh, id: AgentId, to: Location) {
+        let from = crowd.agent(id).unwrap().at;
+        let path = mesh.find_path_between(from, to).unwrap();
+        assert!(crowd.set_route(id, Follow::new(path)));
+    }
+
+    /// Puts a unit at `at` and leaves its home as it was.
+    fn move_to(crowd: &mut Crowd, id: AgentId, at: Location) {
+        let slot = crowd.slot(id).unwrap();
+        crowd.agents[slot].mover.place(at);
+        crowd.agents[slot].walls_valid = false;
+    }
+
+    #[test]
+    fn a_unit_is_given_the_walls_of_its_own_level() {
+        // From (17 m, 10 m) on the plaza, the ramp's sides are 1 m away on the
+        // plan and 4.2 m over it, and the platform's walls are 6 m over it.
+        let settings = CrowdSettings {
+            wall_reach: 8_000,
+            ..CrowdSettings::default()
+        };
+        let unit = on(3, 17_000, 10_000);
+        let sides = [
+            (Point::new(10_000, 9_000), Point::new(20_000, 9_000)),
+            (Point::new(20_000, 11_000), Point::new(10_000, 11_000)),
+        ];
+        for with_heights in [true, false] {
+            let mesh = platform(with_heights);
+            let mut crowd = Crowd::new(settings);
+            let id = add(&mut crowd, unit);
+            send(&mut crowd, &mesh, id, on(3, 30_000, 10_000));
+            crowd.tick(&[&mesh], &mut Vec::new());
+            let walls = &crowd.agents[0].walls;
+            let by_plan = mesh.walls_near(unit, 8_000);
+            if with_heights {
+                let mut by_level = Vec::new();
+                mesh.walls_on_level_into(unit, 8_000, settings.follow.level_gap, &mut by_level);
+                assert_eq!(walls, &by_level);
+                assert!(sides.iter().all(|side| !walls.contains(side)), "{walls:?}");
+                assert!(walls.len() < by_plan.len());
+            } else {
+                assert_eq!(walls, &by_plan);
+                assert!(sides.iter().all(|side| walls.contains(side)), "{walls:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_unit_on_the_ramp_is_given_the_walls_of_the_ramp() {
+        let settings = CrowdSettings {
+            wall_reach: 8_000,
+            ..CrowdSettings::default()
+        };
+        let mesh = platform(true);
+        let mut crowd = Crowd::new(settings);
+        let id = add(&mut crowd, on(4, 15_000, 10_000));
+        send(&mut crowd, &mesh, id, on(4, 18_000, 10_000));
+        crowd.tick(&[&mesh], &mut Vec::new());
+        let walls = &crowd.agents[0].walls;
+        assert!(walls.contains(&(Point::new(10_000, 9_000), Point::new(20_000, 9_000))));
+        assert!(walls.contains(&(Point::new(20_000, 11_000), Point::new(10_000, 11_000))));
+    }
+
+    #[test]
+    fn a_home_holds_on_its_level_only() {
+        let settings = CrowdSettings::default();
+        let mesh = platform(true);
+        let home = on(5, 30_000, 10_000);
+        let mut events = Vec::new();
+
+        // Under its home, on the plaza under the platform, a unit is within
+        // `home_reach` of it on the plan and 6 m below it. It is away from
+        // home, and waits, and has no way up in sight, so it does not go.
+        let mut crowd = Crowd::new(settings);
+        let id = add(&mut crowd, home);
+        move_to(&mut crowd, id, on(3, 30_000, 10_000));
+        for _ in 0..300 {
+            crowd.tick(&[&mesh], &mut events);
+            let unit = &crowd.agents[0];
+            assert!(unit.waiting && !unit.homing);
+            assert_eq!(unit.home, Some(home.point));
+            assert_eq!(unit.mover.at, on(3, 30_000, 10_000));
+        }
+        // It had all the quiet it needs.
+        assert!(crowd.agents[0].quiet >= settings.home_quiet);
+        assert_eq!(crowd.home(id), Some(home.point));
+
+        // The same unit 6 m off on the platform goes home, and is home.
+        move_to(&mut crowd, id, on(5, 24_000, 10_000));
+        let mut went = false;
+        for _ in 0..300 {
+            crowd.tick(&[&mesh], &mut events);
+            went |= crowd.agents[0].homing;
+        }
+        let unit = &crowd.agents[0];
+        assert!(went && !unit.waiting && !unit.homing);
+        assert!(dist(unit.mover.at.point, home.point) <= i64::from(settings.follow.arrive_reach));
+        assert_eq!(unit.mover.at.poly, home.poly);
+
+        // On a mesh with no heights the same two places are one place, and
+        // a unit under its home is at home.
+        let flat = platform(false);
+        let mut crowd = Crowd::new(settings);
+        let id = add(&mut crowd, home);
+        move_to(&mut crowd, id, on(3, 30_000, 10_000));
+        for _ in 0..50 {
+            crowd.tick(&[&flat], &mut events);
+            assert!(!crowd.agents[0].waiting && !crowd.agents[0].homing);
+        }
+        assert_eq!(crowd.agent(id).unwrap().at, on(3, 30_000, 10_000));
+    }
+
+    /// The tick on which unit 0 of `crowd`, which is away from home, first
+    /// goes home, or `None`.
+    fn tick_it_goes(crowd: &mut Crowd, mesh: &NavMesh, ticks: usize) -> Option<usize> {
+        let mut events = Vec::new();
+        (0..ticks).find(|_| {
+            crowd.tick(&[mesh], &mut events);
+            crowd.agents[0].homing
+        })
+    }
+
+    #[test]
+    fn a_unit_waiting_for_home_goes_when_the_only_traffic_is_on_another_level() {
+        // Unit 0 is 2 m from its home on the road under the deck. Unit 1
+        // walks north along the deck, over it, and is within 4 m of it, on the
+        // plan, for its first 30 ticks or so.
+        let settings = CrowdSettings::default();
+        let road_home = on(1, 30_000, 3_000);
+        let start = |mesh: &NavMesh, over: bool| {
+            let mut crowd = Crowd::new(settings);
+            let waiting = add(&mut crowd, road_home);
+            move_to(&mut crowd, waiting, on(1, 32_000, 3_000));
+            let deck = add(&mut crowd, on(8, 30_000, 0));
+            if over {
+                send(&mut crowd, mesh, deck, on(8, 30_000, 25_000));
+            }
+            crowd
+        };
+        let mesh = flyover(true);
+        let alone = tick_it_goes(&mut start(&mesh, false), &mesh, 200);
+        let over = tick_it_goes(&mut start(&mesh, true), &mesh, 200);
+        assert_eq!(alone, Some(settings.home_quiet as usize));
+        assert_eq!(over, alone);
+        // On a mesh with no heights it is kept waiting till the deck unit has
+        // gone by, and then the 20 quiet ticks.
+        let flat = flyover(false);
+        let kept = tick_it_goes(&mut start(&flat, true), &flat, 200);
+        assert!(kept.is_some_and(|tick| tick > 40), "{kept:?}");
+    }
+
+    #[test]
+    fn a_unit_is_not_held_up_by_a_unit_ahead_of_it_on_another_level() {
+        // Unit 0 walks east along the plaza from (20 m, 10 m); 2.5 m ahead of it
+        // on the plan, a unit walks the same way on the platform over it, and
+        // another does on the plaza.
+        let settings = CrowdSettings {
+            wait_ticks: 300,
+            ..CrowdSettings::default()
+        };
+        let held = |mesh: &NavMesh, ahead: Location, goal: Location| {
+            let mut crowd = Crowd::new(settings);
+            let unit = add(&mut crowd, on(3, 20_000, 10_000));
+            send(&mut crowd, mesh, unit, on(3, 39_000, 10_000));
+            let other = add(&mut crowd, ahead);
+            send(&mut crowd, mesh, other, goal);
+            crowd.tick(&[mesh], &mut Vec::new());
+            crowd.agents[0].held
+        };
+        let mesh = platform(true);
+        let (over, level) = (on(5, 22_500, 10_000), on(3, 22_500, 10_000));
+        assert!(!held(&mesh, over, on(5, 37_000, 10_000)));
+        assert!(held(&mesh, level, on(3, 37_000, 10_000)));
+        // With no heights, they are one level.
+        let flat = platform(false);
+        assert!(held(&flat, over, on(5, 37_000, 10_000)));
     }
 }

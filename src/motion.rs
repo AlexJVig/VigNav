@@ -22,9 +22,10 @@
 use std::cell::RefCell;
 
 use crate::angle::Angle;
-use crate::geom::{Coord, Point, cross, dot};
+use crate::geom::{Coord, Point, closest_on_segment, cross, dist, dot};
 use crate::live::{Node, Piece};
 use crate::mesh::{CONVEX_SLACK, Location, NavMesh, PolyId};
+use crate::path::same_level;
 
 /// The most pieces [`NavMesh::walls_near`] looks at.
 const WALL_PIECES: usize = 256;
@@ -459,6 +460,13 @@ impl NavMesh {
     /// beyond that, walls are left out. Each wall is whole, not cut to the
     /// reach; one is listed if any of it is within `reach`. Empty if `at`
     /// is not on the ground, or `reach` is negative.
+    ///
+    /// It judges by the plan. Where one surface passes over another, the
+    /// walls of a deck are listed for a unit on the road under it, and the
+    /// other way round; a [`Crowd`](crate::Crowd) on a mesh with heights
+    /// leaves out the walls of another level (see the level of a wall in the
+    /// [crowd](crate::crowd) docs), and a game that steers by this list itself
+    /// has to do the same.
     pub fn walls_near(&self, at: Location, reach: Coord) -> Vec<(Point, Point)> {
         let mut walls = Vec::new();
         self.walls_near_into(at, reach, &mut walls);
@@ -466,11 +474,48 @@ impl NavMesh {
     }
 
     /// [`walls_near`](NavMesh::walls_near) into a list the caller keeps:
-    /// `out` is cleared and then holds exactly what `walls_near` returns.
+    /// `out` is cleared and then holds exactly what `walls_near` returns, so
+    /// it judges by the plan too.
     ///
     /// The lists the search works in are kept between calls, so a call whose
     /// `out` has room for the answer allocates nothing.
     pub fn walls_near_into(&self, at: Location, reach: Coord, out: &mut Vec<(Point, Point)>) {
+        self.collect_walls(at, reach, None, out);
+    }
+
+    /// [`walls_near_into`](NavMesh::walls_near_into) on a mesh with heights,
+    /// leaving out the walls that are on another level than the unit at `at`:
+    /// a list that is `walls_near_into`'s with some walls left out, in the same
+    /// order. Not public: a crowd on a mesh with heights steers by it.
+    ///
+    /// Each stretch of wall is judged at its point nearest to `at` on the plan
+    /// (rounded to the nearest millimetre): the height of the wall there is the
+    /// height of the ground of the polygon whose piece the wall bounds, and the
+    /// wall is on the unit's level if that height and the height of the ground
+    /// under the unit differ by no more than `gap` plus the distance from the
+    /// unit to that point (see [`same_level`]). A negative `gap` is taken as 0.
+    /// On a mesh with no heights every height is 0, so the list is
+    /// `walls_near_into`'s whole.
+    pub(crate) fn walls_on_level_into(
+        &self,
+        at: Location,
+        reach: Coord,
+        gap: Coord,
+        out: &mut Vec<(Point, Point)>,
+    ) {
+        self.collect_walls(at, reach, Some(gap), out);
+    }
+
+    /// The search behind [`walls_near_into`](NavMesh::walls_near_into) and
+    /// [`walls_on_level_into`](NavMesh::walls_on_level_into): the same pieces
+    /// in the same order, and with a `gap` only the walls on the unit's level.
+    fn collect_walls(
+        &self,
+        at: Location,
+        reach: Coord,
+        gap: Option<Coord>,
+        out: &mut Vec<(Point, Point)>,
+    ) {
         out.clear();
         let Some(root) = self.piece_in(at.poly.index(), at.point) else {
             return;
@@ -479,15 +524,21 @@ impl NavMesh {
             return;
         }
         let reach = i128::from(reach);
+        let level = gap.map(|gap| ByLevel {
+            mesh: self,
+            height: self.height_in(at.poly.index(), at.point),
+            gap,
+        });
         WALL_SCRATCH.with_borrow_mut(|scratch| {
             let WallScratch { seen, covers } = scratch;
             seen.clear();
             seen.push(root);
             let mut head = 0;
             while head < seen.len() {
-                let piece = self.live.piece(seen[head]);
+                let node = seen[head];
+                let piece = self.live.piece(node);
                 head += 1;
-                push_walls(piece, at.point, reach, covers, out);
+                push_walls(piece, node.0 as usize, at.point, reach, level, covers, out);
                 for link in &piece.links {
                     if seen.len() < WALL_PIECES
                         && !seen.contains(&link.to)
@@ -678,12 +729,41 @@ fn near_segment(a: Point, b: Point, p: Point, reach: i128) -> bool {
     }
 }
 
-/// Adds the walls of one piece that are within `reach` of `p`: each edge,
-/// less the stretches its links cover. `covers` is working space.
+/// What a level-aware list of walls judges a wall by: the height of the ground
+/// under the unit, and the gap (see [`same_level`]).
+#[derive(Clone, Copy)]
+struct ByLevel<'a> {
+    mesh: &'a NavMesh,
+    height: Coord,
+    gap: Coord,
+}
+
+impl ByLevel<'_> {
+    /// Whether the wall `from`-`to` of a piece of `polygon` is on the level of
+    /// the unit at `p`: the ground of the polygon at the wall's point nearest
+    /// to `p` is at a height that differs from the unit's by no more than the
+    /// gap plus the distance on the plan from `p` to that point.
+    fn holds(self, polygon: usize, from: Point, to: Point, p: Point) -> bool {
+        let nearest = closest_on_segment(p, from, to);
+        same_level(
+            self.height,
+            self.mesh.height_in(polygon, nearest),
+            self.gap,
+            dist(p, nearest),
+        )
+    }
+}
+
+/// Adds the walls of one piece, of the polygon `polygon`, that are within
+/// `reach` of `p`: each edge, less the stretches its links cover. With a
+/// `level`, a wall is left out if it is on another level than the unit at `p`.
+/// `covers` is working space.
 fn push_walls(
     piece: &Piece,
+    polygon: usize,
     p: Point,
     reach: i128,
+    level: Option<ByLevel>,
     covers: &mut Vec<(i64, i64, Point, Point)>,
     walls: &mut Vec<(Point, Point)>,
 ) {
@@ -723,7 +803,9 @@ fn push_walls(
         covers.sort_by_key(|cover| cover.0);
 
         let mut keep = |from: Point, to: Point| {
-            if near_segment(from, to, p, reach) {
+            if near_segment(from, to, p, reach)
+                && level.is_none_or(|level| level.holds(polygon, from, to, p))
+            {
                 walls.push((from, to));
             }
         };
@@ -901,5 +983,286 @@ impl Mover {
             Ended::Held => (0, 0),
         };
         self.at = there;
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    //! The walls round a unit on a mesh with heights: the platform of the
+    //! suite's fixtures, a plaza with a platform over part of it, reached by a
+    //! ramp whose foot is on the plaza's west side.
+
+    use super::*;
+    use crate::follow::FollowSettings;
+
+    /// The corners, in metres, of the six polygons of the platform scene, in
+    /// the order of the suite's `platform()`, with the height of each in
+    /// metres. Polygon 3 is the plaza under the platform, 4 the ramp, which
+    /// is 2 m wide and has a wall 1 m thick at each side, and 5 the platform.
+    fn platform_polygons() -> [&'static [(i32, i32, i32)]; 6] {
+        const TOP: i32 = 6;
+        [
+            &[
+                (0, 0, 0),
+                (10, 0, 0),
+                (10, 8, 0),
+                (10, 9, 0),
+                (10, 11, 0),
+                (10, 12, 0),
+                (10, 20, 0),
+                (0, 20, 0),
+            ],
+            &[(10, 0, 0), (40, 0, 0), (40, 8, 0), (16, 8, 0), (10, 8, 0)],
+            &[
+                (10, 12, 0),
+                (16, 12, 0),
+                (40, 12, 0),
+                (40, 20, 0),
+                (10, 20, 0),
+            ],
+            &[(16, 8, 0), (40, 8, 0), (40, 12, 0), (16, 12, 0)],
+            &[(10, 9, 0), (20, 9, TOP), (20, 11, TOP), (10, 11, 0)],
+            &[
+                (20, 8, TOP),
+                (38, 8, TOP),
+                (38, 12, TOP),
+                (20, 12, TOP),
+                (20, 11, TOP),
+                (20, 9, TOP),
+            ],
+        ]
+    }
+
+    /// The corners, in metres, of the nine polygons of the suite's `flyover()`,
+    /// with the height of each in metres: a road along x, and a deck 20 m over
+    /// it that crosses it along y (polygons 1, the road under the deck, and 8,
+    /// the deck's span), joined by a ramp at the east end.
+    fn flyover_polygons() -> [&'static [(i32, i32, i32)]; 9] {
+        const D: i32 = 20;
+        [
+            &[(0, 0, 0), (27, 0, 0), (27, 6, 0), (0, 6, 0)],
+            &[(27, 0, 0), (33, 0, 0), (33, 6, 0), (27, 6, 0)],
+            &[(33, 0, 0), (54, 0, 0), (54, 6, 0), (33, 6, 0)],
+            &[(54, 0, 0), (60, 0, 0), (60, 6, 0), (54, 6, 0)],
+            &[(54, 6, 0), (60, 6, 0), (60, 30, D), (54, 30, D)],
+            &[(54, 30, D), (60, 30, D), (60, 36, D), (54, 36, D)],
+            &[(33, 30, D), (54, 30, D), (54, 36, D), (33, 36, D)],
+            &[(27, 30, D), (33, 30, D), (33, 36, D), (27, 36, D)],
+            &[(27, -30, D), (33, -30, D), (33, 30, D), (27, 30, D)],
+        ]
+    }
+
+    fn build(polygons: &[&[(i32, i32, i32)]], with_heights: bool) -> NavMesh {
+        let (mut vertices, mut heights, mut lists) = (Vec::new(), Vec::new(), Vec::new());
+        for corners in polygons {
+            let first = vertices.len() as u32;
+            for &(x, y, height) in *corners {
+                vertices.push(Point::new(x * 1000, y * 1000));
+                heights.push(height * 1000);
+            }
+            lists.push((first..vertices.len() as u32).collect::<Vec<u32>>());
+        }
+        if with_heights {
+            NavMesh::from_polygons_with_heights(&vertices, &heights, &lists).unwrap()
+        } else {
+            NavMesh::from_polygons(&vertices, &lists).unwrap()
+        }
+    }
+
+    /// The platform scene, with its heights, or without.
+    pub(crate) fn platform(with_heights: bool) -> NavMesh {
+        build(&platform_polygons(), with_heights)
+    }
+
+    /// The flyover scene, with its heights, or without.
+    pub(crate) fn flyover(with_heights: bool) -> NavMesh {
+        build(&flyover_polygons(), with_heights)
+    }
+
+    #[test]
+    fn the_scenes_are_linked_the_same_with_heights_and_without() {
+        for (with, without) in [
+            (platform(true), platform(false)),
+            (flyover(true), flyover(false)),
+        ] {
+            assert!(with.has_heights() && !without.has_heights());
+            assert_eq!(with.polygon_count(), without.polygon_count());
+            for k in 0..with.polygon_count() as u32 {
+                assert_eq!(
+                    with.neighbors(PolyId(k)).collect::<Vec<_>>(),
+                    without.neighbors(PolyId(k)).collect::<Vec<_>>(),
+                    "polygon {k}"
+                );
+                assert_eq!(
+                    with.corners(PolyId(k)).collect::<Vec<_>>(),
+                    without.corners(PolyId(k)).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    fn at(poly: u32, x: Coord, y: Coord) -> Location {
+        Location {
+            poly: PolyId(poly),
+            point: Point::new(x, y),
+        }
+    }
+
+    /// The two sides of the ramp, each with the ground on its left.
+    const RAMP_SIDES: [(Point, Point); 2] = [
+        (Point::new(10_000, 9_000), Point::new(20_000, 9_000)),
+        (Point::new(20_000, 11_000), Point::new(10_000, 11_000)),
+    ];
+
+    /// The edges of the platform that are walls.
+    const PLATFORM_WALLS: [(Point, Point); 4] = [
+        (Point::new(20_000, 8_000), Point::new(38_000, 8_000)),
+        (Point::new(38_000, 12_000), Point::new(20_000, 12_000)),
+        (Point::new(20_000, 12_000), Point::new(20_000, 11_000)),
+        (Point::new(20_000, 9_000), Point::new(20_000, 8_000)),
+    ];
+
+    fn gap() -> Coord {
+        FollowSettings::default().level_gap
+    }
+
+    fn on_level(mesh: &NavMesh, from: Location, reach: Coord) -> Vec<(Point, Point)> {
+        let mut walls = Vec::new();
+        mesh.walls_on_level_into(from, reach, gap(), &mut walls);
+        walls
+    }
+
+    #[test]
+    fn the_ramp_walls_are_a_metre_from_the_unit_on_the_plan_and_over_it() {
+        let mesh = platform(true);
+        let unit = at(3, 17_000, 10_000);
+        // The nearest point of the south side to the unit is straight south of
+        // it, 1 m away on the plan, and the ramp is 4.2 m up there.
+        let nearest = Point::new(17_000, 9_000);
+        assert_eq!(dist(unit.point, nearest), 1_000);
+        assert_eq!(mesh.height_in(4, nearest), 4_200);
+        assert_eq!(mesh.height_in(3, unit.point), 0);
+        // The same for the north side.
+        let nearest = Point::new(17_000, 11_000);
+        assert_eq!(dist(unit.point, nearest), 1_000);
+        assert_eq!(mesh.height_in(4, nearest), 4_200);
+        // The gap is 2 m, so 4.2 m over a unit 1 m away is another level.
+        assert_eq!(gap(), 2_000);
+        assert!(!same_level(0, 4_200, gap(), 1_000));
+    }
+
+    #[test]
+    fn a_unit_under_the_ramp_is_given_none_of_its_walls_nor_the_platform_s() {
+        let mesh = platform(true);
+        let unit = at(3, 17_000, 10_000);
+        let by_plan = mesh.walls_near(unit, 8_000);
+        // Judged by the plan, the unit has both sides of the ramp, and the
+        // walls of the platform, which is over the ground it stands on, in a
+        // list of 11.
+        for wall in RAMP_SIDES.into_iter().chain(PLATFORM_WALLS) {
+            assert!(by_plan.contains(&wall), "{wall:?} in {by_plan:?}");
+        }
+        assert_eq!(by_plan.len(), 11, "{by_plan:?}");
+        let by_level = on_level(&mesh, unit, 8_000);
+        for wall in RAMP_SIDES.into_iter().chain(PLATFORM_WALLS) {
+            assert!(!by_level.contains(&wall), "{wall:?} in {by_level:?}");
+        }
+        // It keeps the walls of its own ground, in the order of the list by
+        // the plan.
+        assert_eq!(by_level.len(), by_plan.len() - 6, "{by_level:?}");
+        let mut rest = by_plan.iter();
+        for wall in &by_level {
+            assert!(rest.any(|other| other == wall), "{wall:?} out of order");
+        }
+        // The public lists are by the plan whatever the heights.
+        let mut into = Vec::new();
+        mesh.walls_near_into(unit, 8_000, &mut into);
+        assert_eq!(into, by_plan);
+    }
+
+    #[test]
+    fn a_unit_on_the_ramp_is_given_both_its_sides() {
+        let mesh = platform(true);
+        for x in [11_000, 15_000, 19_000] {
+            let unit = at(4, x, 10_000);
+            let by_level = on_level(&mesh, unit, 8_000);
+            for wall in RAMP_SIDES {
+                assert!(by_level.contains(&wall), "x {x}: {wall:?} in {by_level:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_unit_on_the_platform_is_given_its_walls_and_not_the_plaza_s() {
+        let mesh = platform(true);
+        let unit = at(5, 24_000, 10_000);
+        let by_level = on_level(&mesh, unit, 8_000);
+        for wall in PLATFORM_WALLS {
+            assert!(by_level.contains(&wall), "{wall:?} in {by_level:?}");
+        }
+        // The plaza's own walls, under the platform, are 6 m under it.
+        let plaza = mesh.walls_near(at(3, 24_000, 10_000), 8_000);
+        for wall in plaza.iter().filter(|wall| !PLATFORM_WALLS.contains(wall)) {
+            assert!(!by_level.contains(wall), "{wall:?}");
+        }
+    }
+
+    #[test]
+    fn on_a_mesh_with_no_heights_the_two_lists_are_the_same() {
+        let mesh = platform(false);
+        assert!(!mesh.has_heights());
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = |most: i64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as i64 % most
+        };
+        let mut compared = 0;
+        for _ in 0..400 {
+            let point = Point::new(next(40_000) as Coord, next(20_000) as Coord);
+            let reach = next(14_000) as Coord;
+            for poly in 0..mesh.polygon_count() as u32 {
+                let place = Location {
+                    poly: PolyId(poly),
+                    point,
+                };
+                if mesh.piece_in(place.poly.index(), point).is_none() {
+                    continue;
+                }
+                let by_plan = mesh.walls_near(place, reach);
+                for level_gap in [0, gap(), 20_000] {
+                    let mut by_level = Vec::new();
+                    mesh.walls_on_level_into(place, reach, level_gap, &mut by_level);
+                    assert_eq!(by_level, by_plan, "{place:?} reach {reach} gap {level_gap}");
+                }
+                compared += 1;
+            }
+        }
+        assert!(compared > 100, "{compared}");
+    }
+
+    #[test]
+    fn a_wall_is_judged_at_its_nearest_point_to_the_unit() {
+        // The south side of the ramp runs from the foot, at ground level, to
+        // 6 m up at the platform. A unit on the plaza at the foot's end of it
+        // is level with the side there, and one under its upper end is not.
+        let mesh = platform(true);
+        let side = RAMP_SIDES[0];
+        let mut walls = Vec::new();
+        mesh.walls_on_level_into(at(3, 16_000, 10_000), 8_000, gap(), &mut walls);
+        // 16 m: the side is 3.6 m up there, 1 m to the south.
+        assert!(!walls.contains(&side), "{walls:?}");
+        // From the unit on poly 0, level with the foot, the side is in the list.
+        mesh.walls_on_level_into(at(0, 9_000, 10_000), 8_000, gap(), &mut walls);
+        assert!(walls.contains(&side), "{walls:?}");
+        // A gap of 6 m takes in the whole of the side under the plaza.
+        mesh.walls_on_level_into(at(3, 16_000, 10_000), 8_000, 6_000, &mut walls);
+        assert!(walls.contains(&side), "{walls:?}");
+        // A negative gap is 0.
+        let mut zero = Vec::new();
+        mesh.walls_on_level_into(at(3, 16_000, 10_000), 8_000, 0, &mut zero);
+        mesh.walls_on_level_into(at(3, 16_000, 10_000), 8_000, -5_000, &mut walls);
+        assert_eq!(walls, zero);
     }
 }

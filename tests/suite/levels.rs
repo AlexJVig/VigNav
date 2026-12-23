@@ -17,7 +17,7 @@ fn on(poly: u32, point: Point) -> Location {
     }
 }
 
-/// The unit of every run here: a metre across, 5 m/s, at 20 ticks a second.
+/// The unit of every run here: 2 m across, 5 m/s, at 20 ticks a second.
 fn limits() -> Kinematics {
     Kinematics::per_second(1000, 5_000, 5_000, 10_000, 6_000, 20)
 }

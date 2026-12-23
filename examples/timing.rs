@@ -500,6 +500,10 @@ fn main() {
             army.push((start, route(start, goal)));
         }
     }
+    // The line after it runs the same crowd, so it draws its headings from a
+    // copy of the generator as it is here, and the generator the lines below
+    // read is as it would be without it.
+    let mut heading_rng = Rng(rng.0);
     crowd_run(
         "(a) two armies of 250 crossing, 1200 ticks",
         &mesh,
@@ -507,6 +511,43 @@ fn main() {
         1200,
         &mut rng,
     );
+
+    // (a) again on a mesh with a height of 0 at every vertex: the same
+    // polygons, the same 600 obstacles, the same places, headings and goals,
+    // with routes that are found on that mesh and so record their heights, and
+    // a crowd that tells levels apart (there is only the one). The arrivals and
+    // allocations are (a)'s; the time is what the heights cost.
+    let flat_heights = vec![0; vertices.len()];
+    let mut level = NavMesh::from_polygons_with_heights(&vertices, &flat_heights, &polygons)
+        .expect("the mesh again, with heights");
+    let mut edit = level.edit_obstacles();
+    for shape in &shapes {
+        edit.add(shape, ObstacleKind::Blocked).unwrap();
+    }
+    drop(edit);
+    let level_army: Vec<(Location, Option<Path>)> = army
+        .iter()
+        .map(|(start, path)| {
+            let goal = path.as_ref().and_then(|path| {
+                Some(Location {
+                    poly: *path.corridor.last()?,
+                    point: *path.points.last()?,
+                })
+            });
+            (
+                *start,
+                goal.and_then(|goal| level.find_path_between(*start, goal)),
+            )
+        })
+        .collect();
+    crowd_run(
+        "(a) the same on a mesh with heights, 1200 ticks",
+        &level,
+        &level_army,
+        1200,
+        &mut heading_rng,
+    );
+    drop(level);
 
     // (b) 2000 units spread over the map, each going to a random place.
     let mut spread: Vec<(Location, Option<Path>)> = Vec::new();
