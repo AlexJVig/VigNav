@@ -829,9 +829,10 @@ fn push_walls(
 /// How a mover's position and speed change, a tick at a time.
 ///
 /// `at` is the unit's place in whole millimetres. Underneath it is a
-/// remainder of up to half a millimetre on each axis, in micrometres, so the
-/// true position is `at.point · 1000 + remainder` micrometres, and a slow
-/// unit moves exactly as far as its speed says. See [`exact`](Mover::exact).
+/// remainder in micrometres, of up to half a millimetre on each axis, or up
+/// to a millimetre after a slide along a wall, so the true position is
+/// `at.point · 1000 + remainder` micrometres, and a slow unit moves exactly
+/// as far as its speed says. See [`exact`](Mover::exact).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mover {
     /// Where the unit is.
@@ -845,8 +846,14 @@ pub struct Mover {
     /// `speed` along `heading` where a wall stopped it. Clamped to what an
     /// `i32` holds.
     pub velocity: Velocity,
-    /// The part of the true position below a millimetre, in micrometres,
-    /// each axis from -500 up to, but not including, 500.
+    /// What the true position is off `at.point`, in micrometres. After a step
+    /// or a push that no wall stops, each axis is from -500 up to, but not
+    /// including, 500. After a slide along a wall it is the part that runs
+    /// along the wall of the way from `at.point` to where the move was aimed,
+    /// and each axis is from -999 to 999. It is zero in a new mover, after
+    /// [`place`](Mover::place), and after a move that a wall stops dead or
+    /// stops again on its slide, or that ends beside a point where two
+    /// obstacles meet.
     rest: (i32, i32),
 }
 

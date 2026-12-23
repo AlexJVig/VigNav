@@ -1993,3 +1993,64 @@ fn two_polygons_that_touch_at_a_corner_are_still_not_passed() {
         check_walked(&mesh, start, to, end, "at a corner of two polygons");
     }
 }
+
+// ------------------------------------------------- the remainder of a slide
+
+#[test]
+fn a_slide_along_a_wall_changes_a_movers_remainder_by_under_three_millimetres() {
+    // A wall at 45°, 2.1 m thick, whose south-east face runs from (3 m, 3 m)
+    // to (17 m, 17 m).
+    let mut mesh = field();
+    let wall = [
+        p(3000, 3000),
+        p(17_000, 17_000),
+        p(15_500, 18_500),
+        p(1500, 4500),
+    ];
+    mesh.add_obstacle(&wall, ObstacleKind::Blocked).unwrap();
+    let k = limits(200_000, u32::MAX, u32::MAX, Angle::HALF);
+    // North-west, straight into the face, and 80° either way of that.
+    let into = Angle::QUARTER + Angle(1 << 29);
+    let spread = 954_437_176_u32;
+
+    let mut rng = Rng(0x005e_11de);
+    let (mut slides, mut wide) = (0, 0);
+    for _ in 0..1000 {
+        let along = 4000 + rng.below(10_000) as i32;
+        let off = rng.below(200) as i32;
+        let start = standing(&mesh, p(along + off, along - off));
+        let speed = 1000 + rng.below(100_000) as u32;
+        let mut mover = Mover::new(start, into);
+        let mut want = Velocity::ZERO;
+        for tick in 0..40 {
+            if tick % 4 == 0 {
+                let lean = Angle(rng.below(2 * spread as usize + 1) as u32);
+                want = Velocity::of(into + lean - Angle(spread), speed);
+            }
+            let before = mover.at.point;
+            let velocity = mover.step(&mesh, &k, want);
+            let at = mover.at.point;
+            // The change of its place in whole millimetres, which is all a
+            // crowd shows, less the velocity: the change of the remainder.
+            let off_x = i64::from(at.x - before.x) * 1000 - i64::from(velocity.x);
+            let off_y = i64::from(at.y - before.y) * 1000 - i64::from(velocity.y);
+            let squared = off_x * off_x + off_y * off_y;
+            assert!(squared <= 2826 * 2826, "{off_x} {off_y} um at {at:?}");
+
+            let (x, y) = mover.exact();
+            let rest = [x - i64::from(at.x) * 1000, y - i64::from(at.y) * 1000];
+            assert!(rest.iter().all(|r| r.abs() <= 999), "{rest:?} at {at:?}");
+            // On the face of the wall, a move that did not go as the heading
+            // and speed say is one that slid.
+            let slid = velocity != Velocity::of(mover.heading, mover.speed)
+                && (at.x - at.y).abs() <= 2
+                && (3001..17_000).contains(&at.x);
+            slides += usize::from(slid);
+            // A free move leaves from -500 up to, but not including, 500.
+            // Count the ticks that end with more.
+            wide += usize::from(rest.iter().any(|r| !(-500..500).contains(r)));
+        }
+    }
+    assert!(slides > 10_000, "{slides} slide ticks");
+    assert!(wide > 0, "no remainder of half a millimetre or more");
+}

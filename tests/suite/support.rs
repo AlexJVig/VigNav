@@ -1067,7 +1067,11 @@ impl Scenario {
             let push = (moved.0 - i64::from(v.x), moved.1 - i64::from(v.y));
             let pushed =
                 i128::from(push.0) * i128::from(push.0) + i128::from(push.1) * i128::from(push.1);
-            let allowed = i128::from(self.push_allowed(i, &before)) + 2000;
+            // The places here are whole millimetres, so a push also holds the
+            // change of the part below a millimetre. A slide along a wall
+            // leaves up to 999 um of it on each axis, either way, so a tick
+            // can change it by 2 × 999 × √2 = 2826 um with no unit near.
+            let allowed = i128::from(self.push_allowed(i, &before)) + 3000;
             if pushed > allowed * allowed {
                 fail(format!(
                     "was pushed {push:?} um, which units near it allow {allowed}"
