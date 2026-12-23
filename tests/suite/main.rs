@@ -10,6 +10,9 @@
 //!
 //! `town_map` makes a town from a seed and an order of 60 units across it. It
 //! stands apart from `support`, because the timing example includes it too.
+//!
+//! `overlap` counts how far units stood inside each other over a run, for the
+//! tests that hold driving units beside slowing ones.
 
 mod avoidance;
 mod build;
@@ -27,6 +30,7 @@ mod levels;
 mod lookup;
 mod motion;
 mod obstacles;
+mod overlap;
 mod paths;
 mod random;
 mod sight;
@@ -34,4 +38,5 @@ mod support;
 mod town;
 mod town_map;
 mod turning;
+mod turning_crowds;
 mod turning_routes;

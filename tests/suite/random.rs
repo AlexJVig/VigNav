@@ -286,16 +286,16 @@ fn units_put_out_of_sight_within_lost_reach_go_on_when_the_ground_has_not_change
 
 /// What came of 12 crowds of 40 units crossing 12 random maps.
 #[derive(Debug, Default)]
-struct Crossing {
+pub(super) struct Crossing {
     /// Units that got a route and arrived.
-    arrived: usize,
+    pub(super) arrived: usize,
     /// Units that got a route and did not arrive, with how they ended.
     lost: Vec<String>,
     /// Units that never got a route: their start and goal are on ground that
     /// is not joined.
     no_route: usize,
     /// Routes given again after `Stalled` or `NeedsRoute`.
-    replanned: usize,
+    pub(super) replanned: usize,
     /// Units still on their way when the time was up, out of those in `lost`.
     unfinished: usize,
     /// Of the units in `lost` that stopped, how it was with them at the end:
@@ -306,7 +306,7 @@ struct Crossing {
     faults: Vec<String>,
     /// The most, in millimetres, that any two units stayed overlapped for 11
     /// ticks running.
-    sustained: f64,
+    pub(super) sustained: f64,
     /// How far each unit that arrived was from its goal, in millimetres, when
     /// the time was up, and 100 ticks later (a further 100 are run, with no
     /// route given again).
@@ -326,8 +326,31 @@ fn cross_random_maps(
     replans: u32,
     ticks: u32,
 ) -> Crossing {
+    cross_random_maps_turning(
+        radius,
+        blocked,
+        replans,
+        ticks,
+        Turning::Slowing,
+        1..=12,
+        &mut |_| {},
+    )
+}
+
+/// [`cross_random_maps`] for the maps of `seeds` only, with every unit turning
+/// as `turning` says. `each` is given the run of each map when it is over, for
+/// what else a test counts in it.
+pub(super) fn cross_random_maps_turning(
+    radius: Coord,
+    blocked: impl Fn(u64) -> usize,
+    replans: u32,
+    ticks: u32,
+    turning: Turning,
+    seeds: std::ops::RangeInclusive<u64>,
+    each: &mut dyn FnMut(Scenario),
+) -> Crossing {
     let mut crossing = Crossing::default();
-    for seed in 1..=12_u64 {
+    for seed in seeds {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let map = Map::random(&mut rng, 20, 14, blocked(seed));
         // Units are `2 * radius` across, so the ground they can stand on is
@@ -361,6 +384,12 @@ fn cross_random_maps(
             .collect();
         let config = Config {
             radius,
+            // The limits a scenario has of itself, but for how units turn.
+            limits: Some(Kinematics {
+                radius,
+                turning,
+                ..typical_limits()
+            }),
             ..Config::default()
         };
         let mut run = Scenario::new(map, mesh, plans, config);
@@ -451,6 +480,7 @@ fn cross_random_maps(
                 crossing.sustained = crossing.sustained.max(held / 1000.0);
             }
         }
+        each(run);
     }
     crossing
 }

@@ -89,6 +89,23 @@
 //! that is going along a wall is not made to steer away from it by a
 //! neighbour.
 //!
+//! # Units that drive
+//!
+//! A velocity is judged as if the unit could take it at once. A unit that
+//! drives through its turns (see [`Turning::Driving`]) cannot: its nose takes
+//! time to come round, and until then it goes where its nose points, at its
+//! speed. So, once a velocity is chosen for such a unit, the unit looks along
+//! the heading it will have after this tick's turn. If at the chosen speed it
+//! would touch a neighbour there sooner than it can stop, it keeps the chosen
+//! direction and is slowed for the turn that is left, as a unit that slows for
+//! its turns is: the speed times the cosine of that turn, but no less than 1 mm
+//! a tick, so that its nose goes on coming round.
+//!
+//! The choice stands if the nose reaches the chosen direction within the tick,
+//! or if the turn left is more than the unit's pivot, since the unit then
+//! stands anyway; and so it does for a unit whose `brake` is 0. Walls are not
+//! looked at, and nothing is kept from tick to tick.
+//!
 //! # Exactness
 //!
 //! There are no floats. Every speed is clamped to 2^23 micrometres a tick,
@@ -105,8 +122,9 @@
 use std::cell::RefCell;
 
 use crate::angle::Angle;
+use crate::follow::slowed_for_turn;
 use crate::geom::{Coord, Point, closest_on_segment, dist_sq};
-use crate::motion::{Kinematics, Mover, Velocity};
+use crate::motion::{Kinematics, Mover, Turning, Velocity};
 
 /// How many times over a wall's time counts.
 const WALL_DELAY: i64 = 4;
@@ -336,6 +354,9 @@ struct Problem<'a> {
 ///
 /// A sample faster than `limits.top_speed` is skipped, and `want` is slowed
 /// to it. The result is never faster.
+///
+/// For a unit that drives through its turns the velocity so chosen may then be
+/// slowed, its direction kept: see [Units that drive](self#units-that-drive).
 pub fn choose(
     me: &Mover,
     limits: &Kinematics,
@@ -615,10 +636,42 @@ fn sample(problem: &Problem, scratch: &Scratch, top: i64, horizon: i64, pruning:
             search.consider((centre.0 + i64::from(off.x), centre.1 + i64::from(off.y)));
         }
     }
-    Velocity {
+    let best = Velocity {
         x: search.best.0 as i32,
         y: search.best.1 as i32,
+    };
+    slow_for_the_nose(problem, &search, best)
+}
+
+/// The velocity `chosen` by the search, or, for a unit that drives through its
+/// turns and whose nose would take it into a neighbour before it could stop, a
+/// slower one the same way: see [Units that drive](self#units-that-drive).
+fn slow_for_the_nose(problem: &Problem, search: &Search, chosen: Velocity) -> Velocity {
+    let Turning::Driving { pivot } = problem.limits.turning else {
+        return chosen;
+    };
+    let brake = problem.limits.brake;
+    if brake == 0 {
+        return chosen;
     }
+    let Some(toward) = Angle::of(i64::from(chosen.x), i64::from(chosen.y)) else {
+        return chosen;
+    };
+    // The heading the mover will have after this tick's turn.
+    let nose = problem.me.heading.turn_toward(toward, problem.limits.turn);
+    let left = nose.between(toward).unsigned_abs();
+    if left == 0 || left > u64::from(pivot.0) {
+        return chosen;
+    }
+    let speed = chosen.speed();
+    let along = Velocity::of(nose, speed);
+    // The ticks it takes to stop, and one more, in thousandths.
+    let stop = (i64::from(speed.div_ceil(brake)) + 1) * 1000;
+    let touch = search.neighbour_touch((i64::from(along.x), i64::from(along.y)));
+    if touch.is_none_or(|t| t >= stop) {
+        return chosen;
+    }
+    Velocity::of(toward, slowed_for_turn(speed, toward - nose))
 }
 
 /// The search for the cheapest sample, and the best it has found so far.
@@ -707,6 +760,22 @@ impl Search<'_> {
             earliest = earliest.min(walls);
         }
         Some(earliest)
+    }
+
+    /// The earliest touch of a neighbour, not of a wall, for a unit going at
+    /// `v`, in thousandths of a tick, counted as
+    /// [`time_to_touch`](Search::time_to_touch) counts it: `None` if there is
+    /// none within the horizon.
+    fn neighbour_touch(&self, v: (i64, i64)) -> Option<i64> {
+        let stops = self.stops_at(v);
+        self.near
+            .iter()
+            .filter_map(|near| {
+                // As in `time_to_touch`: below 2^28.
+                let u = (near.base.0 + 8 * v.0, near.base.1 + 8 * v.1);
+                near_time(near, u, self.horizon).filter(|&t| t < stops)
+            })
+            .min()
     }
 
     /// When the unit would stop, going at `v`, in thousandths of a tick: the
@@ -979,7 +1048,7 @@ mod tests {
             accel: top,
             brake: top,
             turn: Angle::HALF,
-            turning: crate::motion::Turning::Slowing,
+            turning: Turning::Slowing,
         }
     }
 
