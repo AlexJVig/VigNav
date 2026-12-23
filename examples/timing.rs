@@ -22,7 +22,7 @@ use std::time::Instant;
 
 use vignav::{
     AgentId, AgentSpec, Angle, Crowd, CrowdSettings, Event, Follow, FollowSettings, Kinematics,
-    Layer, Location, Mover, NavMesh, ObstacleKind, Path, Point, Status, Terrain, assign,
+    Layer, Location, Mover, NavMesh, ObstacleKind, Path, Point, Status, Terrain, Turning, assign,
 };
 
 // The town and the order of the last crowd line are the ones the tests use.
@@ -432,10 +432,9 @@ fn main() {
     }
 
     // A thousand units on routes between random places they can reach, for
-    // 600 ticks (30 s at 20 ticks a second). A tick is the three calls a game
-    // makes for each unit still on its way; routes are found beforehand.
+    // 600 ticks (30 s at 20 ticks a second). Routes are found beforehand. The
+    // second line has the same units on the same routes, driving.
     let limits = Kinematics::per_second(500, 5000, 5000, 10_000, 6000, 20);
-    let settings = FollowSettings::default();
     let mut movers: Vec<(Mover, Follow)> = Vec::new();
     while movers.len() < 1000 {
         let (from, to) = (spots[rng.below(spots.len())], spots[rng.below(spots.len())]);
@@ -445,26 +444,18 @@ fn main() {
             movers.push((Mover::new(from, heading), follow));
         }
     }
-    let mut ticks = Vec::new();
-    for tick in 0..600_u64 {
-        let began = Instant::now();
-        for (mover, follow) in &mut movers {
-            if follow.status() == Status::Moving || mover.speed > 0 {
-                let want = follow.want(mover, &limits);
-                mover.step(&mesh, &limits, want);
-                follow.update(&mesh, mover, &settings, tick);
-            }
-        }
-        ticks.push(began.elapsed().as_secs_f64() * 1e3);
-    }
-    let arrived = movers
-        .iter()
-        .filter(|(mover, follow)| follow.status() == Status::Arrived && mover.speed == 0)
-        .count();
-    ticks.sort_by(f64::total_cmp);
-    println!(
-        "1000 units following routes for 600 ticks: median tick {:.2} ms, 95th percentile {:.2} ms, worst {:.2} ms; {arrived} arrived",
-        ticks[300], ticks[570], ticks[599]
+    let same_movers = movers.clone();
+    follow_run(
+        "1000 units following routes for 600 ticks",
+        &mesh,
+        movers,
+        limits,
+    );
+    follow_run(
+        "1000 driving units following routes for 600 ticks",
+        &mesh,
+        same_movers,
+        limits.driving(Angle::HALF),
     );
 
     // Crowds: units that steer round each other as well as follow routes, on
@@ -500,15 +491,17 @@ fn main() {
             army.push((start, route(start, goal)));
         }
     }
-    // The line after it runs the same crowd, so it draws its headings from a
-    // copy of the generator as it is here, and the generator the lines below
-    // read is as it would be without it.
+    // The two lines after it run the same crowd, so each draws its headings
+    // from a copy of the generator as it is here, and the generator the lines
+    // below read is as it would be without them.
     let mut heading_rng = Rng(rng.0);
+    let mut driving_rng = Rng(rng.0);
     crowd_run(
         "(a) two armies of 250 crossing, 1200 ticks",
         &mesh,
         &army,
         1200,
+        Turning::Slowing,
         &mut rng,
     );
 
@@ -545,9 +538,21 @@ fn main() {
         &level,
         &level_army,
         1200,
+        Turning::Slowing,
         &mut heading_rng,
     );
     drop(level);
+
+    // (a) once more on the first mesh, with every unit driving through its
+    // turns: a pivot of a half turn, so that none ever stands to turn.
+    crowd_run(
+        "(a) the same two armies, driving, 1200 ticks",
+        &mesh,
+        &army,
+        1200,
+        Turning::Driving { pivot: Angle::HALF },
+        &mut driving_rng,
+    );
 
     // (b) 2000 units spread over the map, each going to a random place.
     let mut spread: Vec<(Location, Option<Path>)> = Vec::new();
@@ -561,6 +566,7 @@ fn main() {
         &mesh,
         &spread,
         300,
+        Turning::Slowing,
         &mut rng,
     );
 
@@ -597,6 +603,7 @@ fn main() {
         &mesh,
         &idle,
         100,
+        Turning::Slowing,
         &mut rng,
     );
 
@@ -611,16 +618,49 @@ fn main() {
     );
 }
 
+/// Takes each unit along its route, with no crowd, for 600 ticks and prints
+/// how long a tick took and how many units arrived. A tick is the three calls
+/// a game makes for each unit still on its way.
+fn follow_run(label: &str, mesh: &NavMesh, mut movers: Vec<(Mover, Follow)>, limits: Kinematics) {
+    let settings = FollowSettings::default();
+    let mut ticks = Vec::new();
+    for tick in 0..600_u64 {
+        let began = Instant::now();
+        for (mover, follow) in &mut movers {
+            if follow.status() == Status::Moving || mover.speed > 0 {
+                let want = follow.want(mover, &limits);
+                mover.step(mesh, &limits, want);
+                follow.update(mesh, mover, &settings, tick);
+            }
+        }
+        ticks.push(began.elapsed().as_secs_f64() * 1e3);
+    }
+    let arrived = movers
+        .iter()
+        .filter(|(mover, follow)| follow.status() == Status::Arrived && mover.speed == 0)
+        .count();
+    ticks.sort_by(f64::total_cmp);
+    println!(
+        "{label}: median tick {:.2} ms, 95th percentile {:.2} ms, worst {:.2} ms; {arrived} arrived",
+        ticks[300], ticks[570], ticks[599]
+    );
+}
+
 /// Runs a crowd of units, each at a place and on a route if it has one, for
-/// `ticks` ticks, and prints how long a tick took and what it allocated.
+/// `ticks` ticks, and prints how long a tick took and what it allocated. Every
+/// unit turns as `turning` says.
 fn crowd_run(
     label: &str,
     mesh: &NavMesh,
     units: &[(Location, Option<Path>)],
     ticks: u64,
+    turning: Turning,
     rng: &mut Rng,
 ) {
-    let limits = Kinematics::per_second(500, 5000, 5000, 10_000, 6000, 20);
+    let limits = Kinematics {
+        turning,
+        ..Kinematics::per_second(500, 5000, 5000, 10_000, 6000, 20)
+    };
     let spec = AgentSpec {
         layer: 0,
         limits,

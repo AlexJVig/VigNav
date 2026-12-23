@@ -1699,9 +1699,10 @@ test fails and prints the new value. Update it only when the change is meant.
 For speed, `cargo run --release --example timing` prints rough timings of
 route queries, obstacle changes (600 laid at once, and one on and off), routes
 among those obstacles, cost areas, generation, `cast`, `move_along`,
-`walls_near` and a thousand units following routes, on a map the size of a
-large one, and of the spots round a goal and who takes which, for 50 and 200
-units. The cost-area lines lay 300 more shapes of the size of the 600, at a
+`walls_near` and a thousand units following routes (and the same thousand
+again, driving through their turns), on a map the size of a large one, and of
+the spots round a goal and who takes which, for 50 and 200 units. The
+cost-area lines lay 300 more shapes of the size of the 600, at a
 cost of 3000, over a copy of the mesh with the 600. They give the time to lay
 them at once; the time of one cost area on and off, on the mesh with the 600
 and no cost area, as the line for one obstacle (an `Avoid` one) is measured;
@@ -1714,7 +1715,8 @@ the same two armies again on a copy of the map with a height of 0 at every
 vertex, where a crowd tells levels apart, though there is only one: 271 arrive
 and no tick allocates, as without heights, and a median tick takes about
 0.05 ms longer, 0.97 to 1.01 ms against 0.93 to 0.96 ms, measured at a load of
-6 to 20), 2000 units with random goals, ten groups of 50, and 500 standing
+6 to 20; and once more without heights, every unit driving through its turns),
+2000 units with random goals, ten groups of 50, and 500 standing
 still. As a game
 does, it gives a unit that reports `Stalled` or `NeedsRoute` a new route,
 planned from the polygon the unit is on (for a member of a group, a route to
@@ -1731,7 +1733,14 @@ time, with no limit. It takes a median tick of 0.06 ms (measured at a load of
 3 to 8), and 57 of the 60 units arrive, with 78 new routes. A swap of spots
 finds a route, so this line allocates in the ticks in which members swap, and
 the others do not: 0.03 allocations a tick after the tenth, and at most 10 in
-a tick.
+a tick. The two lines of driving units, with a pivot of a half turn, stand
+beside the same lines with slowing units. Each time that follows is the range,
+over five runs of the example, of the median tick of a run, measured at a load
+of 5 to 14. The thousand followers take 0.34 to 0.38 ms driving, with 600
+arrived, against 0.33 to 0.35 ms, with 598: about 6 per cent longer. The two
+armies take 0.94 to 0.96 ms driving against 0.92 to 0.94 ms, about 3 per cent
+longer; 309 arrive, with 252 new routes, against 271 and 361, and no tick
+allocates after the tenth.
 
 ## License
 
