@@ -4,6 +4,7 @@
 
 use super::support::*;
 use super::town_map::{Order, Town};
+use vignav::avoid::{self, AvoidSettings, Neighbour, Wish};
 
 /// The fingerprint of the routes below. CI runs this on Linux, macOS and
 /// Windows, so a platform that computes anything differently fails here.
@@ -1676,4 +1677,825 @@ fn moving_a_map_of_two_storeys_moves_every_answer_by_as_much() {
 #[test]
 fn the_same_maps_of_two_storeys_built_twice_answer_the_same() {
     assert_eq!(height_answers(p(0, 0)), height_answers(p(0, 0)));
+}
+
+// ------------------------------------------------------------ driving units
+
+/// What the answers of `turning_answers` must hold for their fingerprint to be
+/// worth recording, each count read from the public API. Only the units whose
+/// kind drives through its turns (`Turning::Driving`) count, but for the last
+/// few.
+#[derive(Default, PartialEq, Eq, Debug)]
+struct TurningCounts {
+    /// Unit-ticks in which a scripted mover moved, without slowing, while it
+    /// faced more than a quarter turn off the way it was asked to go. A unit
+    /// that slows for its turns only brakes there.
+    turned_away: usize,
+    /// Ticks in which a mover asked for speed stood because the turn left was
+    /// more than its pivot.
+    stood_for_pivot: usize,
+    /// Ticks in which a follower, more than its stopping distance and its
+    /// turning radius from its goal, with no corner ahead, asked less than top
+    /// speed of a unit that did not face the way it wanted: the turn cap.
+    turn_cap: usize,
+    /// Ticks in which a follower asked less than top speed of a unit that
+    /// headed straight at a corner, with room to stop further on: the corner
+    /// pace.
+    corner_pace: usize,
+    /// Ticks in which a follower within its turning radius of its goal, with a
+    /// quarter turn or more to make, asked for 1 mm a tick: the end of the way.
+    end_of_way: usize,
+    /// Followers, those that arrived, those whose route turns more than a
+    /// quarter turn at a corner, those that start facing more than a quarter
+    /// turn off their first leg, and those sent to a goal inside a circle that
+    /// they turn in at top speed.
+    followers: usize,
+    arrived: usize,
+    sharp: usize,
+    turned_about: usize,
+    inside_circle: usize,
+    /// Problems for which `avoid::choose` answers a lower speed for a driving
+    /// unit than for the same unit made to slow for its turns.
+    blocked_nose: usize,
+    /// Units of a crowd that arrived, of those that slow for their turns and
+    /// of those that drive, and the groups that arrived whole.
+    slowing_arrived: usize,
+    driving_arrived: usize,
+    groups_arrived: usize,
+}
+
+/// The radius, in micrometres, of the circle a unit turns in at top speed: its
+/// speed over its turn in radians a tick. 683,565,276 is 2^32 / 2π.
+fn turning_radius_um(limits: &Kinematics) -> i64 {
+    i64::from(limits.top_speed) * 683_565_276 / i64::from(limits.turn.0)
+}
+
+/// How far apart two places in micrometres are, rounded down.
+fn apart_um(a: (i64, i64), b: (i64, i64)) -> i64 {
+    let (dx, dy) = (i128::from(a.0 - b.0), i128::from(a.1 - b.1));
+    (dx * dx + dy * dy).unsigned_abs().isqrt() as i64
+}
+
+/// The way from one place in micrometres to another, or `None` if they are one.
+fn way(from: (i64, i64), to: (i64, i64)) -> Option<Angle> {
+    Angle::of(to.0 - from.0, to.1 - from.1)
+}
+
+/// A place on the plan, in micrometres.
+fn in_um(q: Point) -> (i64, i64) {
+    (i64::from(q.x) * 1000, i64::from(q.y) * 1000)
+}
+
+/// An angle from nothing to a whole turn.
+fn any_way(rng: &mut Rng) -> Angle {
+    Angle((rng.below(1 << 16) as u32) << 16)
+}
+
+/// The width and depth of a [`Yard`].
+const YARD_WIDTH: Coord = 54 * M;
+const YARD_DEPTH: Coord = 28 * M;
+
+/// A yard for driving units, made from a seed: 54 m by 28 m of open ground
+/// with three walls 2 to 3 m thick that lean as they reach in from the south,
+/// the north and the south, each leaving 7 to 9 m to get round its end, two
+/// boxes of 1 to 2 m, and four patches of ground to avoid. Walls, boxes and
+/// patches are obstacles laid over it.
+struct Yard {
+    mesh: NavMesh,
+    rng: Rng,
+    origin: Point,
+    /// Where each wall meets the side it reaches in from, and how thick it is.
+    walls: [(Coord, Coord); 3],
+}
+
+impl Yard {
+    /// The yard of `seed`, with its corner at `origin`. What it holds does not
+    /// depend on where that is.
+    fn new(seed: u64, origin: Point) -> Self {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut mesh = Map::open(54, 28).moved_to(origin).navmesh();
+        let at = |x: Coord, y: Coord| p(origin.x + x, origin.y + y);
+        let mut walls = [(0, 0); 3];
+        let mut edit = mesh.edit_obstacles();
+        for (k, wall) in walls.iter_mut().enumerate() {
+            let x = (12 + 16 * k as Coord) * M;
+            let thick = 2 * M + rng.below(1001) as Coord;
+            let lean = 3 * M + rng.below(1001) as Coord;
+            let gap = 7 * M + rng.below(2001) as Coord;
+            let shape = if k == 1 {
+                [
+                    at(x + lean, gap),
+                    at(x + lean + thick, gap),
+                    at(x + thick, YARD_DEPTH),
+                    at(x, YARD_DEPTH),
+                ]
+            } else {
+                [
+                    at(x, 0),
+                    at(x + thick, 0),
+                    at(x + thick + lean, YARD_DEPTH - gap),
+                    at(x + lean, YARD_DEPTH - gap),
+                ]
+            };
+            edit.add(&shape, ObstacleKind::Blocked).unwrap();
+            *wall = (x, thick);
+        }
+        for left in [4 * M, 37 * M] {
+            let x = left + rng.below(2001) as Coord;
+            let y = 11 * M + rng.below(3001) as Coord;
+            let side = M + rng.below(1001) as Coord;
+            let shape = [
+                at(x, y),
+                at(x + side, y),
+                at(x + side, y + side),
+                at(x, y + side),
+            ];
+            edit.add(&shape, ObstacleKind::Blocked).unwrap();
+        }
+        // Patches east of the first wall's foot, so that the way round its end
+        // is bare.
+        for _ in 0..4 {
+            let x = 22 * M + rng.below(32_000) as Coord;
+            let y = rng.below(YARD_DEPTH as usize) as Coord;
+            let reach = M + rng.below(1501) as Coord;
+            let shape = [
+                at(x - reach, y),
+                at(x, y - reach),
+                at(x + reach, y),
+                at(x, y + reach),
+            ];
+            edit.add(&shape, ObstacleKind::Avoid).unwrap();
+        }
+        drop(edit);
+        Self {
+            mesh,
+            rng,
+            origin,
+            walls,
+        }
+    }
+
+    /// The ground nearest to a place given from the yard's corner.
+    fn near(&self, x: Coord, y: Coord) -> Location {
+        let q = p(self.origin.x + x, self.origin.y + y);
+        self.mesh.nearest(q, 2 * M).expect("there is ground near")
+    }
+
+    /// A random place on the ground, to the millimetre.
+    fn spot(&mut self) -> Location {
+        loop {
+            let q = p(
+                self.origin.x + self.rng.below(YARD_WIDTH as usize) as Coord,
+                self.origin.y + self.rng.below(YARD_DEPTH as usize) as Coord,
+            );
+            if let Some(at) = self.mesh.nearest(q, 0) {
+                return at;
+            }
+        }
+    }
+}
+
+/// A wish for a scripted mover that faces `facing`: to stop, to go to what is
+/// behind it (within an eighth of a turn of straight back), or to go any way at
+/// part of its top speed, at its top speed or at twice that.
+fn scripted_wish(rng: &mut Rng, facing: Angle, top: u32) -> Velocity {
+    let any = any_way(rng);
+    match rng.below(7) {
+        0 => Velocity::ZERO,
+        1 | 2 => {
+            let off = Angle((rng.below(1 << 16) as u32) << 14);
+            Velocity::of(facing + Angle::HALF + off - Angle(1 << 29), top)
+        }
+        3 => Velocity::of(any, rng.below(top as usize) as u32),
+        4 => Velocity::of(any, 2 * top),
+        _ => Velocity::of(any, top),
+    }
+}
+
+/// A mover of each of the three kinds with each of the three pivots, from a
+/// random place of the yard, stepped through 400 ticks of wishes, each held for
+/// up to 30 ticks: every place, heading, speed and move.
+fn drive_movers(yard: &mut Yard, answers: &mut Answers, counts: &mut TurningCounts) {
+    for (_, kind) in turning_kinds() {
+        for (_, pivot) in pivots() {
+            let limits = kind.driving(pivot);
+            let start = yard.spot();
+            let mut mover = Mover::new(start, any_way(&mut yard.rng));
+            let (mut want, mut held) = (Velocity::ZERO, 0);
+            for _ in 0..400 {
+                if held == 0 {
+                    held = 1 + yard.rng.below(30);
+                    want = scripted_wish(&mut yard.rng, mover.heading, limits.top_speed);
+                }
+                held -= 1;
+                let speed = mover.speed;
+                let toward =
+                    Angle::of(i64::from(want.x), i64::from(want.y)).unwrap_or(mover.heading);
+                let moved = mover.step(&yard.mesh, &limits, want);
+                let left = mover.heading.between(toward).unsigned_abs();
+                counts.turned_away += usize::from(
+                    moved != Velocity::ZERO
+                        && mover.speed >= speed
+                        && left > u64::from(Angle::QUARTER.0),
+                );
+                counts.stood_for_pivot +=
+                    usize::from(want.speed() > 0 && mover.speed == 0 && left > u64::from(pivot.0));
+                answers.location(mover.at);
+                answers.exact.push(mover.exact());
+                answers.plain.extend([
+                    i64::from(mover.speed),
+                    i64::from(mover.heading.0),
+                    i64::from(moved.x),
+                    i64::from(moved.y),
+                ]);
+            }
+        }
+    }
+}
+
+/// Counts what lowers the speed that the route of a driving unit asks for, this
+/// tick: the turn cap, the corner pace or the end of the way, each only where
+/// nothing else in [`Follow::want`] can.
+fn count_wants(run: &Drive, counts: &mut TurningCounts) {
+    let (follow, mover, limits) = (&run.follow, &run.mover, &run.limits);
+    if follow.status() != Status::Moving {
+        return;
+    }
+    let want = follow.want(mover, limits);
+    let Some(toward) = Angle::of(i64::from(want.x), i64::from(want.y)) else {
+        return;
+    };
+    let Some(&target) = follow.points().get(follow.next_index()) else {
+        return;
+    };
+    let (here, corner) = (mover.exact(), in_um(target));
+    let ahead = apart_um(here, corner);
+    let radius = turning_radius_um(limits);
+    // With this far to go or more, stopping there allows top speed.
+    let top = i64::from(limits.top_speed);
+    let stop = top * (top + i64::from(limits.brake)) / (2 * i64::from(limits.brake));
+    // A velocity of top speed can be a micrometre short of it, each axis being
+    // rounded.
+    let slower = want.speed() + 10 < limits.top_speed;
+    // A thousandth of a turn.
+    let straight = (1_u64 << 32) / 1_000;
+    let off = mover.heading.between(toward).unsigned_abs();
+    if follow.next_index() + 1 == follow.points().len() {
+        counts.turn_cap += usize::from(slower && off > straight && ahead > stop + radius);
+        let after = mover.heading.turn_toward(toward, limits.turn);
+        counts.end_of_way += usize::from(
+            ahead < radius
+                && after.between(toward).unsigned_abs() >= u64::from(Angle::QUARTER.0)
+                && (999..=1000).contains(&want.speed()),
+        );
+    } else {
+        // Neither of the other two can lower the speed here. The turn cap
+        // allows top speed to a unit that faces this near the way it wants
+        // and aims 70 mm off or more, which it does with the corner 200 mm
+        // off. Stopping on the goal allows it with 1 m of route to spare.
+        let at_corner = way(here, corner)
+            .is_some_and(|to| mover.heading.between(to).unsigned_abs() <= straight);
+        counts.corner_pace += usize::from(
+            slower
+                && off <= straight
+                && at_corner
+                && ahead > 200_000
+                && follow.left(mover) * 1000 > stop + 1_000_000,
+        );
+    }
+}
+
+/// Whether a route turns more than a quarter turn at one of its corners.
+fn turns_sharply(points: &[Point]) -> bool {
+    points.windows(3).any(|w| {
+        let (a, b, c) = (in_um(w[0]), in_um(w[1]), in_um(w[2]));
+        let (Some(coming), Some(going)) = (way(a, b), way(b, c)) else {
+            return false;
+        };
+        coming.between(going).unsigned_abs() > u64::from(Angle::QUARTER.0)
+    })
+}
+
+/// Whether `goal` lies inside one of the two circles that a unit facing
+/// `heading` at `start` turns in at top speed, one on each hand.
+fn inside_a_turning_circle(start: Point, heading: Angle, goal: Point, limits: &Kinematics) -> bool {
+    let radius = turning_radius_um(limits);
+    [Angle::QUARTER, -Angle::QUARTER].iter().any(|&hand| {
+        let out = Velocity::of(heading + hand, radius as u32);
+        let (x, y) = in_um(start);
+        let centre = (x + i64::from(out.x), y + i64::from(out.y));
+        apart_um(centre, in_um(goal)) < radius
+    })
+}
+
+/// A follower of each of the three kinds with each of the three pivots on each
+/// of five routes on the yard: across it round two walls; round one wall and
+/// back to the side it came from; to a goal behind the unit; to a goal beside
+/// and behind it, inside a circle it turns in; and from the far side round the
+/// end of the middle wall. The second and fourth give `stall_ticks` the time of
+/// a half turn. Every tick's place, heading, speed and status.
+fn drive_followers(yard: &mut Yard, answers: &mut Answers, counts: &mut TurningCounts) {
+    let (first, thick) = yard.walls[0];
+    for (_, kind) in turning_kinds() {
+        for (_, pivot) in pivots() {
+            let limits = kind.driving(pivot);
+            // Three fifths of the radius of its turn at top speed.
+            let off = (turning_radius_um(&limits) * 3 / 5_000) as Coord;
+            let routes = [
+                (((4 * M, 4 * M), (37 * M, 4 * M)), Angle::QUARTER),
+                (
+                    ((first - M, 3 * M), (first + thick + M, 3 * M)),
+                    Angle::ZERO,
+                ),
+                (((23 * M, 20 * M), (23 * M, 3 * M)), Angle::QUARTER),
+                (
+                    ((23 * M, 12 * M), (23 * M + off, 12 * M - off)),
+                    Angle::QUARTER,
+                ),
+                (((50 * M, 24 * M), (23 * M, 24 * M)), Angle::HALF),
+            ];
+            for (route, (((x, y), (to_x, to_y)), heading)) in routes.into_iter().enumerate() {
+                let (start, goal) = (yard.near(x, y), yard.near(to_x, to_y));
+                let path = yard
+                    .mesh
+                    .find_path_between(start, goal)
+                    .expect("there is a way round the walls");
+                check_route(&yard.mesh, &path, start.point, goal.point);
+                answers.plain.push(path.points.len() as i64);
+                answers.points.extend(path.points.iter().copied());
+                counts.followers += 1;
+                counts.sharp += usize::from(turns_sharply(&path.points));
+                let first_leg = way(in_um(path.points[0]), in_um(path.points[1]));
+                counts.turned_about += usize::from(first_leg.is_some_and(|leg| {
+                    heading.between(leg).unsigned_abs() > u64::from(Angle::QUARTER.0)
+                }));
+                counts.inside_circle += usize::from(inside_a_turning_circle(
+                    start.point,
+                    heading,
+                    goal.point,
+                    &limits,
+                ));
+
+                let follow = Follow::new(path);
+                let mut run = Drive::new(&yard.mesh, start, heading, follow, limits);
+                if route % 2 == 1 {
+                    run.settings = run.settings.with_turn_time(&limits);
+                }
+                for _ in 0..600 {
+                    count_wants(&run, counts);
+                    run.tick();
+                    if run.follow.status() != Status::Moving && run.mover.speed == 0 {
+                        break;
+                    }
+                }
+                counts.arrived += usize::from(run.follow.status() == Status::Arrived);
+                for sample in &run.trace {
+                    answers.location(sample.at);
+                    answers.exact.push(sample.exact);
+                    answers.plain.extend([
+                        sample.speed.into(),
+                        sample.heading.0.into(),
+                        sample.status as i64,
+                        sample.next as i64,
+                    ]);
+                }
+                answers.plain.push(run.trace.len() as i64);
+            }
+        }
+    }
+}
+
+/// Problems for `avoid::choose` for a driving unit of each kind and pivot, at
+/// eight headings round places of the yard, with its nearest walls, a
+/// neighbour or two ahead of its nose or beside it, and six ways to want to go:
+/// every answer. The same problem is asked for the unit made to slow for its
+/// turns, only to count.
+fn choose_for_drivers(yard: &mut Yard, answers: &mut Answers, counts: &mut TurningCounts) {
+    let settings = AvoidSettings::default();
+    let mut walls = Vec::new();
+    for (_, kind) in turning_kinds() {
+        for (_, pivot) in pivots() {
+            let limits = kind.driving(pivot);
+            let slowing = Kinematics {
+                turning: Turning::Slowing,
+                ..limits
+            };
+            let top = limits.top_speed;
+            for k in 0..8_u32 {
+                let heading = Angle((k << 29) + yard.rng.below(1 << 28) as u32);
+                let at = yard.spot();
+                let near = yard.mesh.walls_near(at, 6 * M);
+                avoid::nearest_walls(at.point, &near, 8, &mut walls);
+                answers.location(at);
+                for scene in 0..4 {
+                    let mut me = Mover::new(at, heading);
+                    me.speed = [top, top / 2, 0][yard.rng.below(3)];
+                    me.velocity = Velocity::of(heading, me.speed);
+                    let here = me.exact();
+                    // A unit whose edge is `gap` millimetres from this one's,
+                    // the way `way` from it.
+                    let neighbour = |way: Angle, gap: usize, radius: Coord, velocity: Velocity| {
+                        let out = (limits.radius + radius) as u32 * 1000 + gap as u32 * 1000;
+                        let out = Velocity::of(way, out);
+                        Neighbour {
+                            at: (here.0 + i64::from(out.x), here.1 + i64::from(out.y)),
+                            velocity,
+                            radius,
+                            weight: 1,
+                            standing: false,
+                        }
+                    };
+                    let theirs = [500, limits.radius][yard.rng.below(2)];
+                    let near_by = 100 + yard.rng.below(2_900);
+                    let further = 3_000 + yard.rng.below(7_000);
+                    let hand = [Angle::QUARTER, -Angle::QUARTER][yard.rng.below(2)];
+                    let beside = neighbour(
+                        heading + hand,
+                        near_by / 2,
+                        theirs,
+                        Velocity::of(heading, top / 2),
+                    );
+                    let ahead = neighbour(heading, near_by, theirs, Velocity::ZERO);
+                    let neighbours = match scene {
+                        0 => vec![ahead],
+                        1 => vec![beside],
+                        2 => vec![ahead, beside],
+                        _ => vec![neighbour(
+                            heading,
+                            further,
+                            theirs,
+                            Velocity::of(heading + Angle::HALF, top / 2),
+                        )],
+                    };
+                    for turn in [
+                        Angle::ZERO,
+                        Angle(1 << 28),
+                        -Angle(1 << 28),
+                        Angle::QUARTER,
+                        -Angle::QUARTER,
+                        Angle::HALF,
+                    ] {
+                        let wish = Wish {
+                            velocity: Velocity::of(heading + turn, top),
+                            left: if yard.rng.below(4) == 0 {
+                                2_000 + yard.rng.below(8_000) as u32
+                            } else {
+                                u32::MAX
+                            },
+                            waited: yard.rng.below(40) as u32,
+                        };
+                        let ask = |limits: &Kinematics| {
+                            avoid::choose(&me, limits, 1, wish, &neighbours, &walls, &settings)
+                        };
+                        let chosen = ask(&limits);
+                        counts.blocked_nose += usize::from(chosen.speed() < ask(&slowing).speed());
+                        answers
+                            .plain
+                            .extend([i64::from(chosen.x), i64::from(chosen.y)]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One unit of a crowd of `drive_crowd`: what it can do, where it starts and
+/// where it is sent.
+struct Member {
+    limits: Kinematics,
+    start: Location,
+    goal: Location,
+}
+
+/// The three ways a unit of a crowd turns: driving with a pivot of a half turn,
+/// driving with a quarter turn, and slowing for its turns.
+fn turned_three_ways(limits: Kinematics) -> [Kinematics; 3] {
+    [
+        limits.driving(Angle::HALF),
+        limits.driving(Angle::QUARTER),
+        limits,
+    ]
+}
+
+/// Units of the given kinds, each at a place of `places` at least the two
+/// radii and half a metre from those before it, and each sent to a place of
+/// `places` of its own.
+fn members(kinds: &[Kinematics], places: &[Location], rng: &mut Rng) -> Vec<Member> {
+    let mut members: Vec<Member> = Vec::new();
+    for &limits in kinds {
+        let start = loop {
+            let at = places[rng.below(places.len())];
+            let clear = members.iter().all(|other| {
+                let need = limits.radius + other.limits.radius + M / 2;
+                dist(at.point, other.start.point) >= i64::from(need)
+            });
+            if clear {
+                break at;
+            }
+        };
+        members.push(Member {
+            limits,
+            start,
+            goal: places[rng.below(places.len())],
+        });
+    }
+    members
+}
+
+/// The members of a group of the given kinds, standing within 5 m of one of
+/// `places`, the first of them sent to a place at least 8 m from it.
+fn group_members(kinds: &[Kinematics], places: &[Location], rng: &mut Rng) -> Vec<Member> {
+    let base = places[rng.below(places.len())].point;
+    let near: Vec<Location> = places
+        .iter()
+        .copied()
+        .filter(|at| dist(at.point, base) <= 5_000)
+        .collect();
+    let far: Vec<Location> = places
+        .iter()
+        .copied()
+        .filter(|at| dist(at.point, base) >= 8_000)
+        .collect();
+    let mut group = members(kinds, &near, rng);
+    group[0].goal = far[rng.below(far.len())];
+    group
+}
+
+/// A crowd on `mesh` run for 600 ticks: `alone`, each sent by a route of its
+/// own, and `together`, sent as one group to spots round the goal of the first
+/// of them. Every tick's places, velocities, headings, statuses and events.
+fn drive_crowd(
+    mesh: &NavMesh,
+    alone: &[Member],
+    together: &[Member],
+    rng: &mut Rng,
+    answers: &mut Answers,
+    counts: &mut TurningCounts,
+) {
+    let mut crowd = Crowd::new(CrowdSettings::default());
+    let mut slowing = Vec::new();
+    let mut add = |crowd: &mut Crowd, member: &Member, rng: &mut Rng| {
+        let spec = AgentSpec {
+            layer: 0,
+            limits: member.limits,
+            weight: 1,
+        };
+        let id = crowd.add(spec, member.start, any_way(rng));
+        slowing.push(member.limits.turning == Turning::Slowing);
+        id
+    };
+    for member in alone {
+        let id = add(&mut crowd, member, rng);
+        match mesh.find_path_between(member.start, member.goal) {
+            Some(path) => {
+                crowd.set_route(id, Follow::new(path));
+            }
+            None => answers.plain.push(-1),
+        }
+    }
+    let ids: Vec<AgentId> = together
+        .iter()
+        .map(|member| add(&mut crowd, member, rng))
+        .collect();
+    let (first, goal) = (together[0].start, together[0].goal);
+    let spots = mesh.spots_round(first, goal.point, ids.len(), 1_500);
+    let sent = mesh
+        .find_path_between(first, goal)
+        .filter(|_| spots.len() == ids.len())
+        .and_then(|path| {
+            let from: Vec<Point> = together.iter().map(|member| member.start.point).collect();
+            let to: Vec<Point> = spots.iter().map(|spot| spot.point).collect();
+            let mine: Vec<Location> = assign(&from, &to).iter().map(|&k| spots[k]).collect();
+            mine.iter().for_each(|&spot| answers.location(spot));
+            crowd.move_group(&[mesh], &ids, path, &mine)
+        });
+    answers
+        .plain
+        .push(sent.map_or(-1, |group| group.index() as i64));
+
+    let mut events = Vec::new();
+    let mut again = vec![0; slowing.len()];
+    for _ in 0..600 {
+        crowd.tick(&[mesh], &mut events);
+        record_crowd(answers, &crowd, &events);
+        for &event in &events {
+            match event {
+                Event::Arrived(id) => {
+                    if slowing[id.index() as usize] {
+                        counts.slowing_arrived += 1;
+                    } else {
+                        counts.driving_arrived += 1;
+                    }
+                }
+                Event::GroupArrived(_) => counts.groups_arrived += 1,
+                // As a game does: a new route from the unit's own place, to
+                // its spot if it is in a group, up to three times.
+                Event::Stalled(id) | Event::NeedsRoute(id) if again[id.index() as usize] < 3 => {
+                    again[id.index() as usize] += 1;
+                    let from = crowd.agent(id).unwrap().at;
+                    match crowd.spot(id) {
+                        Some(spot) => {
+                            if let Some(path) = mesh.find_path_between(from, spot) {
+                                crowd.set_member_route(id, path);
+                            }
+                        }
+                        None => {
+                            // The units sent alone were added first.
+                            let path = alone
+                                .get(id.index() as usize)
+                                .and_then(|member| mesh.find_path_between(from, member.goal));
+                            if let Some(path) = path {
+                                crowd.set_route(id, Follow::new(path));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The two crowds of one seed. In a maze, 20 m by 14 m with 14 per cent of it
+/// blocked, shrunk by half a metre and with three patches of ground to avoid:
+/// 18 small units turned three ways, and a group of six of them. On open ground,
+/// 40 m by 30 m with four walls 2 to 3 m thick and three patches of ground to
+/// avoid: small units, units of the town's two kinds, turned three ways, and a
+/// group of six small ones.
+fn drive_crowds(seed: u64, origin: Point, answers: &mut Answers, counts: &mut TurningCounts) {
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let at = |x: Coord, y: Coord| p(origin.x + x, origin.y + y);
+    let diamond = |x: Coord, y: Coord, reach: Coord| {
+        [
+            at(x - reach, y),
+            at(x, y - reach),
+            at(x + reach, y),
+            at(x, y + reach),
+        ]
+    };
+
+    let [small, town_small, town_large] = turning_kinds().map(|(_, limits)| limits);
+
+    // The maze.
+    let map = Map::random(&mut rng, 20, 14, 14).moved_to(origin);
+    let mut mesh = map.terrain().generate(&Layer::new(500, 250)).unwrap();
+    let mut edit = mesh.edit_obstacles();
+    for _ in 0..3 {
+        let (x, y) = (rng.below(20_000) as Coord, rng.below(14_000) as Coord);
+        edit.add(&diamond(x, y, 1_500), ObstacleKind::Avoid)
+            .unwrap();
+    }
+    drop(edit);
+    let places: Vec<Location> = (0..map.blocked.len())
+        .filter(|&cell| !map.blocked[cell])
+        .filter_map(|cell| mesh.nearest(map.centre(cell), 0))
+        .collect();
+    let three = turned_three_ways(small);
+    let alone = members(&three.repeat(6), &places, &mut rng);
+    let together = group_members(&three.repeat(2), &places, &mut rng);
+    drive_crowd(&mesh, &alone, &together, &mut rng, answers, counts);
+
+    // The open ground.
+    let mut mesh = Map::open(40, 30).moved_to(origin).navmesh();
+    let mut edit = mesh.edit_obstacles();
+    for k in 0..4 {
+        let x = (8 + 8 * k) * M + rng.below(2_001) as Coord;
+        let y = 6 * M + rng.below(14_001) as Coord;
+        let (thick, long) = (
+            2 * M + rng.below(1_001) as Coord,
+            3 * M + rng.below(3_001) as Coord,
+        );
+        let wall = [
+            at(x, y),
+            at(x + thick, y),
+            at(x + thick, y + long),
+            at(x, y + long),
+        ];
+        edit.add(&wall, ObstacleKind::Blocked).unwrap();
+    }
+    for _ in 0..3 {
+        let (x, y) = (rng.below(40_000) as Coord, rng.below(30_000) as Coord);
+        edit.add(&diamond(x, y, 2_000), ObstacleKind::Avoid)
+            .unwrap();
+    }
+    drop(edit);
+    let places: Vec<Location> = (0..600)
+        .filter_map(|_| {
+            let (x, y) = (rng.below(38_000) as Coord, rng.below(28_000) as Coord);
+            mesh.nearest(at(M + x, M + y), 0)
+        })
+        .collect();
+    let mut kinds = turned_three_ways(town_large).to_vec();
+    kinds.extend(turned_three_ways(town_small).repeat(2));
+    kinds.extend(turned_three_ways(small).repeat(4));
+    let alone = members(&kinds, &places, &mut rng);
+    let together = group_members(&turned_three_ways(small).repeat(2), &places, &mut rng);
+    drive_crowd(&mesh, &alone, &together, &mut rng, answers, counts);
+}
+
+/// What units that drive through their turns do, on yards, a maze and open
+/// ground made from seeds 1 and 2, with obstacles laid and the corner of each at
+/// `origin`: movers stepped through wishes, followers on routes round walls,
+/// the answers of `avoid::choose`, and crowds that mix them with units that
+/// slow for their turns. What is asked and what is answered does not depend on
+/// `origin`, except by being moved by it.
+fn turning_answers(origin: Point) -> (Answers, TurningCounts) {
+    let mut answers = Answers::default();
+    let mut counts = TurningCounts::default();
+    for seed in 1..=2_u64 {
+        let mut yard = Yard::new(seed, origin);
+        drive_movers(&mut yard, &mut answers, &mut counts);
+        drive_followers(&mut yard, &mut answers, &mut counts);
+        choose_for_drivers(&mut yard, &mut answers, &mut counts);
+        drive_crowds(seed, origin, &mut answers, &mut counts);
+    }
+    (answers, counts)
+}
+
+/// The fingerprint of the answers above, with the maps at the origin. Like the
+/// others, it must come out the same on every platform, and changes only when
+/// what a mover, a follower, avoidance or a crowd does with units that drive is
+/// meant to change.
+const RECORDED_TURNING: u64 = 0x0f53_bbda_5255_751d;
+
+#[test]
+fn driving_units_match_the_recorded_fingerprint() {
+    let (answers, counts) = turning_answers(p(0, 0));
+    // FNV-1a over every number of every answer.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |value: i64| {
+        for byte in value.to_le_bytes() {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    answers.plain.iter().for_each(|&n| mix(n));
+    answers.points.iter().for_each(|q| {
+        mix(q.x.into());
+        mix(q.y.into());
+    });
+    answers.exact.iter().for_each(|&(x, y)| {
+        mix(x);
+        mix(y);
+    });
+    // The answers must be worth fingerprinting: units that drive moving while
+    // turned away and standing for their pivot, each of the three rules of a
+    // follower and the one of avoidance at work, followers on sharp corners,
+    // U-turns and goals inside their circle, and crowds in which units that
+    // drive and units that slow arrive, and groups that arrive whole.
+    assert!(answers.plain.len() > 200_000, "{}", answers.plain.len());
+    assert!(
+        counts.turned_away > 150 && counts.stood_for_pivot > 400,
+        "{counts:?}"
+    );
+    assert!(
+        counts.turn_cap > 150 && counts.corner_pace > 15 && counts.end_of_way > 30,
+        "{counts:?}"
+    );
+    assert!(
+        counts.followers == 90 && counts.arrived >= 80 && counts.sharp >= 12,
+        "{counts:?}"
+    );
+    assert!(
+        counts.turned_about >= 24 && counts.inside_circle >= 12,
+        "{counts:?}"
+    );
+    assert!(counts.blocked_nose > 500, "{counts:?}");
+    assert!(
+        counts.slowing_arrived >= 12 && counts.driving_arrived >= 30 && counts.groups_arrived >= 1,
+        "{counts:?}"
+    );
+    assert_eq!(
+        hash, RECORDED_TURNING,
+        "driving units changed; if that is intended, set RECORDED_TURNING to {hash:#018x}"
+    );
+}
+
+#[test]
+fn moving_the_map_moves_every_driving_unit_by_as_much() {
+    let offset = p(-123_457, 98_761);
+    let ((here, here_counts), (there, there_counts)) =
+        (turning_answers(p(0, 0)), turning_answers(offset));
+    // Headings, speeds, statuses, events and counts stay as they are.
+    assert_eq!(here.plain, there.plain);
+    assert_eq!(here_counts, there_counts);
+    let moved = |q: &Point| p(q.x + offset.x, q.y + offset.y);
+    assert_eq!(
+        here.points.iter().map(moved).collect::<Vec<_>>(),
+        there.points
+    );
+    let moved_exact = |&(x, y): &(i64, i64)| {
+        (
+            x + i64::from(offset.x) * 1000,
+            y + i64::from(offset.y) * 1000,
+        )
+    };
+    assert_eq!(
+        here.exact.iter().map(moved_exact).collect::<Vec<_>>(),
+        there.exact
+    );
+}
+
+#[test]
+fn the_same_driving_units_built_twice_answer_the_same() {
+    assert_eq!(turning_answers(p(0, 0)), turning_answers(p(0, 0)));
 }
