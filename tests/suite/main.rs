@@ -21,6 +21,7 @@ mod cost_following;
 mod costs;
 mod crowd_levels;
 mod determinism;
+mod firm;
 mod following;
 mod generation;
 mod groups;

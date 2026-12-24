@@ -29,13 +29,16 @@
 //! run.
 //!
 //! 1. **Snapshot.** Each unit at rest decides whether it is going home (see
-//!    [Going home](#going-home)). Units that are going home and getting
-//!    nowhere then swap homes with mates (see [Swapping
+//!    [Going home](#going-home)); one that [stands firm](#standing-firm)
+//!    neither waits nor goes. Each unit counts the ticks it has been at rest,
+//!    neither on a route that is moving nor going home. Units that are going
+//!    home and getting nowhere then swap homes with mates (see [Swapping
 //!    homes](#going-home)): they are taken in ascending id order, and a unit
 //!    that swapped takes no other swap that tick, so this is the one step that
 //!    depends on the order of the units. Then each unit's exact position,
-//!    velocity, radius and weight, and whether it is *on its way*: it has a
-//!    route and the route is [`Moving`](Status::Moving), or it is going home.
+//!    velocity, radius and weight, whether it stands firm, and whether it is
+//!    *on its way*: it has a route and the route is
+//!    [`Moving`](Status::Moving), or it is going home.
 //!    If [`wait_ticks`](CrowdSettings::wait_ticks) is above 0, also where the
 //!    route of each unit that is on its way steers it, as a vector from the
 //!    unit to its next corner. On a mesh with heights, a unit is at home only on
@@ -68,9 +71,12 @@
 //!    it gives way to a unit that is going to run into it. It takes the same
 //!    share of the avoidance as any other unit does, by weight; units that
 //!    are on their way choose first, and what they chose does not depend on
-//!    what the units at rest choose. A unit that has been held up for a while
-//!    pays more for standing still ([`Weights::restless`](crate::Weights)), so
-//!    that two units that each wait for the other do not wait for ever. If
+//!    what the units at rest choose. A unit that [stands
+//!    firm](#standing-firm) chooses nothing: its velocity is zero, and a unit
+//!    that chooses takes the whole of the avoidance against it. A unit that
+//!    has been held up for a while pays more for standing still
+//!    ([`Weights::restless`](crate::Weights)), so that two units that each
+//!    wait for the other do not wait for ever. If
 //!    `wait_ticks` is above 0, a unit on its way also decides, from the
 //!    snapshot and the neighbours it has just looked at, whether a unit ahead
 //!    that is on its way holds it up (see [Waiting](#waiting)). A unit on another
@@ -80,12 +86,14 @@
 //! 6. **Separation.** Every pair of units whose centres are now closer than
 //!    their radii together are pushed apart, along the line between their
 //!    centres, by `stiffness` thousandths of the overlap, shared in eighths
-//!    by weight as in avoidance: the lighter unit moves more. Pushes are
-//!    summed in whole micrometres and each unit is moved once, by
-//!    [`Mover::push`], so the order of the pairs does not matter. Centres
-//!    that coincide are pushed along x, the lower id toward -x. On a mesh with
-//!    heights, units on different levels are not pushed (see
-//!    [Levels](#levels)).
+//!    by weight as in avoidance: the lighter unit moves more. A unit that
+//!    [stands firm](#standing-firm) takes none of the push, and nor does a
+//!    member of a group that has arrived, of one with a mate that has not (see
+//!    [Groups](#groups)). Pushes are summed in whole micrometres and each unit
+//!    is moved once, by [`Mover::push`], so the order of the pairs does not
+//!    matter. Centres that coincide are pushed along x, the lower id toward
+//!    -x. On a mesh with heights, units on different levels are not pushed
+//!    (see [Levels](#levels)).
 //! 7. **Update.** Each unit's route looks at where it got to. Events come out
 //!    in id order, and for each unit in the order things happened:
 //!    [`Event::Corner`] for every corner passed (those skipped count), then
@@ -183,11 +191,12 @@
 //! by default) a member that is on its way and has got no nearer its spot for
 //! that many ticks, and again when it would report [`Stalled`](Event::Stalled),
 //! asks to swap spots with a mate: a member of the same group that walks on the
-//! same layer, has arrived and is not going home, and has not swapped in this
-//! tick. Of those mates for which the two together are nearer to the spots
-//! they would have than to those they have (the squares of the two distances,
-//! from where each stands, sum to less), it takes the one whose spot is nearest
-//! to it, then the one that stands nearest to it, then the lowest id, or, if it
+//! same layer, has arrived, is not going home and does not [stand
+//! firm](#standing-firm), and has not swapped in this tick. Of those mates for
+//! which the two together are nearer to the spots they would have than to
+//! those they have (the squares of the two distances, from where each stands,
+//! sum to less), it takes the one whose spot is nearest to it, then the one
+//! that stands nearest to it, then the lowest id, or, if it
 //! has no route to that spot over its own mesh, the next. The two exchange
 //! spots, so no spot is lost or given twice, and a member never has a spot of
 //! another layer (a spot is a point, and a point of one layer's ground need not
@@ -226,12 +235,12 @@
 //! unit's and not its group's, so a unit goes on going back after its group
 //! has arrived and gone.
 //!
-//! A unit at rest more than `home_reach` (300 mm) from its home waits until
-//! it is quiet: no unit that is on its way, not counting those going home
-//! themselves, has been within `home_quiet_reach` (4 m) of it for `home_quiet`
-//! ticks (20, a second). Then, if home is in
-//! [`line_of_sight`](NavMesh::line_of_sight), it goes home: it asks for the
-//! velocity that is straight at home and stops on it, and
+//! A unit at rest more than `home_reach` (300 mm) from its home, and not
+//! [standing firm](#standing-firm), waits until it is quiet: no unit that is
+//! on its way, not counting those going home themselves, has been within
+//! `home_quiet_reach` (4 m) of it for `home_quiet` ticks (20, a second). Then,
+//! if home is in [`line_of_sight`](NavMesh::line_of_sight), it goes home: it
+//! asks for the velocity that is straight at home and stops on it, and
 //! [`choose`](crate::avoid::choose)s as any unit does, among the others and
 //! the walls. There is no route, and nothing is allocated. It stops within
 //! `follow.arrive_reach` of home. If its distance has not fallen by that much
@@ -239,14 +248,14 @@
 //! place it is at for its home; if home goes out of sight it waits again.
 //! Members of a band may swap homes before they give up: see below.
 //!
-//! Other units treat a unit that is going home as one that is on its way:
-//! they steer round it, and units at rest give way to it. A unit going home
-//! does not push the units at rest that are in their places (within
-//! `home_reach` of their own homes), which it goes round, and which count as
-//! standing; they gave way to the others and went back, and a unit that
-//! pushed them would send each of them on its way back in turn. It does not
-//! count as traffic for another unit that waits to go home, so that units
-//! that are going home do not keep each other waiting.
+//! Other units treat a unit that is going home as one that is on its way: they
+//! steer round it, and units at rest give way to it, but for those that stand
+//! firm. A unit going home does not push the units at rest that are in their
+//! places (within `home_reach` of their own homes), which it goes round, and
+//! which count as standing; they gave way to the others and went back, and a
+//! unit that pushed them would send each of them on its way back in turn. It
+//! does not count as traffic for another unit that waits to go home, so that
+//! units that are going home do not keep each other waiting.
 //!
 //! **Swapping homes.** A spot of a group is a hole in a formation that
 //! the members that are in place can close round: a member that arrived,
@@ -259,8 +268,9 @@
 //! outlasts the group. A unit of a band that is going home and has got no
 //! nearer by `follow.arrive_reach` in `home_swap_after` ticks (20, one
 //! second), and again when it would give up, asks to swap homes with a mate:
-//! a unit of the same band that walks on the same layer, at rest and not going
-//! home, with a home. A home is a point, and a point of one layer's ground need
+//! a unit of the same band that walks on the same layer, at rest, not going
+//! home and not [standing firm](#standing-firm), with a home. A home is a
+//! point, and a point of one layer's ground need
 //! not be ground of another layer's, where a group has more than one class of
 //! unit: a unit that took the home of a mate of another layer could have no
 //! sight of it over its own mesh, and would wait for ever. Of those
@@ -319,6 +329,40 @@
 //! 3 groups of 48 arrive whole where 5 do, and 471 of 480 units sent one by
 //! one with new routes arrive where 474 do), and a larger one, units left
 //! further off. `Coord::MAX` turns going home off.
+//!
+//! # Standing firm
+//!
+//! A unit that fires, builds or is rooted should stay where it is. A game tells
+//! it to stand firm with [`Crowd::set_firm`], and releases it with the same
+//! call; [`Crowd::is_firm`] reads what was set. The unit *stands firm* while it
+//! was told to and is at rest, which is while it is not on a route that is
+//! still [`Moving`](Status::Moving): it has arrived, been stopped or never been
+//! sent, or it has reported [`Stalled`](Event::Stalled) or
+//! [`NeedsRoute`](Event::NeedsRoute). Then:
+//!
+//! - it makes room for nobody: it takes a velocity of zero (one that still has
+//!   speed brakes to a halt), and a unit that chooses takes the whole of the
+//!   avoidance against it ([`Neighbour::standing`](crate::Neighbour::standing));
+//! - it takes none of a push, and the other unit takes all of it. Of two units
+//!   that stand firm and overlap, the one that has been at rest longer takes
+//!   none, and two that have been at rest as long share the push as other units
+//!   do. A unit that the game puts somewhere with [`Crowd::place`] has been at
+//!   rest from then;
+//! - it does not walk home, and one that was walking home stops. It keeps its
+//!   home, and once it is released it goes there, if it is away, as any unit
+//!   does;
+//! - it is not taken as a mate for a swap of homes or of spots.
+//!
+//! On its way, a unit that was told to stand firm is as any other unit, and it
+//! stands firm when it comes to rest. With no unit told to stand firm, a crowd
+//! does what it did before there was the call, bit for bit.
+//!
+//! What it does not do. A unit that stands firm is not a wall: units that are
+//! pressed against it by others behind them can overlap it. Routes know nothing
+//! of units, so a game that wants routes to go round a unit that stands firm
+//! lays an [`Avoid`](crate::ObstacleKind::Avoid) area under it. A goal where a
+//! unit would overlap one that stands firm cannot be reached: the unit sent
+//! there stops beside it and reports [`Stalled`](Event::Stalled).
 //!
 //! # Levels
 //!
@@ -406,12 +450,14 @@
 //!   [Levels](#levels)).
 //! - **Holding a place.** A unit at rest gives way, as a unit that is on its
 //!   way does, and goes back to its home when it is quiet (see [Going
-//!   home](#going-home)). A game that wants a unit to hold its place gives it
-//!   a weight a good deal more than the others (a hundred times is enough to
-//!   take none of the avoidance), and one that wants it back at its place at
-//!   once sends it there.
+//!   home](#going-home)). When a unit holds its place is the game's to say: it
+//!   tells the unit to stand firm, and releases it (see [Standing
+//!   firm](#standing-firm)). A game that wants a unit back at its place at once
+//!   sends it there.
 //! - **Moving a unit out of a doorway.** The crowd moves a unit at rest only
-//!   to give way and by separation. Clearing a doorway is the game's choice.
+//!   to give way, to go home and by separation, and a unit that stands firm
+//!   only where it overlaps another that stands firm. Clearing a doorway is
+//!   the game's choice.
 //!
 //! Avoidance is sampled, so units can still touch in crowds; separation
 //! resolves that. Two units head on in a gap one unit wide cannot both pass,
@@ -451,7 +497,9 @@ pub struct AgentSpec {
     pub limits: Kinematics,
     /// How heavy it is. Of two units that meet, each takes a share of the
     /// avoidance in proportion to the other's weight, so a heavy unit holds
-    /// its line and a light one steps aside. Equal weights share equally.
+    /// its line and a light one steps aside. Equal weights share equally. A
+    /// unit that stands firm (see [`Crowd::set_firm`]) takes none of it,
+    /// whatever the weights.
     pub weight: u16,
 }
 
@@ -563,9 +611,10 @@ pub struct CrowdSettings {
     /// does what it did without this setting.
     ///
     /// A *mate* is a member of the same group, on the same layer, that has
-    /// [arrived](Status::Arrived), is not going home and is not in another
-    /// swap in this tick, and with which the swap brings the two nearer to the
-    /// spots they would have: the squares of the two distances, from where each
+    /// [arrived](Status::Arrived), is not going home, does not [stand
+    /// firm](crate::crowd#standing-firm) and is not in another swap in this
+    /// tick, and with which the swap brings the two nearer to the spots they
+    /// would have: the squares of the two distances, from where each
     /// stands to its spot after the swap, sum to less than before. Of such
     /// mates the member takes the one whose spot is nearest to it, then the
     /// one that stands nearest to it, then the lowest id; and if it has no
@@ -597,9 +646,10 @@ pub struct CrowdSettings {
     pub spot_swap_after: u32,
     /// How far, in millimetres, a unit at rest may be from its home before it
     /// goes back: more than this, and it waits for it to be quiet. It goes
-    /// until it is within `follow.arrive_reach`. See [`Crowd::home`] and
-    /// [Going home](crate::crowd#going-home). `Coord::MAX` turns going home
-    /// off.
+    /// until it is within `follow.arrive_reach`. A unit that [stands
+    /// firm](crate::crowd#standing-firm) does not go back while it does. See
+    /// [`Crowd::home`] and [Going home](crate::crowd#going-home).
+    /// `Coord::MAX` turns going home off.
     pub home_reach: Coord,
     /// How many ticks in a row a unit that is away from home waits, with no
     /// unit on its way within `home_quiet_reach` of it, before it goes back.
@@ -891,6 +941,14 @@ struct Agent {
     swapped: bool,
     /// What it asks for this tick, going home and getting nowhere.
     stuck: Stuck,
+    /// The game has told it to stand firm (see [`Crowd::set_firm`]). It is in
+    /// effect only while the unit is at rest: see [`Agent::stands_firm`].
+    firm: bool,
+    /// For how many ticks it has been at rest: 0 while it is on its way or
+    /// going home, and when the game [`place`](Crowd::place)s it, and one more
+    /// each tick that it is not. Of two units that stand firm and overlap, the
+    /// one with more holds.
+    rested: u32,
 }
 
 /// What is known of the height of the ground at a unit's home. A home is a
@@ -925,6 +983,12 @@ impl Agent {
         self.group.is_some()
             && !self.homing
             && self.follow.as_ref().map(Follow::status) == Some(Status::Arrived)
+    }
+
+    /// Whether it stands firm: it was told to, and it is at rest, which is to
+    /// say not on a route that is still [`Moving`](Status::Moving).
+    fn stands_firm(&self) -> bool {
+        self.firm && !self.on_its_way()
     }
 
     /// What it can do now: its own limits, with a top speed no more than its
@@ -989,10 +1053,18 @@ impl Agent {
     /// home differ by no more than `follow.level_gap` plus the distance (see
     /// [`same_level`]). It sees home only by a walk that arrives on that level.
     /// A unit under its home, say, is away from home, and has no sight of it.
+    ///
+    /// A unit that stands firm neither waits nor goes: one that was walking
+    /// home stops, and keeps its home.
     fn decide_home(&mut self, settings: &CrowdSettings, mesh: &NavMesh) {
         self.waiting = false;
         self.swapped = false;
         self.stuck = Stuck::No;
+        if self.stands_firm() {
+            self.homing = false;
+            self.quiet = 0;
+            return;
+        }
         let Some(home) = self.home.filter(|_| !self.on_its_way()) else {
             self.homing = false;
             self.quiet = 0;
@@ -1133,6 +1205,8 @@ struct Body {
     /// that it goes the same way. `None` for a unit that is not on its way, and
     /// for every unit when `wait_ticks` is 0.
     wants: Option<(i64, i64)>,
+    /// It stands firm: it will not move out of any unit's way.
+    firm: bool,
 }
 
 /// Points sorted into square cells by counting sort, so that the points near
@@ -1335,6 +1409,8 @@ impl Crowd {
             swaps: 0,
             swapped: false,
             stuck: Stuck::No,
+            firm: false,
+            rested: 0,
         });
         id
     }
@@ -1373,9 +1449,10 @@ impl Crowd {
 
     /// Drops a unit's route. It brakes to a halt, and from then on is at
     /// rest: it gives way to others that come near it, in proportion to its
-    /// weight, and has no [home](Crowd::home) to go back to. A unit in a group
-    /// leaves it, and its band: see [`move_group`](Crowd::move_group). Returns
-    /// whether the unit is in the crowd.
+    /// weight (unless it [stands firm](crate::crowd#standing-firm)), and has
+    /// no [home](Crowd::home) to go back to. A unit in a group leaves it, and
+    /// its band: see [`move_group`](Crowd::move_group). Returns whether the
+    /// unit is in the crowd.
     pub fn stop(&mut self, id: AgentId) -> bool {
         let Some(slot) = self.slot(id) else {
             return false;
@@ -1387,6 +1464,49 @@ impl Crowd {
         true
     }
 
+    /// Tells a unit to stand firm, as a unit that fires, builds or is rooted
+    /// does, or releases it: see [Standing
+    /// firm](crate::crowd#standing-firm). Returns whether the unit is in the
+    /// crowd.
+    ///
+    /// A unit that stands firm, while it is at rest, makes room for nobody,
+    /// takes none of a push from another unit and does not walk home. It is
+    /// at rest while it is not on a route that is still
+    /// [`Moving`](Status::Moving): when it has arrived, been
+    /// [`stop`](Crowd::stop)ped or never been sent, and also when it has
+    /// reported [`Stalled`](Event::Stalled) or
+    /// [`NeedsRoute`](Event::NeedsRoute). Others go round it. It keeps its
+    /// [home](Crowd::home), and goes back to it, as any unit does, once it is
+    /// released.
+    ///
+    /// It can be set at any time, and stays set until it is cleared:
+    /// [`set_route`](Crowd::set_route), [`stop`](Crowd::stop),
+    /// [`place`](Crowd::place) and a group leave it as it is. It has no effect
+    /// while the unit is on a route that is still moving, so the unit walks as
+    /// it would, and stands firm when it has come to rest.
+    ///
+    /// It does not stop a unit where it is: one that still has speed brakes to
+    /// a halt as any unit does. It is not a wall: units that are pressed
+    /// against it by others behind them can overlap it. Routes know nothing of
+    /// it, so a game that wants routes to go round a unit that stands firm
+    /// lays an [`Avoid`](crate::ObstacleKind::Avoid) area under it.
+    pub fn set_firm(&mut self, id: AgentId, firm: bool) -> bool {
+        let Some(slot) = self.slot(id) else {
+            return false;
+        };
+        self.agents[slot].firm = firm;
+        true
+    }
+
+    /// Whether a unit was told to stand firm, with
+    /// [`set_firm`](Crowd::set_firm), and has not been released since. It is
+    /// what the game set, not whether it is in effect: a unit on its way that
+    /// was told to stand firm does not stand yet. `false` for a unit that is
+    /// not in the crowd.
+    pub fn is_firm(&self, id: AgentId) -> bool {
+        self.slot(id).is_some_and(|slot| self.agents[slot].firm)
+    }
+
     /// Puts a unit somewhere else: the game moved it by its own rules. See
     /// [`Mover::place`]. The route is kept, and reports
     /// [`NeedsRoute`](Event::NeedsRoute) if the unit is further than
@@ -1394,7 +1514,9 @@ impl Crowd {
     /// going, or if it is nearer and cannot see where it was going and
     /// straight walks show that the route is cut (see [`Follow::update`]). The
     /// place is the unit's [home](Crowd::home), until a route that it is on
-    /// arrives.
+    /// arrives. The unit is new to the place: its count of ticks at rest
+    /// starts again, so that of two units that [stand
+    /// firm](crate::crowd#standing-firm) the one that was there holds.
     /// Returns whether the unit is in the crowd.
     pub fn place(&mut self, id: AgentId, at: Location) -> bool {
         let Some(slot) = self.slot(id) else {
@@ -1406,6 +1528,7 @@ impl Crowd {
         agent.home = Some(at.point);
         agent.home_ground = HomeGround::Of(at.poly);
         agent.swaps = 0;
+        agent.rested = 0;
         true
     }
 
@@ -1489,8 +1612,9 @@ impl Crowd {
     /// Members steer round each other as they steer round any unit. A member
     /// that has arrived holds its spot against a mate that has not in
     /// separation (the one still walking, or going back to its spot, takes the
-    /// whole push), but in avoidance it gives way like any unit at rest, so
-    /// that when the group has arrived its members can be a few metres from
+    /// whole push), but in avoidance it gives way like any unit at rest
+    /// (unless it [stands firm](crate::crowd#standing-firm)), so that when the
+    /// group has arrived its members can be a few metres from
     /// their spots. A member's spot is its [home](Crowd::home) once it has
     /// arrived, and a member that is more than `home_reach` from it goes back
     /// when it is quiet, with its status still [`Arrived`](Status::Arrived)
@@ -1750,6 +1874,9 @@ impl Crowd {
     /// [`Event::Stalled`] or [`Event::NeedsRoute`] since, or is not in the
     /// crowd. See [`CrowdSettings::home_reach`].
     ///
+    /// A unit that [stands firm](crate::crowd#standing-firm) keeps its home,
+    /// and does not go back to it until it is released.
+    ///
     /// It is a point. On a mesh with heights the unit's home is also on a level,
     /// the ground it was set on, and a unit is at home only there (see
     /// [Levels](crate::crowd#levels)); the point does not say which.
@@ -1930,14 +2057,15 @@ fn swap_homes(settings: &CrowdSettings, agents: &mut [Agent]) {
 }
 
 /// Swaps the home of the unit in `slot`, which is going home and getting
-/// nowhere, with a mate's, if there is a mate that it should. Neither is in
-/// a group that is still walking, and neither has swapped the most it may.
-/// The mate is of the same band and walks on the same layer, is at rest and
-/// not going home, has a home, and has not swapped this tick; the unit is
-/// nearer to the mate's home than to its own, and the two are, taken together,
-/// nearer to their homes after the swap (the squares of the distances sum to
-/// less). Of such mates it takes the one whose home is nearest to the unit,
-/// then the one nearest to it, then the lowest id. Returns whether it swapped.
+/// nowhere, with a mate's, if there is a mate that it should. Neither is in a
+/// group that is still walking, and neither has swapped the most it may. The
+/// mate is of the same band and walks on the same layer, is at rest and not
+/// going home, does not stand firm, has a home, and has not swapped this tick;
+/// the unit is nearer to the mate's home than to its own, and the two are,
+/// taken together, nearer to their homes after the swap (the squares of the
+/// distances sum to less). Of such mates it takes the one whose home is
+/// nearest to the unit, then the one nearest to it, then the lowest id.
+/// Returns whether it swapped.
 ///
 /// A home is a point, and a point of one layer's ground need not be ground of
 /// another layer's: a home beside a wall where a large unit cannot stand, or
@@ -1969,6 +2097,7 @@ fn swap_with_mate(settings: &CrowdSettings, agents: &mut [Agent], slot: usize) -
             || mate.swaps >= settings.home_swaps
             || mate.on_its_way()
             || mate.group.is_some()
+            || mate.firm
         {
             continue;
         }
@@ -2004,8 +2133,8 @@ fn swap_with_mate(settings: &CrowdSettings, agents: &mut [Agent], slot: usize) -
     true
 }
 
-/// Step 1: which units are going home, and what each unit looks like to the
-/// others.
+/// Step 1: which units are going home, how long each has been at rest, and
+/// what each unit looks like to the others.
 fn snapshot(
     settings: &CrowdSettings,
     agents: &mut [Agent],
@@ -2016,6 +2145,12 @@ fn snapshot(
     for agent in agents.iter_mut() {
         agent.decide_home(settings, meshes[usize::from(agent.spec.layer)]);
         stuck |= agent.stuck != Stuck::No;
+        // Counted after `decide_home`, which says whether it goes home.
+        agent.rested = if agent.on_its_way() || agent.homing {
+            0
+        } else {
+            agent.rested.saturating_add(1)
+        };
     }
     if stuck {
         swap_homes(settings, agents);
@@ -2035,6 +2170,7 @@ fn snapshot(
         } else {
             None
         },
+        firm: agent.stands_firm(),
     }));
 }
 
@@ -2163,7 +2299,8 @@ fn choose_velocities(
 
 /// One unit's turn of [`choose_velocities`]: what it would like, and what it
 /// chooses among the others and the walls. An active unit marks the units at
-/// rest near it in `disturbed`.
+/// rest near it in `disturbed`. A unit that stands firm chooses nothing: its
+/// velocity is zero.
 fn choose_one(
     round: &Round,
     i: usize,
@@ -2184,6 +2321,11 @@ fn choose_one(
     } = *round;
     let mesh = meshes[usize::from(agent.spec.layer)];
     let limits = agent.limits();
+    // A unit that stands firm makes room for nobody.
+    if agent.stands_firm() {
+        agent.waited = 0;
+        return Velocity::ZERO;
+    }
 
     // How long it has been held up: the ticks it was on its way, or going
     // home, and went slower than an eighth of its top speed, less those it
@@ -2285,10 +2427,10 @@ fn choose_one(
             velocity: body.velocity,
             radius: body.radius,
             weight: body.weight,
-            // A unit at rest takes its share of the avoidance by weight, as
-            // any other does: it gives way. A game that wants one to hold
-            // its place makes it heavy.
-            standing: homing && body.settled,
+            // A unit that stands firm will not move, nor will a unit in its
+            // place that one going home passes. Every other unit, one at rest
+            // too, takes its share of the avoidance by weight.
+            standing: (homing && body.settled) || body.firm,
         }
     }));
 
@@ -2432,14 +2574,23 @@ fn separate(
             let overlap = (together - distance) as u128;
             let total = overlap * stiffness / 1000;
             // This unit takes its share, in eighths, of the push that the
-            // two share by weight; the other unit takes the rest. A member
-            // of a group that has arrived holds its spot against a mate that
-            // has not: the one still walking takes the whole push.
+            // two share by weight; the other unit takes the rest. A unit that
+            // stands firm takes none of it, and of two that do, the one that
+            // has been at rest longer takes none. A member of a group that
+            // has arrived holds its spot against a mate that has not: the one
+            // still walking takes the whole push.
             let mates = agents[i].group.is_some() && agents[i].group == agents[j].group;
-            let k = match (mates, agents[i].holds(), agents[j].holds()) {
-                (true, true, false) => 0,
-                (true, false, true) => 8,
-                _ => avoid::share(agents[i].spec.weight, agents[j].spec.weight) as u128,
+            let (rest_i, rest_j) = (agents[i].rested, agents[j].rested);
+            let k = match (agents[i].stands_firm(), agents[j].stands_firm()) {
+                (true, false) => 0,
+                (false, true) => 8,
+                (true, true) if rest_i > rest_j => 0,
+                (true, true) if rest_i < rest_j => 8,
+                _ => match (mates, agents[i].holds(), agents[j].holds()) {
+                    (true, true, false) => 0,
+                    (true, false, true) => 8,
+                    _ => avoid::share(agents[i].spec.weight, agents[j].spec.weight) as u128,
+                },
             };
             let (mine, theirs) = (total * k / 8, total * (8 - k) / 8);
             let (push_i, push_j) = if distance == 0 {
@@ -2552,13 +2703,14 @@ fn update_routes(
 /// with a mate if there is one that it should, and returns whether it did.
 ///
 /// The mate is of the same group and layer, has arrived and is not going home,
-/// has a spot, has not swapped in this tick, and is such that the member and
-/// the mate are, taken together, nearer to their spots after the swap than
-/// before (the squares of the two distances, from where each stands to the spot
-/// it would have, sum to less; so two that have swapped do not swap back while
-/// they stand where they did). Of such mates the member takes the one whose
-/// spot is nearest to it, then the one nearest to it, then the lowest id; and
-/// if it has no route over its own mesh to that spot, the next.
+/// does not stand firm, has a spot, has not swapped in this tick, and is such
+/// that the member and the mate are, taken together, nearer to their spots
+/// after the swap than before (the squares of the two distances, from where
+/// each stands to the spot it would have, sum to less; so two that have
+/// swapped do not swap back while they stand where they did). Of such mates
+/// the member takes the one whose spot is nearest to it, then the one nearest
+/// to it, then the lowest id; and if it has no route over its own mesh to that
+/// spot, the next.
 ///
 /// The member gets that route, from where it stands, and the spot, and no
 /// home until it arrives. The mate keeps its status and has the member's spot
@@ -2587,6 +2739,7 @@ fn swap_spots(agents: &mut [Agent], meshes: &[&NavMesh], gap: Coord, slot: usize
                 || mate.spec.layer != layer
                 || mate.homing
                 || mate.swapped
+                || mate.firm
                 || mate.follow.as_ref().map(Follow::status) != Some(Status::Arrived)
             {
                 continue;
@@ -3449,6 +3602,131 @@ mod tests {
         }
     }
 
+    // ------------------------------------------------------ standing firm
+    //
+    // What the crowd keeps for a unit that was told to stand firm, and the
+    // swaps that do not take it. What it does among other units is in
+    // `tests/suite/firm.rs`.
+
+    #[test]
+    fn a_unit_stands_firm_only_at_rest_and_counts_the_ticks_it_has_rested() {
+        // One unit, on the centre, added and not yet ticked.
+        let mut scene = Scene::new(0, CrowdSettings::default(), false);
+        let id = scene.units[0];
+        assert_eq!(scene.crowd.agents[0].rested, 0);
+        scene.run(5);
+        assert_eq!(scene.crowd.agents[0].rested, 5);
+        // Told at rest, it stands firm at once.
+        assert!(!scene.crowd.agents[0].stands_firm());
+        assert!(scene.crowd.set_firm(id, true));
+        assert!(scene.crowd.agents[0].stands_firm());
+        // Sent, it is on its way: it was told, but does not stand, and counts
+        // nothing.
+        let to = p(CENTRE.x + 3000, CENTRE.y);
+        let route = scene.mesh.find_path_toward(CENTRE, to, 500).unwrap();
+        assert!(scene.crowd.set_route(id, Follow::new(route)));
+        assert!(scene.crowd.is_firm(id));
+        assert!(!scene.crowd.agents[0].stands_firm());
+        scene.run(1);
+        assert_eq!(scene.crowd.agents[0].rested, 0);
+        // It goes, arrives, and stands again, and counts from there.
+        for _ in 0..100 {
+            scene.run(1);
+            if scene.events.contains(&Event::Arrived(id)) {
+                break;
+            }
+            assert_eq!(scene.crowd.agents[0].rested, 0);
+        }
+        assert!(scene.events.contains(&Event::Arrived(id)));
+        assert!(scene.crowd.agents[0].stands_firm());
+        scene.run(3);
+        assert_eq!(scene.crowd.agents[0].rested, 3);
+        // Released, it goes on counting.
+        assert!(scene.crowd.set_firm(id, false));
+        assert!(!scene.crowd.agents[0].stands_firm());
+        scene.run(1);
+        assert_eq!(scene.crowd.agents[0].rested, 4);
+    }
+
+    #[test]
+    fn a_unit_going_home_is_not_at_rest_until_it_is_told_to_stand_firm() {
+        // One unit, pushed 2200 mm below its home: after `home_quiet` ticks it
+        // goes, and a unit on its way home counts nothing. Told to stand firm,
+        // it stops going, and counts again.
+        let mut scene = Scene::new(0, CrowdSettings::default(), false);
+        scene.push_out(0, 0);
+        let quiet = scene.crowd.settings.home_quiet;
+        scene.run(quiet + 5);
+        assert!(scene.crowd.agents[0].homing);
+        assert_eq!(scene.crowd.agents[0].rested, 0);
+        assert!(scene.crowd.set_firm(scene.units[0], true));
+        scene.run(1);
+        assert!(!scene.crowd.agents[0].homing);
+        assert_eq!(scene.crowd.agents[0].rested, 1);
+        assert_eq!(scene.crowd.home(scene.units[0]), Some(CENTRE));
+    }
+
+    #[test]
+    fn a_mate_that_stands_firm_is_not_taken_for_a_swap_of_homes() {
+        // The scene of
+        // `a_unit_walled_out_swaps_homes_with_the_nearest_mate_of_its_own_layer`,
+        // where the order of the mates is 3, 5, 2. With unit 3 told to stand
+        // firm it takes unit 5, and with units 3 and 5 it takes unit 2. A
+        // unit that stands firm is not moved either: not by unit 0, which
+        // cannot push it.
+        for (firm, partner) in [(&[3][..], 5), (&[3, 5][..], 2)] {
+            let mut scene = Scene::new(1, CrowdSettings::default(), true);
+            for &k in firm {
+                assert!(scene.crowd.set_firm(scene.units[k], true));
+            }
+            let (_, _, others) = first_swap(&mut scene);
+            assert_eq!(others, [partner], "firm: {firm:?}");
+            watch(&mut scene, 600, 8);
+            for &k in firm {
+                assert_eq!(scene.places()[k], scene.spots[k], "firm: {firm:?}");
+                assert_eq!(scene.crowd.home(scene.units[k]), Some(scene.spots[k]));
+                assert_eq!(scene.crowd.agents[k].swaps, 0, "firm: {firm:?}");
+            }
+        }
+        // With all eight told, there is no mate: unit 0 gives up and takes the
+        // place it is at, and no other home changes.
+        let mut scene = Scene::new(1, CrowdSettings::default(), true);
+        for k in 1..9 {
+            assert!(scene.crowd.set_firm(scene.units[k], true));
+        }
+        scene.push_out(0, 1);
+        let (changes, _) = watch(&mut scene, 800, 0);
+        assert_eq!(changes, [1, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(scene.places()[1..], scene.spots[1..]);
+        let (home, at) = (scene.crowd.home(scene.units[0]).unwrap(), scene.places()[0]);
+        assert!(dist(home, at) <= 300, "{home:?} {at:?}");
+    }
+
+    #[test]
+    fn a_mate_that_stands_firm_is_not_taken_for_a_swap_of_spots() {
+        // The state of
+        // `the_mate_is_of_the_group_and_the_layer_arrived_and_not_taken_already`,
+        // where the order of the mates is 2, 1, 3. With unit 2 told to stand
+        // firm unit 0 takes unit 1, and with units 1, 2 and 3 none.
+        for (firm, partner) in [(&[2][..], Some(1)), (&[1, 2, 3][..], None)] {
+            let mut scene = walking_group(20, |_| 0);
+            for &k in firm {
+                assert!(scene.crowd.set_firm(scene.units[k], true));
+            }
+            let homes = scene.homes();
+            assert_eq!(ask(&mut scene, 0, false), partner.is_some(), "{firm:?}");
+            for &k in firm {
+                assert_eq!(spot_of(&scene, k), Some(scene.spots[k]), "{firm:?}");
+                assert_eq!(scene.homes()[k], homes[k], "{firm:?}");
+                assert!(!scene.crowd.agents[k].swapped, "{firm:?}");
+            }
+            match partner {
+                Some(k) => assert_eq!(spot_of(&scene, 0), Some(scene.spots[k])),
+                None => assert_eq!(scene.homes(), homes),
+            }
+        }
+    }
+
     // ------------------------------------------------------------ waiting
 
     /// A unit of radius 500 mm at (`x`, `y`) mm that steers for the point
@@ -3464,6 +3742,7 @@ mod tests {
             settled: false,
             height: None,
             wants: to.map(|(tx, ty)| ((tx - x) * 1000, (ty - y) * 1000)),
+            firm: false,
         }
     }
 
