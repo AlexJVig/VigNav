@@ -5,9 +5,10 @@
 //! `beside_reach` to 8,000, with which a unit arrives beside its place. The two
 //! big orders, of 200 units a group, run with `for_groups` only. Two groups that
 //! go alone run from shifted starts as well, with no new route and with
-//! `for_groups`. The tests of closing up, at the end, set
+//! `for_groups`. The tests of closing up set
 //! [`CrowdSettings::close_up_every`] on top of that, and count who stands on a
-//! spot.
+//! spot, and those of arriving beside early, at the end, set
+//! [`CrowdSettings::beside_after`] on top of closing up.
 //!
 //! The units are those of [`typical_limits`], 1 m across and of weight 1, on
 //! one polygon of ground with nothing on it (270 m by 120 m for the groups,
@@ -71,6 +72,9 @@ enum Settings {
     TryingAgain,
     /// `Groups` with `retries` at 8, and closing up every 100 ticks, 24 times.
     ClosingUp,
+    /// `ClosingUp` with arriving beside early: after 20 ticks without progress,
+    /// within 4 m of its place, 8 radii.
+    Early,
 }
 
 /// The settings, in the order in which every test gives its counts.
@@ -96,6 +100,11 @@ impl Settings {
                 close_up_every: 100,
                 close_up_times: 24,
                 ..CrowdSettings::for_groups(500)
+            },
+            Settings::Early => CrowdSettings {
+                beside_after: 20,
+                beside_early_reach: 4_000,
+                ..Settings::ClosingUp.values()
             },
         }
     }
@@ -810,5 +819,35 @@ fn a_member_stopped_placed_removed_or_told_to_stand_firm_moves_no_other() {
                 assert_eq!(at, was[id.index() as usize], "{id:?}");
             }
         }
+    }
+}
+
+// ------------------------------------------------ arriving beside early
+//
+// The settings of the tests of closing up with `beside_after` 20 and
+// `beside_early_reach` 4 m. The units sent to one point are in no group, so
+// nothing is closed up for them. No route comes from the game.
+
+#[test]
+fn units_sent_to_one_point_all_arrive_beside_early_with_no_new_route() {
+    // The size, and the tick in which the last unit says `Arrived`. Without
+    // the early test, with `ClosingUp`, it is 319, 614 and 927: measured once.
+    for (units, last) in [(10, 236), (25, 335), (60, 629)] {
+        let (scene, mut run) = point_scene(units, Settings::Early);
+        let mut events = Vec::new();
+        let (mut arrived, mut reports) = (0, 0);
+        while run.still < scene.quiet {
+            scene.tick(&mut run, &mut events);
+            for event in &events {
+                match event {
+                    Event::Arrived(_) => arrived = run.crowd.tick_count(),
+                    Event::Stalled(_) | Event::NeedsRoute(_) => reports += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(reports, 0, "{units} units");
+        assert_eq!(run.counts(), counted(units, 0, 0, 0, 0), "{units} units");
+        assert_eq!(arrived, last, "{units} units");
     }
 }

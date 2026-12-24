@@ -121,7 +121,9 @@
 //!    this is the other step that depends on the order of the units. If
 //!    [`beside_reach`](CrowdSettings::beside_reach) is above 0, a unit that
 //!    would report [`Stalled`](Event::Stalled) may instead arrive where it
-//!    stands (see [Arriving beside](#arriving-beside)). If
+//!    stands, and with [`beside_after`](CrowdSettings::beside_after) above 0
+//!    so may a unit that is still on its way and has stood that long (see
+//!    [Arriving beside](#arriving-beside)). If
 //!    [`retries`](CrowdSettings::retries) is above 0, a unit that would still
 //!    report [`Stalled`](Event::Stalled) or
 //!    [`NeedsRoute`](Event::NeedsRoute) may instead be given a route by the
@@ -282,8 +284,17 @@
 //! from that home, and may be further than `home_reach`, so it goes there when
 //! the place is free, by the rules of [Going home](#going-home). A spot swap,
 //! if it is on, has its turn first, and a unit that swaps says nothing. It is
-//! for every unit, in a group or not. A unit is asked only once, when it would
-//! report `Stalled`: one that stalls before its place is taken stays stalled.
+//! for every unit, in a group or not. A unit is asked when it would report
+//! `Stalled`: one that stalls before its place is taken stays stalled.
+//!
+//! **Early.** With [`beside_after`](CrowdSettings::beside_after) above 0 (it
+//! is 0 and off by default) a unit is also asked while it is still on its
+//! way: once it has got no nearer for that many ticks, as
+//! `follow.stall_ticks` counts them, it is asked in every tick until it gets
+//! nearer again or reports. The early test is the four points above with
+//! [`beside_early_reach`](CrowdSettings::beside_early_reach) in place of
+//! `beside_reach`, and never more than `beside_reach`. It comes after the swap
+//! of spots, as the other does.
 //!
 //! The units near the walk are found in the grid of step 6, in the box round
 //! the walk grown by the unit's radius, the greatest radius of the crowd and
@@ -995,6 +1006,40 @@ pub struct CrowdSettings {
     /// default, or less is off. [`for_groups`](CrowdSettings::for_groups) sets
     /// it to 16 times the radius.
     pub beside_reach: Coord,
+    /// The ticks that a unit on its way may get no nearer its place before it
+    /// is asked to *arrive beside* it early, in every tick from then on. 0,
+    /// the default, is off: a unit is asked only in the tick in which it would
+    /// report [`Stalled`](Event::Stalled), and a crowd is as it was before
+    /// there was this setting, tick for tick.
+    ///
+    /// A unit *gets no nearer* as `follow.stall_ticks` counts it: its route
+    /// has not got `follow.stall_progress` shorter in that many ticks, not
+    /// counting a tick in which it was held up (see `wait_ticks`). From the
+    /// tick in which that count reaches this number, until the unit gets
+    /// nearer again, it arrives where it stands if units at rest hold it off
+    /// its place, by the rules of
+    /// [`beside_reach`](CrowdSettings::beside_reach), with
+    /// [`beside_early_reach`](CrowdSettings::beside_early_reach) in its place.
+    /// A swap of spots has its turn first. It is for every unit, in a group or
+    /// not. A number of `follow.stall_ticks` or more never asks early, as the
+    /// unit reports by then.
+    ///
+    /// A unit that would wait until it reports stands near its place for
+    /// `follow.stall_ticks` ticks first, and in a big group most of the time
+    /// is lost in chains of swaps of spots. About 20 (a second at 20 ticks a
+    /// second) served the tests. The test allocates nothing. See [Arriving
+    /// beside](crate::crowd#arriving-beside).
+    /// [`for_groups`](CrowdSettings::for_groups) does not set it.
+    pub beside_after: u32,
+    /// The reach of the early test of
+    /// [`beside_after`](CrowdSettings::beside_after), in millimetres: it is
+    /// used in place of [`beside_reach`](CrowdSettings::beside_reach), and
+    /// never more than it. 0, the default, or less is off, as `beside_reach`
+    /// at 0 is: with `beside_after` above 0 and no reach given here, no unit
+    /// arrives early. 8 times the radius of the units served the tests. It
+    /// means nothing with `beside_after` at 0.
+    /// [`for_groups`](CrowdSettings::for_groups) does not set it.
+    pub beside_early_reach: Coord,
     /// The ticks from one pairing of *closing up* to the next. 0, the default,
     /// is off: the crowd closes no group up, and is as it was before there was
     /// this setting, tick for tick.
@@ -1059,14 +1104,15 @@ impl CrowdSettings {
     /// `max_walls`, `home_swaps`, `retries`, `retry_cap`, `close_up_times`,
     /// and the samples
     /// `avoid.directions` and `avoid.rings`); the times (`wall_refresh`,
-    /// `wait_ticks`, `spot_swap_after`, `home_quiet`, `home_patience`,
-    /// `home_swap_after`, `close_up_every`,
+    /// `wait_ticks`, `spot_swap_after`, `beside_after`, `home_quiet`,
+    /// `home_patience`, `home_swap_after`, `close_up_every`,
     /// `follow.sight_every`, `follow.stall_ticks`, `avoid.horizon` and
     /// `avoid.patience`); `stiffness`; and the rest of `avoid`, whose
     /// `avoid.comfort` is a distance with a default of 0 and so stays 0, as
-    /// does `beside_reach`. [`for_groups`](CrowdSettings::for_groups) is this
-    /// with `wait_ticks`, `spot_swap_after` and `beside_reach` turned on, for a
-    /// game that sends groups.
+    /// do `beside_reach` and `beside_early_reach`.
+    /// [`for_groups`](CrowdSettings::for_groups) is this with `wait_ticks`,
+    /// `spot_swap_after` and `beside_reach` turned on, for a game that sends
+    /// groups.
     ///
     /// **Why not the other four.** Scaling them too made things worse. On the
     /// generated towns of the tests (60 units of 2 m and 3.5 m in radius across
@@ -1219,7 +1265,8 @@ impl Default for CrowdSettings {
     /// A unit that waits behind another that is on its way counts every tick
     /// without progress (`wait_ticks` 0); see `wait_ticks`. A member of a group
     /// keeps the spot it was given (`spot_swap_after` 0). No unit arrives
-    /// beside its place (`beside_reach` 0).
+    /// beside its place (`beside_reach` 0, and `beside_after` and
+    /// `beside_early_reach` 0 for the early test).
     /// [`for_groups`](CrowdSettings::for_groups) turns these three on.
     /// The crowd gives no route in place of a report (`retries` 0, and
     /// `retry_cap` 0). No group is closed up (`close_up_every` 0, and
@@ -1248,6 +1295,8 @@ impl Default for CrowdSettings {
             home_swap_after: 20,
             home_swaps: 8,
             beside_reach: 0,
+            beside_after: 0,
+            beside_early_reach: 0,
             close_up_every: 0,
             close_up_times: 0,
         }
@@ -3604,9 +3653,11 @@ fn separate(
 /// and says nothing if it does. Members are taken in ascending id order. With
 /// `beside_reach` above 0, a unit that would report `Stalled` then arrives
 /// where it stands if units at rest hold it off its place (see
-/// [`arrives_beside`]). With `retries` above 0, a unit that would still report
-/// `Stalled` or `NeedsRoute` may be given a route instead (see
-/// [`try_or_report`]).
+/// [`arrives_beside`]). With `beside_after` above 0 as well, so may a unit that
+/// is still on its way and has got no nearer for that many ticks, within the
+/// shorter `beside_early_reach`; its turn comes after the swap of spots. With
+/// `retries` above 0, a unit that would still report `Stalled` or `NeedsRoute`
+/// may be given a route instead (see [`try_or_report`]).
 fn update_routes(
     settings: &CrowdSettings,
     agents: &mut [Agent],
@@ -3644,6 +3695,10 @@ fn update_routes(
                 index,
             });
         }
+        // Still on its way, and has got no nearer for `beside_after` ticks.
+        let stood = settings.beside_after > 0
+            && follow.status() == Status::Moving
+            && follow.idle() >= settings.beside_after;
         let asks = settings.spot_swap_after > 0
             && agent.group.is_some()
             && match status {
@@ -3657,9 +3712,18 @@ fn update_routes(
             // The member has a new spot and a route to it, and is not stalled.
             continue;
         }
-        let beside = status == Some(Status::Stalled)
-            && settings.beside_reach > 0
-            && arrives_beside(settings, agents, scratch, meshes, slot);
+        // How far from its place it may be and arrive beside it in this tick:
+        // `beside_reach` when it would report `Stalled`, no more than
+        // `beside_early_reach` when it has only stood, and 0 or less when it
+        // is not asked.
+        let reach = if status == Some(Status::Stalled) {
+            settings.beside_reach
+        } else if stood {
+            settings.beside_early_reach.min(settings.beside_reach)
+        } else {
+            0
+        };
+        let beside = reach > 0 && arrives_beside(settings, reach, agents, scratch, meshes, slot);
         let agent = &mut agents[slot];
         let mut status = status;
         if beside && let Some(follow) = &mut agent.follow {
@@ -3829,9 +3893,10 @@ fn swap_spots(agents: &mut [Agent], meshes: &[&NavMesh], gap: Coord, slot: usize
     }
 }
 
-/// Step 7, for the unit in `slot`, which would report `Stalled`: whether it
-/// arrives where it stands instead (see [Arriving
-/// beside](crate::crowd#arriving-beside)). The units near the walk to its place
+/// Step 7, for the unit in `slot`, which would report `Stalled` or has stood
+/// for `beside_after` ticks: whether it arrives where it stands instead (see
+/// [Arriving beside](crate::crowd#arriving-beside)). `reach` is how far from
+/// its place it may be. The units near the walk to its place
 /// are those the grid of step 6 has in the box round the walk grown by the
 /// unit's radius, the greatest radius of the units and one cell.
 ///
@@ -3842,12 +3907,13 @@ fn swap_spots(agents: &mut [Agent], meshes: &[&NavMesh], gap: Coord, slot: usize
 /// the greatest radius, can be missed: it takes a deep pile.
 fn arrives_beside(
     settings: &CrowdSettings,
+    reach: Coord,
     agents: &[Agent],
     scratch: &Scratch,
     meshes: &[&NavMesh],
     slot: usize,
 ) -> bool {
-    let Some(mut walk) = Walk::of(settings, agents, meshes, slot) else {
+    let Some(mut walk) = Walk::of(settings, reach, agents, meshes, slot) else {
         return false;
     };
     let grid = &scratch.grid;
@@ -3863,13 +3929,14 @@ fn arrives_beside(
     walk.held()
 }
 
-/// The straight walk from a unit that would report `Stalled` to its place, and
-/// what has been found of the units by it: see [`arrives_beside`].
+/// The straight walk from a unit that may arrive beside its place to the place,
+/// and what has been found of the units by it: see [`arrives_beside`].
 ///
 /// Nothing here overflows. A unit is on a mesh, so its place in micrometres is
 /// below 2^39 on each axis (a mesh is within 2^29 mm). The place is a point of
 /// a route, which is below 2^41 on each axis, as any point is. The walk is no
-/// longer than `beside_reach`, below 2^41 micrometres, and the radii of two
+/// longer than the reach asked for, which is no more than `beside_reach`, below
+/// 2^41 micrometres, and the radii of two
 /// units together are below 2^42 micrometres. So each product and sum of two
 /// below is under 2^86, in an `i128`.
 struct Walk {
@@ -3901,10 +3968,11 @@ struct Walk {
 }
 
 impl Walk {
-    /// The walk of the unit in `slot`, if it is no further than `beside_reach`
-    /// from its place and sees it, on the level of the place.
+    /// The walk of the unit in `slot`, if it is no further than `reach` from
+    /// its place and sees it, on the level of the place.
     fn of(
         settings: &CrowdSettings,
+        reach: Coord,
         agents: &[Agent],
         meshes: &[&NavMesh],
         slot: usize,
@@ -3913,7 +3981,7 @@ impl Walk {
         let follow = unit.follow.as_ref()?;
         let place = *follow.points().last()?;
         let from = unit.mover.exact();
-        if apart_from(from, place) > (i128::from(settings.beside_reach) * 1000).pow(2) {
+        if apart_from(from, place) > (i128::from(reach) * 1000).pow(2) {
             return None;
         }
         let mesh = meshes[usize::from(unit.spec.layer)];
@@ -4026,12 +4094,13 @@ impl Walk {
 #[cfg(test)]
 fn arrives_beside_by_all(
     settings: &CrowdSettings,
+    reach: Coord,
     agents: &[Agent],
     scratch: &Scratch,
     meshes: &[&NavMesh],
     slot: usize,
 ) -> bool {
-    let Some(mut walk) = Walk::of(settings, agents, meshes, slot) else {
+    let Some(mut walk) = Walk::of(settings, reach, agents, meshes, slot) else {
         return false;
     };
     for (j, body) in scratch.bodies.iter().enumerate() {
@@ -6402,7 +6471,7 @@ mod beside_tests {
     }
 
     /// Open ground, `side` mm square.
-    fn open(side: Coord) -> NavMesh {
+    pub(super) fn open(side: Coord) -> NavMesh {
         let corners = [p(0, 0), p(side, 0), p(side, side), p(0, side)];
         NavMesh::from_polygons(&corners, &[vec![0, 1, 2, 3]]).unwrap()
     }
@@ -6417,11 +6486,11 @@ mod beside_tests {
     }
 
     /// A unit of radius 500 mm at `at` that cannot move.
-    fn still(crowd: &mut Crowd, mesh: &NavMesh, at: Point) -> AgentId {
+    pub(super) fn still(crowd: &mut Crowd, mesh: &NavMesh, at: Point) -> AgentId {
         unit(crowd, mesh.nearest(at, 0).unwrap(), 500, 0)
     }
 
-    fn send(crowd: &mut Crowd, mesh: &NavMesh, id: AgentId, to: Point) {
+    pub(super) fn send(crowd: &mut Crowd, mesh: &NavMesh, id: AgentId, to: Point) {
         let from = crowd.agent(id).unwrap().at;
         let to = mesh.nearest(to, 0).unwrap();
         let path = mesh.find_path_between(from, to).unwrap();
@@ -6845,8 +6914,9 @@ mod beside_tests {
                 assert!(pushed <= scratch.grid.side, "round {round}: {pushed}");
             }
             for slot in 0..agents.len() {
-                let by_grid = arrives_beside(settings, agents, scratch, meshes, slot);
-                let by_all = arrives_beside_by_all(settings, agents, scratch, meshes, slot);
+                let reach = settings.beside_reach;
+                let by_grid = arrives_beside(settings, reach, agents, scratch, meshes, slot);
+                let by_all = arrives_beside_by_all(settings, reach, agents, scratch, meshes, slot);
                 assert_eq!(by_grid, by_all, "round {round}, unit {slot}");
                 if agents[slot].on_its_way() {
                     yes += u32::from(by_all);
@@ -8236,6 +8306,274 @@ mod for_groups_tests {
         ] {
             let made = CrowdSettings::for_groups(radius);
             assert_eq!(made, by_hand(radius, reach), "radius {radius}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod early_beside_tests {
+    //! [Arriving beside](crate::crowd#arriving-beside) early, after
+    //! `beside_after` ticks without progress. As in `beside_tests`, a unit with
+    //! a top speed of 0 stands where it is put, on its way. Its first tick on a
+    //! route is progress and no other is, so it has got no nearer for 5 ticks
+    //! on tick 6, and reports on tick 21: `stall_ticks` is 20 here. All units
+    //! are 1 m across.
+
+    use super::beside_tests::{open, send, still};
+    use super::*;
+
+    fn p(x: Coord, y: Coord) -> Point {
+        Point::new(x, y)
+    }
+
+    /// Where the unit that is asked starts, and its place 5 m ahead.
+    const START: Point = Point::new(1_000, 10_000);
+    const PLACE: Point = Point::new(6_000, 10_000);
+
+    fn settings(beside_after: u32, beside_early_reach: Coord) -> CrowdSettings {
+        let base = CrowdSettings::default();
+        CrowdSettings {
+            beside_reach: 8_000,
+            beside_after,
+            beside_early_reach,
+            follow: FollowSettings {
+                stall_ticks: 20,
+                ..base.follow
+            },
+            ..base
+        }
+    }
+
+    /// Runs `ticks` ticks, and gives what was said but the corners, with the
+    /// tick of each.
+    fn said(crowd: &mut Crowd, mesh: &NavMesh, ticks: u32) -> Vec<(u64, Event)> {
+        let (mut all, mut events) = (Vec::new(), Vec::new());
+        for _ in 0..ticks {
+            crowd.tick(&[mesh], &mut events);
+            events.retain(|event| !matches!(event, Event::Corner { .. }));
+            all.extend(events.iter().map(|&event| (crowd.tick_count(), event)));
+        }
+        all
+    }
+
+    /// The tick in which unit `id` says it has arrived or stalled, and which.
+    fn first(crowd: &mut Crowd, mesh: &NavMesh, id: AgentId) -> (u64, &'static str) {
+        for _ in 0..40 {
+            for (tick, event) in said(crowd, mesh, 1) {
+                if event == Event::Arrived(id) {
+                    return (tick, "arrives");
+                }
+                if event == Event::Stalled(id) {
+                    return (tick, "stalls");
+                }
+            }
+        }
+        panic!("unit {id:?} says nothing")
+    }
+
+    /// What a unit says that is sent from `START` to `PLACE` with units at rest
+    /// at `resting`.
+    fn alone(settings: CrowdSettings, resting: &[Point]) -> (u64, &'static str) {
+        let mesh = open(20_000);
+        let mut crowd = Crowd::new(settings);
+        for &at in resting {
+            still(&mut crowd, &mesh, at);
+        }
+        let asked = still(&mut crowd, &mesh, START);
+        send(&mut crowd, &mesh, asked, PLACE);
+        first(&mut crowd, &mesh, asked)
+    }
+
+    #[test]
+    fn off_by_default_and_at_0_a_unit_is_asked_only_when_it_would_stall() {
+        for made in [
+            CrowdSettings::default(),
+            CrowdSettings::for_radius(3_500),
+            CrowdSettings::for_groups(3_500),
+        ] {
+            assert_eq!((made.beside_after, made.beside_early_reach), (0, 0));
+        }
+        assert_eq!(alone(settings(0, 8_000), &[PLACE]), (21, "arrives"));
+    }
+
+    #[test]
+    fn a_unit_that_has_stood_arrives_in_the_tick_its_count_gets_there() {
+        // A count of 20 is that of `stall_ticks`, so it is no earlier.
+        for (after, tick) in [(1, 2), (5, 6), (19, 20), (20, 21), (100, 21)] {
+            let said = alone(settings(after, 8_000), &[PLACE]);
+            assert_eq!(said, (tick, "arrives"), "after {after}");
+        }
+    }
+
+    #[test]
+    fn a_tick_in_which_it_waited_behind_a_unit_does_not_count() {
+        // A unit on its way 2 m ahead, going the same way, holds the unit up in
+        // every tick, so `wait_ticks` of them are not counted. A unit at rest is
+        // on the place.
+        for (wait_ticks, tick) in [(0, 6), (1, 7), (3, 9), (10, 16)] {
+            let mesh = open(20_000);
+            let mut crowd = Crowd::new(CrowdSettings {
+                wait_ticks,
+                ..settings(5, 8_000)
+            });
+            still(&mut crowd, &mesh, PLACE);
+            let asked = still(&mut crowd, &mesh, START);
+            let ahead = still(&mut crowd, &mesh, p(3_000, 10_000));
+            send(&mut crowd, &mesh, asked, PLACE);
+            send(&mut crowd, &mesh, ahead, p(8_000, 14_000));
+            let said = first(&mut crowd, &mesh, asked);
+            assert_eq!(said, (tick, "arrives"), "wait {wait_ticks}");
+        }
+    }
+
+    #[test]
+    fn the_early_reach_is_used_in_place_of_the_reach_and_never_more_than_it() {
+        // The place is 5000 mm off.
+        let says = |beside_reach, early| {
+            let settings = CrowdSettings {
+                beside_reach,
+                ..settings(5, early)
+            };
+            alone(settings, &[PLACE])
+        };
+        assert_eq!(says(8_000, 5_000), (6, "arrives"));
+        assert_eq!(says(8_000, 4_999), (21, "arrives"));
+        // 0 and less are off.
+        assert_eq!(says(8_000, 0), (21, "arrives"));
+        assert_eq!(says(8_000, -1), (21, "arrives"));
+        // More than the reach is the reach.
+        assert_eq!(says(5_000, Coord::MAX), (6, "arrives"));
+        assert_eq!(says(4_999, Coord::MAX), (21, "stalls"));
+        assert_eq!(says(0, 8_000), (21, "stalls"));
+    }
+
+    #[test]
+    fn the_other_conditions_of_arriving_beside_hold_early_too() {
+        // Nobody at rest.
+        assert_eq!(alone(settings(5, 8_000), &[]), (21, "stalls"));
+        // The nearest unit ahead is on its way, sent north, and a unit at rest
+        // is beyond it.
+        let mesh = open(20_000);
+        let mut crowd = Crowd::new(settings(5, 8_000));
+        let asked = still(&mut crowd, &mesh, START);
+        let ahead = still(&mut crowd, &mesh, p(3_000, 10_000));
+        still(&mut crowd, &mesh, p(4_500, 10_000));
+        send(&mut crowd, &mesh, asked, PLACE);
+        send(&mut crowd, &mesh, ahead, p(3_000, 18_000));
+        assert_eq!(first(&mut crowd, &mesh, asked), (21, "stalls"));
+        // No sight of the place: ground the shape of a U, with two arms 2 m
+        // wide and 4 m apart, joined at the bottom. At y = 5 m the place is
+        // over the gap between the arms, at y = 1 m along the bottom.
+        let corners = [
+            p(0, 0),
+            p(2_000, 0),
+            p(2_000, 2_000),
+            p(2_000, 6_000),
+            p(0, 6_000),
+            p(6_000, 0),
+            p(6_000, 2_000),
+            p(8_000, 0),
+            p(8_000, 6_000),
+            p(6_000, 6_000),
+        ];
+        let polygons: [&[u32]; 3] = [&[0, 1, 2, 3, 4], &[1, 5, 6, 2], &[5, 7, 8, 9, 6]];
+        let mesh = NavMesh::from_polygons(&corners, &polygons).unwrap();
+        for (y, expected) in [(5_000, (21, "stalls")), (1_000, (6, "arrives"))] {
+            let mut crowd = Crowd::new(settings(5, 8_000));
+            still(&mut crowd, &mesh, p(7_000, y));
+            let asked = still(&mut crowd, &mesh, p(1_000, y));
+            send(&mut crowd, &mesh, asked, p(7_000, y));
+            assert_eq!(first(&mut crowd, &mesh, asked), expected, "{y}");
+        }
+    }
+
+    #[test]
+    fn a_unit_that_has_stood_is_asked_in_every_tick_after() {
+        // The nearest unit ahead is on its way, so the unit is not held off its
+        // place on tick 6 or on the three after. That unit is stopped after
+        // tick 9, and the unit arrives in the next.
+        let mesh = open(20_000);
+        let mut crowd = Crowd::new(settings(5, 8_000));
+        let asked = still(&mut crowd, &mesh, START);
+        let ahead = still(&mut crowd, &mesh, p(3_000, 10_000));
+        send(&mut crowd, &mesh, asked, PLACE);
+        send(&mut crowd, &mesh, ahead, p(3_000, 18_000));
+        assert_eq!(said(&mut crowd, &mesh, 9), []);
+        assert!(crowd.stop(ahead));
+        assert_eq!(first(&mut crowd, &mesh, asked), (10, "arrives"));
+    }
+
+    #[test]
+    fn a_swap_of_spots_has_its_turn_before_the_early_test() {
+        // A group of two: the mate on its spot, 2 m ahead of the member, whose
+        // spot is 5 m ahead. On tick 6 the member has got no nearer for 5 ticks
+        // and could arrive beside its spot, as the mate is at rest on the walk
+        // to it: with swaps off it does. With swaps on it swaps first, and on
+        // tick 12, when the new route has got no nearer for 5 ticks, it arrives
+        // beside its new spot, which the mate, that cannot move, is still on.
+        for (spot_swap_after, tick) in [(0, 6), (5, 12)] {
+            let mesh = open(20_000);
+            let mut crowd = Crowd::new(CrowdSettings {
+                spot_swap_after,
+                ..settings(5, 8_000)
+            });
+            let member = still(&mut crowd, &mesh, START);
+            let mate = still(&mut crowd, &mesh, p(3_000, 10_000));
+            let spots = [PLACE, p(3_000, 10_000)].map(|at| mesh.nearest(at, 0).unwrap());
+            let route = mesh.find_path_toward(START, p(3_000, 10_000), 500).unwrap();
+            let group = crowd
+                .move_group(&[&mesh], &[member, mate], route, &spots)
+                .unwrap();
+            assert_eq!(
+                said(&mut crowd, &mesh, 30),
+                [
+                    (1, Event::Arrived(mate)),
+                    (tick, Event::Arrived(member)),
+                    (tick, Event::GroupArrived(group)),
+                ],
+                "swaps after {spot_swap_after}"
+            );
+            let (own, theirs) = if spot_swap_after == 0 {
+                (spots[0], spots[1])
+            } else {
+                (spots[1], spots[0])
+            };
+            assert_eq!(crowd.home(member), Some(own.point));
+            assert_eq!(crowd.home(mate), Some(theirs.point));
+        }
+    }
+
+    #[test]
+    fn the_order_of_the_units_does_not_change_who_arrives_early_or_when() {
+        // Two units sent to one place, one behind the other, with a unit at rest
+        // ahead of both. On tick 6 the front one arrives and the one behind does
+        // not, as the front one was on its way at the start of the tick. On tick
+        // 7 it is at rest, and the one behind arrives too.
+        let mesh = open(20_000);
+        let at = [START, p(3_000, 10_000), p(4_500, 10_000)];
+        let orders = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for order in orders {
+            let mut crowd = Crowd::new(settings(5, 8_000));
+            let mut ids = [None; 3];
+            for k in order {
+                ids[k] = Some(still(&mut crowd, &mesh, at[k]));
+            }
+            let [behind, front, _] = ids.map(Option::unwrap);
+            for id in [behind, front] {
+                send(&mut crowd, &mesh, id, PLACE);
+            }
+            assert_eq!(
+                said(&mut crowd, &mesh, 30),
+                [(6, Event::Arrived(front)), (7, Event::Arrived(behind))],
+                "{order:?}"
+            );
         }
     }
 }

@@ -812,8 +812,14 @@ impl BesideSent {
     }
 }
 
+/// [`send_group_beside_with`] in a crowd of `for_groups`.
+fn send_group_beside(sort: Sort, case: Case) -> BesideSent {
+    let settings = CrowdSettings::for_groups(sort.limits.radius);
+    send_group_beside_with(sort, case, settings).0
+}
+
 /// Sends the walkers of a case of `firm` as one group onto the units that
-/// stand, as `send_group_in` does, but in a crowd of `for_groups`, and
+/// stand, as `send_group_in` does, but in a crowd of `settings`, and
 /// runs it until it is at rest: until no unit has changed place, and nothing
 /// has been said, for `LAST` ticks in a row. A new route is given only in the
 /// case's time, and the run must be at rest within `ON` ticks after it.
@@ -830,9 +836,15 @@ impl BesideSent {
 /// the same tick, be taken by a mate to swap spots with, and its home is then
 /// the mate's old spot: for such a member the check is against the spot it
 /// arrived at.
-fn send_group_beside(sort: Sort, case: Case) -> BesideSent {
+///
+/// With what arrived it gives the reports, `Stalled` and `NeedsRoute`, and the
+/// tick of the last `GroupArrived`, 0 if there was none.
+fn send_group_beside_with(
+    sort: Sort,
+    case: Case,
+    settings: CrowdSettings,
+) -> (BesideSent, usize, u64) {
     let r = sort.limits.radius;
-    let settings = CrowdSettings::for_groups(r);
     let arrive_reach = i64::from(settings.follow.arrive_reach);
     let reach = i64::from(settings.beside_reach);
     let mut world = World::with_settings(sort, case, SIDES, ORIGIN, settings);
@@ -857,6 +869,7 @@ fn send_group_beside(sort: Sort, case: Case) -> BesideSent {
         ..BesideSent::default()
     };
     let mut new_routes = vec![0; members.len()];
+    let (mut reports, mut done_at) = (0, 0);
     let mut events = Vec::new();
     let places =
         |crowd: &Crowd| -> Vec<Point> { crowd.agents().map(|(_, unit)| unit.at.point).collect() };
@@ -865,6 +878,7 @@ fn send_group_beside(sort: Sort, case: Case) -> BesideSent {
         let spots: Vec<Option<Location>> = members.iter().map(|&id| crowd.spot(id)).collect();
         crowd.tick(&[mesh], &mut events);
         for &event in &events {
+            reports += usize::from(matches!(event, Event::Stalled(_) | Event::NeedsRoute(_)));
             match event {
                 Event::Arrived(id) => {
                     let k = members.iter().position(|&member| member == id).unwrap();
@@ -886,7 +900,10 @@ fn send_group_beside(sort: Sort, case: Case) -> BesideSent {
                         sent.furthest = sent.furthest.max(apart);
                     }
                 }
-                Event::GroupArrived(_) => sent.groups_arrived += 1,
+                Event::GroupArrived(_) => {
+                    sent.groups_arrived += 1;
+                    done_at = tick;
+                }
                 // README, New routes for members, up to 5 times each.
                 Event::Stalled(id) | Event::NeedsRoute(id) if tick <= case.ticks() => {
                     let k = members.iter().position(|&member| member == id).unwrap();
@@ -919,7 +936,7 @@ fn send_group_beside(sort: Sort, case: Case) -> BesideSent {
         .iter()
         .filter(|&&id| crowd.agent(id).unwrap().status == Some(Status::Arrived))
         .count();
-    sent
+    (sent, reports, done_at)
 }
 
 #[test]
@@ -957,4 +974,87 @@ fn groups_sent_onto_units_that_stand_arrive_beside_their_spots() {
     let arrived: usize = totals.iter().map(|sent| sent.arrived).sum();
     let groups: usize = totals.iter().map(|sent| sent.groups_arrived).sum();
     assert!(arrived >= 385 && groups >= 15, "{arrived} {groups}");
+}
+
+// ------------------------------------------------- arriving beside early
+
+#[test]
+fn groups_sent_onto_units_that_stand_are_done_when_units_arrive_beside_early() {
+    // Three of the runs of the test above, with what a crowd can do by itself
+    // for a big group on top of `for_groups`: 8 retries, closing up every 100
+    // ticks 24 times, and arriving beside early, after 20 ticks, within 8
+    // radii. All 16 runs were measured once: every member arrives and every
+    // group is done, with no report, sooner in each than without the early
+    // test (in tick 630 in the mean, not 905), and no member arrives further
+    // than 27.7 m from its spot.
+    let sorts = sorts();
+    let cases = [
+        // Without the early test the group is done in tick 844, 13 members
+        // arrive beside their spots and the furthest 14.4 m off: the most that
+        // the early test adds to the furthest arrival of any of the 16.
+        (
+            4,
+            Case::Block {
+                gap: 3,
+                round: false,
+            },
+        ),
+        // Without it the group is done in tick 440, and no member arrives
+        // beside its spot.
+        (
+            1,
+            Case::Line {
+                gap: 6,
+                round: false,
+            },
+        ),
+        // Round the squares. Without it: tick 1,442, and 5 beside, the
+        // furthest 6.9 m off.
+        (
+            5,
+            Case::Line {
+                gap: 3,
+                round: true,
+            },
+        ),
+    ];
+    let sent = on_threads(cases, |(sort, case)| {
+        let sort = sorts[sort];
+        let r = sort.limits.radius;
+        let settings = CrowdSettings {
+            retries: 8,
+            close_up_every: 100,
+            close_up_times: 24,
+            beside_after: 20,
+            beside_early_reach: 8 * r,
+            ..CrowdSettings::for_groups(r)
+        };
+        let (sent, reports, done_at) = send_group_beside_with(sort, case, settings);
+        assert_eq!(reports, 0, "{}: a report", sort.name(case));
+        // No further than the early test reaches, and than 28 m.
+        assert!(
+            sent.furthest <= i64::from(settings.beside_early_reach).min(28_000),
+            "{}: {} mm off",
+            sort.name(case),
+            sent.furthest
+        );
+        (sent, done_at)
+    });
+    let expected = |members, beside, furthest, swapped| BesideSent {
+        members,
+        arrived: members,
+        groups_arrived: 1,
+        new_routes: 0,
+        beside,
+        furthest,
+        swapped_as_they_arrived: swapped,
+    };
+    assert_eq!(
+        sent,
+        [
+            (expected(25, 15, 27_722, 0), 602),
+            (expected(24, 9, 2_862, 1), 339),
+            (expected(24, 12, 12_488, 1), 1_055),
+        ]
+    );
 }
