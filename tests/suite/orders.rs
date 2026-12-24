@@ -65,6 +65,8 @@ enum Settings {
     Switches,
     /// `CrowdSettings::for_groups(500)`, for units 1 m across.
     Groups,
+    /// `Groups` with `retries` at [`AGAIN`].
+    TryingAgain,
 }
 
 /// The settings, in the order in which every test gives its counts.
@@ -81,6 +83,10 @@ impl Settings {
                 ..default
             },
             Settings::Groups => CrowdSettings::for_groups(500),
+            Settings::TryingAgain => CrowdSettings {
+                retries: AGAIN,
+                ..CrowdSettings::for_groups(500)
+            },
         }
     }
 
@@ -594,4 +600,49 @@ fn sixty_units_sent_to_one_point_once_and_again() {
             [counted(57, 3, 0, 0, 0), counted(60, 0, 0, 0, 10)],
         ],
     );
+}
+
+// ------------------------------------------------------ trying again
+//
+// The settings of `for_groups` with `retries` at `AGAIN`: the crowd gives a unit
+// that would report a route itself, and none comes from the game.
+
+/// Carries `run` on until it is at rest, giving the units that report new routes
+/// only with `new_routes`, and gives it at its end, with how many reports there
+/// were.
+fn to_rest(scene: &Scene, mut run: Run, new_routes: bool) -> (Run, usize) {
+    let mut events = Vec::new();
+    let mut reports = 0;
+    while run.still < scene.quiet {
+        scene.tick(&mut run, &mut events);
+        reports += events
+            .iter()
+            .filter(|event| matches!(event, Event::Stalled(_) | Event::NeedsRoute(_)))
+            .count();
+        scene.take(&mut run, &events, new_routes);
+    }
+    (run, reports)
+}
+
+#[test]
+fn two_groups_of_60_that_cross_get_in_with_no_new_route_from_the_game() {
+    let (scene, run) = group_scene(&[60, 60], 0, Settings::TryingAgain);
+    let (tried, reports) = to_rest(&scene, run, false);
+    assert_eq!(reports, 0);
+    assert_eq!(tried.counts(), counted(120, 0, 0, 2, 0));
+    // The run is the one in which the game gives the routes: every unit ends
+    // where it ends there.
+    let (scene, run) = group_scene(&[60, 60], 0, Settings::Groups);
+    let (given, _) = to_rest(&scene, run, true);
+    assert_eq!(given.counts(), counted(120, 0, 0, 2, 5));
+    assert_eq!(places(&tried.crowd), places(&given.crowd));
+    assert_eq!(tried.crowd.tick_count(), given.crowd.tick_count());
+}
+
+#[test]
+fn sixty_units_sent_to_one_point_get_there_with_no_new_route_from_the_game() {
+    let (scene, run) = point_scene(60, Settings::TryingAgain);
+    let (tried, reports) = to_rest(&scene, run, false);
+    assert_eq!(reports, 0);
+    assert_eq!(tried.counts(), counted(60, 0, 0, 0, 0));
 }

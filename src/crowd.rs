@@ -120,7 +120,11 @@
 //!    this is the other step that depends on the order of the units. If
 //!    [`beside_reach`](CrowdSettings::beside_reach) is above 0, a unit that
 //!    would report [`Stalled`](Event::Stalled) may instead arrive where it
-//!    stands (see [Arriving beside](#arriving-beside)).
+//!    stands (see [Arriving beside](#arriving-beside)). If
+//!    [`retries`](CrowdSettings::retries) is above 0, a unit that would still
+//!    report [`Stalled`](Event::Stalled) or
+//!    [`NeedsRoute`](Event::NeedsRoute) may instead be given a route by the
+//!    crowd (see [Trying again](#trying-again)).
 //! 8. **Groups.** A group whose members have all arrived says
 //!    [`Event::GroupArrived`] and is dissolved, after the events of the units.
 //!    Groups are taken in ascending id order, so their events are too.
@@ -277,6 +281,20 @@
 //! the walk grown by the unit's radius, the greatest radius of the crowd and
 //! one cell, so one that step 6 pushed by more than a cell's width, at least
 //! twice the greatest radius, can be missed.
+//!
+//! # Trying again
+//!
+//! A unit that reports [`Event::Stalled`] or [`Event::NeedsRoute`] waits for
+//! the game to plan. With [`CrowdSettings::retries`] above 0 (0, off, by
+//! default) the crowd plans for it first: up to that many times between two
+//! orders of the game, it finds a route on the unit's mesh from where the unit
+//! stands to its place (a member's spot, or the end of its route) and gives it
+//! in place of the report. It does in step 7 what a game does that gives such
+//! a route in the tick of the report, and no more. With the tries used up, or
+//! no route to the place, the unit reports as before, and the game decides.
+//! With [`retry_cap`](CrowdSettings::retry_cap) above 0, no more than that
+//! many routes are looked for in a tick, in ascending id order, and a unit
+//! over the cap waits and says nothing.
 //!
 //! # Going home
 //!
@@ -569,7 +587,9 @@
 //!
 //! # What stays the game's
 //!
-//! - **Planning.** A crowd never plans a route. On [`Event::NeedsRoute`] and
+//! - **Planning.** A crowd plans no route in place of a report unless
+//!   [`retries`](CrowdSettings::retries) is above 0 (see [Trying
+//!   again](#trying-again)). On [`Event::NeedsRoute`] and
 //!   [`Event::Stalled`] the game plans again, from the unit's own place
 //!   ([`AgentView::at`]) with
 //!   [`find_path_between`](NavMesh::find_path_between), and calls
@@ -606,7 +626,7 @@ use crate::avoid::{self, AvoidSettings, Neighbour, Wish};
 use crate::follow::{self, Follow, FollowSettings, Status};
 use crate::geom::{Coord, Point, dist_sq};
 use crate::group::{GroupId, member_route};
-use crate::mesh::{Location, NavMesh, PolyId};
+use crate::mesh::{CONVEX_SLACK, Location, NavMesh, PolyId};
 use crate::motion::{Kinematics, Mover, Velocity};
 use crate::path::{Path, same_level};
 
@@ -785,6 +805,56 @@ pub struct CrowdSettings {
     /// a tick in which none is made allocates nothing, as before.
     /// [`for_groups`](CrowdSettings::for_groups) sets it to 20.
     pub spot_swap_after: u32,
+    /// How many routes the crowd may give a unit itself, in place of a report,
+    /// between one order of the game and the next. 0, the default, is off: the
+    /// crowd gives none.
+    ///
+    /// Where a tick would report [`Stalled`](Event::Stalled) or
+    /// [`NeedsRoute`](Event::NeedsRoute) for a unit, after a swap of spots and
+    /// arriving beside have had their turn, and the crowd has given the unit
+    /// fewer than this many routes since the game's last order to it, the crowd
+    /// finds a route on the unit's own mesh from where it stands to its place,
+    /// gives it, and sends no event. The place of a member of a group is its
+    /// [spot](Crowd::spot), and the member stays in the group at its speed, as
+    /// with [`set_member_route`](Crowd::set_member_route). The place of a unit
+    /// in no group is the last point of its route, on the level of the route
+    /// where the route and the mesh have heights, and the unit is then as
+    /// after [`set_route`](Crowd::set_route), but the count goes on.
+    ///
+    /// The game's orders start the count again: [`set_route`](Crowd::set_route),
+    /// [`move_group`](Crowd::move_group),
+    /// [`move_group_by_layer`](Crowd::move_group_by_layer) and
+    /// [`set_member_route`](Crowd::set_member_route). A swap of spots does not.
+    /// With the count used up, or no route to the place, the unit reports as it
+    /// does with this at 0, and the game decides: the crowd does not send it
+    /// anywhere else. So a game hears of a unit that cannot arrive only after
+    /// the tries are used up, which is later.
+    ///
+    /// A try finds a route, so a tick in which one is made allocates, as a tick
+    /// in which spots are swapped does. See [Trying
+    /// again](crate::crowd#trying-again).
+    /// [`for_groups`](CrowdSettings::for_groups) does not set it.
+    pub retries: u32,
+    /// The most routes that are looked for in one tick for the units that
+    /// [`retries`](CrowdSettings::retries) serves, which are taken in ascending
+    /// id order; 0, the default, is no cap. It means nothing with `retries` at
+    /// 0.
+    ///
+    /// A unit that would report in a tick whose searches have all been made
+    /// waits for a later tick, and says nothing meanwhile. It is as a unit that
+    /// has reported: [`AgentView::status`] is [`Stalled`](Status::Stalled) or
+    /// [`NeedsRoute`](Status::NeedsRoute), it has no home, and the other rules
+    /// take it to be at rest. A route from the game
+    /// ([`set_route`](Crowd::set_route),
+    /// [`set_member_route`](Crowd::set_member_route),
+    /// [`move_group`](Crowd::move_group) or
+    /// [`move_group_by_layer`](Crowd::move_group_by_layer)) ends the wait, and
+    /// so does [`stop`](Crowd::stop), after which the crowd gives it no route.
+    /// [`place`](Crowd::place) moves it and it waits on, to be tried from where
+    /// it was put. After [`disband`](Crowd::disband) it waits on, as a unit in
+    /// no group. [`set_firm`](Crowd::set_firm) does not end the wait: it stands
+    /// firm while it waits, and sets out at its turn.
+    pub retry_cap: u32,
     /// How far, in millimetres, a unit at rest may be from its home before it
     /// goes back: more than this, and it waits for it to be quiet. It goes
     /// until it is within `follow.arrive_reach`. A unit that [stands
@@ -866,9 +936,10 @@ impl CrowdSettings {
     /// distances `reach` (8 m), `wall_reach` (6 m), `home_quiet_reach` (4 m),
     /// `follow.stall_progress` (500 mm) and `follow.level_gap` (2 m, a height
     /// between surfaces and not the size of a unit); the counts (`max_neighbours`,
-    /// `max_walls`, `home_swaps`, and the samples `avoid.directions` and
-    /// `avoid.rings`); the times (`wall_refresh`, `wait_ticks`,
-    /// `spot_swap_after`, `home_quiet`, `home_patience`, `home_swap_after`,
+    /// `max_walls`, `home_swaps`, `retries`, `retry_cap`, and the samples
+    /// `avoid.directions` and `avoid.rings`); the times (`wall_refresh`,
+    /// `wait_ticks`, `spot_swap_after`, `home_quiet`, `home_patience`,
+    /// `home_swap_after`,
     /// `follow.sight_every`, `follow.stall_ticks`, `avoid.horizon` and
     /// `avoid.patience`); `stiffness`; and the rest of `avoid`, whose
     /// `avoid.comfort` is a distance with a default of 0 and so stays 0, as
@@ -1029,6 +1100,8 @@ impl Default for CrowdSettings {
     /// keeps the spot it was given (`spot_swap_after` 0). No unit arrives
     /// beside its place (`beside_reach` 0).
     /// [`for_groups`](CrowdSettings::for_groups) turns these three on.
+    /// The crowd gives no route in place of a report (`retries` 0, and
+    /// `retry_cap` 0).
     fn default() -> Self {
         Self {
             follow: FollowSettings {
@@ -1044,6 +1117,8 @@ impl Default for CrowdSettings {
             stiffness: 500,
             wait_ticks: 0,
             spot_swap_after: 0,
+            retries: 0,
+            retry_cap: 0,
             home_reach: 300,
             home_quiet: 20,
             home_quiet_reach: 4000,
@@ -1076,6 +1151,9 @@ pub enum Event {
     /// A unit has made no progress along its route for too long: a wall, a
     /// crowd or too little speed. Plan again, from the unit's own place
     /// ([`AgentView::at`]) with [`find_path_between`](NavMesh::find_path_between).
+    /// With [`retries`](CrowdSettings::retries) above 0 the crowd first tries
+    /// that itself (see [Trying again](crate::crowd#trying-again)), and this is
+    /// said when the tries have not served.
     Stalled(AgentId),
     /// A unit has left its route: it cannot see the corner it steers for and
     /// is further than [`FollowSettings::lost_reach`] from the route. Or its
@@ -1087,7 +1165,9 @@ pub enum Event {
     /// pushed off its route by a crowd, and is nearer than that, and cannot
     /// tell that the route is cut, goes on, and is [`Stalled`](Event::Stalled)
     /// if it gets nowhere. So does one on the first stretch of a route that
-    /// cannot be walked, until it has seen its point.
+    /// cannot be walked, until it has seen its point. With
+    /// [`retries`](CrowdSettings::retries) above 0 the crowd first tries a new
+    /// route itself, as for [`Stalled`](Event::Stalled).
     NeedsRoute(AgentId),
     /// Every member still in a group has arrived. The group is dissolved. It
     /// comes after the events of the units, groups in ascending id order.
@@ -1191,6 +1271,13 @@ struct Agent {
     /// each tick that it is not. Of two units that stand to each other and
     /// overlap, the one with more holds.
     rested: u32,
+    /// The routes the crowd has given it in place of a report since the game's
+    /// last order to it, no more than `settings.retries`.
+    tries: u32,
+    /// It would have reported `Stalled` or `NeedsRoute`, which is its route's
+    /// status, but `settings.retry_cap` routes had been looked for in that
+    /// tick: it says nothing, and is tried or reports in a later one.
+    queued: bool,
 }
 
 /// What is known of the height of the ground at a unit's home. A home is a
@@ -1270,6 +1357,43 @@ impl Agent {
             i64::from(corner.x) * 1000 - x,
             i64::from(corner.y) * 1000 - y,
         ))
+    }
+
+    /// Looks for a route from where it is to its place, the spot of a member of
+    /// a group and else the last point of its route, and gives it as the game
+    /// would, with `set_member_route`, or with `set_route` for a unit in no
+    /// group, counting it in `tries`. Returns whether there was a route.
+    fn try_again(&mut self, mesh: &NavMesh) -> bool {
+        let place = match self.group {
+            Some(_) => self.spot,
+            None => self.end_of_route(mesh),
+        };
+        let Some(path) = place.and_then(|place| mesh.find_path_between(self.mover.at, place))
+        else {
+            return false;
+        };
+        self.follow = Some(Follow::new(path).with_stagger(self.id.0));
+        self.home = None;
+        match self.group {
+            Some(_) => self.stopped = false,
+            None => self.band = None,
+        }
+        self.tries += 1;
+        true
+    }
+
+    /// The last point of its route, on the mesh: on the level of the route,
+    /// where the route and the mesh have heights. `None` if it is off the mesh,
+    /// as under a building laid since.
+    fn end_of_route(&self, mesh: &NavMesh) -> Option<Location> {
+        let follow = self.follow.as_ref()?;
+        let end = *follow.points().last()?;
+        // A point of a route is on the mesh, or a hair off it.
+        let slack = CONVEX_SLACK as Coord;
+        match follow.heights().last() {
+            Some(&height) => mesh.nearest_at(end, height, slack),
+            None => mesh.nearest(end, slack),
+        }
     }
 
     /// The height of the ground at the unit's home, on a mesh with heights: read
@@ -1730,6 +1854,8 @@ impl Crowd {
             side: 0,
             firm: false,
             rested: 0,
+            tries: 0,
+            queued: false,
         });
         id
     }
@@ -1763,6 +1889,8 @@ impl Crowd {
         self.agents[slot].follow = Some(route.with_stagger(id.0));
         self.agents[slot].home = None;
         self.agents[slot].band = None;
+        self.agents[slot].tries = 0;
+        self.agents[slot].queued = false;
         true
     }
 
@@ -1781,6 +1909,7 @@ impl Crowd {
         self.agents[slot].follow = None;
         self.agents[slot].home = None;
         self.agents[slot].band = None;
+        self.agents[slot].queued = false;
         true
     }
 
@@ -2261,6 +2390,8 @@ impl Crowd {
             agent.group = Some(id);
             agent.band = Some(id);
             agent.spot = Some(spot);
+            agent.tries = 0;
+            agent.queued = false;
         }
         let members: Vec<AgentId> = slots.iter().map(|&slot| self.agents[slot].id).collect();
         limit(&mut self.agents, &members);
@@ -2313,6 +2444,8 @@ impl Crowd {
         agent.follow = Some(Follow::new(route).with_stagger(id.0));
         agent.home = None;
         agent.stopped = false;
+        agent.tries = 0;
+        agent.queued = false;
         true
     }
 
@@ -3203,7 +3336,9 @@ fn separate(
 /// and says nothing if it does. Members are taken in ascending id order. With
 /// `beside_reach` above 0, a unit that would report `Stalled` then arrives
 /// where it stands if units at rest hold it off its place (see
-/// [`arrives_beside`]).
+/// [`arrives_beside`]). With `retries` above 0, a unit that would still report
+/// `Stalled` or `NeedsRoute` may be given a route instead (see
+/// [`try_or_report`]).
 fn update_routes(
     settings: &CrowdSettings,
     agents: &mut [Agent],
@@ -3212,8 +3347,16 @@ fn update_routes(
     tick: u64,
     events: &mut Vec<Event>,
 ) {
+    // The routes looked for in this tick for `retries`.
+    let mut searches = 0;
     for slot in 0..agents.len() {
         let agent = &mut agents[slot];
+        if agent.queued {
+            // It would have reported in an earlier tick, and had had a swap of
+            // spots and arriving beside then: its turn is all that is left.
+            try_or_report(settings, agent, meshes, &mut searches, events);
+            continue;
+        }
         let Some(follow) = &mut agent.follow else {
             continue;
         };
@@ -3270,17 +3413,45 @@ fn update_routes(
                 agent.swaps = 0;
                 agent.stopped = false;
             }
-            Some(Status::Stalled) => {
-                events.push(Event::Stalled(agent.id));
+            Some(Status::Stalled | Status::NeedsRoute) => {
                 agent.home = None;
-            }
-            Some(Status::NeedsRoute) => {
-                events.push(Event::NeedsRoute(agent.id));
-                agent.home = None;
+                try_or_report(settings, agent, meshes, &mut searches, events);
             }
             Some(Status::Moving) | None => {}
         }
     }
+}
+
+/// Step 7, for a unit that would report `Stalled` or `NeedsRoute`, which is
+/// its route's status: gives it a route in place of the report, or reports.
+///
+/// With fewer than `settings.retries` routes given to it since the game's last
+/// order, a route is looked for and given if there is one (see
+/// [`Agent::try_again`]). If `settings.retry_cap` routes have been looked for
+/// in this tick, which `searches` counts, the unit is queued instead, and says
+/// nothing.
+fn try_or_report(
+    settings: &CrowdSettings,
+    agent: &mut Agent,
+    meshes: &[&NavMesh],
+    searches: &mut u32,
+    events: &mut Vec<Event>,
+) {
+    agent.queued = false;
+    if agent.tries < settings.retries {
+        if settings.retry_cap > 0 && *searches >= settings.retry_cap {
+            agent.queued = true;
+            return;
+        }
+        *searches = searches.saturating_add(1);
+        if agent.try_again(meshes[usize::from(agent.spec.layer)]) {
+            return;
+        }
+    }
+    events.push(match agent.follow.as_ref().map(Follow::status) {
+        Some(Status::NeedsRoute) => Event::NeedsRoute(agent.id),
+        _ => Event::Stalled(agent.id),
+    });
 }
 
 /// Step 7, for the member of a group in `slot`, which is on its way and has
@@ -6172,6 +6343,548 @@ mod beside_tests {
             yes > 1_000 && no > 1_000 && some_far > 500,
             "{yes} {no} {some_far}"
         );
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    //! [Trying again](crate::crowd#trying-again), one clause at a time. A unit
+    //! with a top speed of 0 stands where it is put, on its way, and would
+    //! report on the sixth tick after it is given a route. All units are 1 m
+    //! across.
+
+    use super::*;
+    use crate::ObstacleKind;
+    use crate::motion::tests::platform;
+
+    fn p(x: Coord, y: Coord) -> Point {
+        Point::new(x, y)
+    }
+
+    fn settings(retries: u32, retry_cap: u32) -> CrowdSettings {
+        let base = CrowdSettings::default();
+        CrowdSettings {
+            retries,
+            retry_cap,
+            follow: FollowSettings {
+                stall_ticks: 5,
+                ..base.follow
+            },
+            ..base
+        }
+    }
+
+    /// Open ground, 20 m square.
+    fn open() -> NavMesh {
+        let corners = [p(0, 0), p(20_000, 0), p(20_000, 20_000), p(0, 20_000)];
+        NavMesh::from_polygons(&corners, &[vec![0, 1, 2, 3]]).unwrap()
+    }
+
+    fn unit(crowd: &mut Crowd, at: Location, top: u32) -> AgentId {
+        let spec = AgentSpec {
+            layer: 0,
+            limits: crate::Kinematics::per_second(500, top, 5_000, 10_000, 6_000, 20),
+            weight: 1,
+        };
+        crowd.add(spec, at, Angle::ZERO)
+    }
+
+    fn agent(crowd: &Crowd, id: AgentId) -> &Agent {
+        &crowd.agents[crowd.slot(id).unwrap()]
+    }
+
+    /// Gives the unit a route from its place to `to`.
+    fn send(crowd: &mut Crowd, mesh: &NavMesh, id: AgentId, to: Point) {
+        let from = crowd.agent(id).unwrap().at;
+        let to = mesh.nearest(to, 0).unwrap();
+        let path = mesh.find_path_between(from, to).unwrap();
+        assert!(crowd.set_route(id, Follow::new(path)));
+    }
+
+    /// A unit that cannot move, at (1 m, `y`), sent 5 m east.
+    fn walker(crowd: &mut Crowd, mesh: &NavMesh, y: Coord) -> AgentId {
+        let id = unit(crowd, mesh.nearest(p(1_000, y), 0).unwrap(), 0);
+        send(crowd, mesh, id, p(6_000, y));
+        id
+    }
+
+    /// Runs one tick, and gives what was said but the corners.
+    fn tick(crowd: &mut Crowd, mesh: &NavMesh) -> Vec<Event> {
+        let mut events = Vec::new();
+        crowd.tick(&[mesh], &mut events);
+        events.retain(|event| !matches!(event, Event::Corner { .. }));
+        events
+    }
+
+    /// Runs `ticks` ticks, and gives what was said, with the tick of each.
+    fn said(crowd: &mut Crowd, mesh: &NavMesh, ticks: u64) -> Vec<(u64, Event)> {
+        let mut all = Vec::new();
+        for _ in 0..ticks {
+            let events = tick(crowd, mesh);
+            let now = crowd.tick_count();
+            all.extend(events.into_iter().map(|event| (now, event)));
+        }
+        all
+    }
+
+    /// Cuts the ground from side to side at x from 3.5 to 4 m.
+    fn cut(mesh: &mut NavMesh, crowd: &mut Crowd) {
+        let wall = [p(3_500, 0), p(4_000, 0), p(4_000, 20_000), p(3_500, 20_000)];
+        mesh.add_obstacle(&wall, ObstacleKind::Blocked).unwrap();
+        crowd.obstacles_changed();
+    }
+
+    #[test]
+    fn it_is_off_by_default_and_a_unit_reports_at_once() {
+        let default = CrowdSettings::default();
+        assert_eq!((default.retries, default.retry_cap), (0, 0));
+        let mesh = open();
+        let mut crowd = Crowd::new(settings(0, 0));
+        let id = walker(&mut crowd, &mesh, 10_000);
+        assert_eq!(said(&mut crowd, &mesh, 30), [(6, Event::Stalled(id))]);
+    }
+
+    #[test]
+    fn a_unit_that_stalls_gets_a_route_and_reports_after_as_many_as_retries() {
+        let mesh = open();
+        let mut crowd = Crowd::new(settings(3, 0));
+        let id = walker(&mut crowd, &mesh, 10_000);
+        for tick in 1..24 {
+            assert_eq!(self::tick(&mut crowd, &mesh), [], "tick {tick}");
+            // A route in ticks 6, 12 and 18, and none other.
+            assert_eq!(agent(&crowd, id).tries, tick / 6);
+            assert_eq!(crowd.agent(id).unwrap().status, Some(Status::Moving));
+            assert_eq!(crowd.home(id), None);
+        }
+        assert_eq!(said(&mut crowd, &mesh, 100), [(24, Event::Stalled(id))]);
+        assert_eq!(crowd.agent(id).unwrap().status, Some(Status::Stalled));
+    }
+
+    #[test]
+    fn a_route_of_the_game_starts_the_count_again() {
+        // With both of its two routes used, 12 ticks in, the game gives its
+        // own, and the unit reports 18 ticks later: after two more.
+        let mesh = open();
+        let spot = mesh.nearest(p(6_000, 10_000), 0).unwrap();
+        let route = mesh.find_path(p(1_000, 10_000), spot.point, 500).unwrap();
+        for order in 0..4 {
+            let mut crowd = Crowd::new(settings(2, 0));
+            let id = walker(&mut crowd, &mesh, 10_000);
+            if order > 0 {
+                let group = crowd.move_group(&[&mesh], &[id], route.clone(), &[spot]);
+                group.unwrap();
+            }
+            assert_eq!(said(&mut crowd, &mesh, 12), [], "order {order}");
+            assert_eq!(agent(&crowd, id).tries, 2);
+            match order {
+                0 => send(&mut crowd, &mesh, id, spot.point),
+                1 => {
+                    let group = crowd.move_group(&[&mesh], &[id], route.clone(), &[spot]);
+                    group.unwrap();
+                }
+                2 => {
+                    let by_layer = [(0, route.clone())];
+                    let group = crowd.move_group_by_layer(&[&mesh], &[id], &by_layer, &[spot]);
+                    group.unwrap();
+                }
+                _ => assert!(crowd.set_member_route(id, route.clone())),
+            }
+            assert_eq!(agent(&crowd, id).tries, 0);
+            let all = said(&mut crowd, &mesh, 40);
+            assert_eq!(all, [(30, Event::Stalled(id))], "order {order}");
+        }
+    }
+
+    #[test]
+    fn with_no_way_to_its_place_a_unit_reports_at_once() {
+        // The ground is cut, or a building is laid on the place, before the
+        // unit would report: a unit in no group and a member.
+        for member in [false, true] {
+            for built in [false, true] {
+                let mut mesh = open();
+                let mut crowd = Crowd::new(settings(3, 0));
+                let id = walker(&mut crowd, &mesh, 10_000);
+                if member {
+                    let spot = mesh.nearest(p(6_000, 10_000), 0).unwrap();
+                    let route = mesh.find_path(p(1_000, 10_000), spot.point, 500).unwrap();
+                    crowd.move_group(&[&mesh], &[id], route, &[spot]).unwrap();
+                }
+                if built {
+                    let house = [
+                        p(5_000, 9_000),
+                        p(7_000, 9_000),
+                        p(7_000, 11_000),
+                        p(5_000, 11_000),
+                    ];
+                    mesh.add_obstacle(&house, ObstacleKind::Blocked).unwrap();
+                    crowd.obstacles_changed();
+                } else {
+                    cut(&mut mesh, &mut crowd);
+                }
+                let all = said(&mut crowd, &mesh, 30);
+                assert_eq!(all.len(), 1, "{member} {built}: {all:?}");
+                assert!(all[0].0 <= 6, "{all:?}");
+                assert!(matches!(all[0].1, Event::Stalled(_) | Event::NeedsRoute(_)));
+                assert_eq!(agent(&crowd, id).tries, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_unit_that_has_lost_its_route_gets_one_to_where_it_was_going() {
+        // A wall from y 0 to 15 m. The unit is put west of it, far from its
+        // route, which is all east of it.
+        let mut mesh = open();
+        let wall = [p(8_000, 0), p(8_500, 0), p(8_500, 15_000), p(8_000, 15_000)];
+        mesh.add_obstacle(&wall, ObstacleKind::Blocked).unwrap();
+        let (start, end) = (p(10_000, 5_000), p(15_000, 5_000));
+        for retries in [0, 1] {
+            // It moves, so it has the default time to make progress in.
+            let mut crowd = Crowd::new(CrowdSettings {
+                retries,
+                ..CrowdSettings::default()
+            });
+            let id = unit(&mut crowd, mesh.nearest(start, 0).unwrap(), 5_000);
+            send(&mut crowd, &mesh, id, end);
+            let slot = crowd.slot(id).unwrap();
+            let west = mesh.nearest(p(2_000, 5_000), 0).unwrap();
+            crowd.agents[slot].mover.place(west);
+            crowd.agents[slot].walls_valid = false;
+            let all = said(&mut crowd, &mesh, 400);
+            if retries == 0 {
+                assert_eq!(all.len(), 1, "{all:?}");
+                assert_eq!(all[0].1, Event::NeedsRoute(id));
+                continue;
+            }
+            assert_eq!(all.len(), 1, "{all:?}");
+            assert_eq!(all[0].1, Event::Arrived(id));
+            assert_eq!(crowd.home(id), Some(end));
+            assert_eq!(agent(&crowd, id).tries, 1);
+            let at = crowd.agent(id).unwrap().at.point;
+            assert!(crate::geom::dist(at, end) <= 100, "{at:?}");
+        }
+    }
+
+    #[test]
+    fn a_member_keeps_its_group_and_its_speed_and_the_group_is_done() {
+        // A lane 400 mm wide, so that units cannot pass, with a unit that
+        // stands firm in it for the first 100 ticks. The members would report
+        // there, and do not.
+        let corners = [p(0, 0), p(20_000, 0), p(20_000, 400), p(0, 400)];
+        let mesh = NavMesh::from_polygons(&corners, &[vec![0, 1, 2, 3]]).unwrap();
+        let at = |x| mesh.nearest(p(x, 200), 0).unwrap();
+        let mut crowd = Crowd::new(CrowdSettings {
+            follow: FollowSettings {
+                stall_ticks: 20,
+                ..FollowSettings::default()
+            },
+            retries: 20,
+            ..CrowdSettings::default()
+        });
+        let firm = unit(&mut crowd, at(7_000), 0);
+        assert!(crowd.set_firm(firm, true));
+        let slow = unit(&mut crowd, at(1_000), 3_000);
+        let fast = unit(&mut crowd, at(2_500), 5_000);
+        let spots = [at(12_000), at(14_000)];
+        let route = mesh.find_path(p(1_000, 200), p(13_000, 200), 500).unwrap();
+        let group = crowd
+            .move_group(&[&mesh], &[slow, fast], route, &spots)
+            .unwrap();
+        assert_eq!(said(&mut crowd, &mesh, 100), []);
+        let speed = agent(&crowd, slow).spec.limits.top_speed;
+        for (id, spot) in [(slow, spots[0]), (fast, spots[1])] {
+            assert!(agent(&crowd, id).tries > 0, "{id:?}");
+            assert_eq!(crowd.group_of(id), Some(group));
+            assert_eq!(crowd.spot(id), Some(spot));
+            assert_eq!(agent(&crowd, id).cap, speed);
+        }
+        assert!(crowd.remove(firm));
+        let all = said(&mut crowd, &mesh, 400);
+        assert_eq!(all.len(), 3, "{all:?}");
+        for event in [
+            Event::Arrived(slow),
+            Event::Arrived(fast),
+            Event::GroupArrived(group),
+        ] {
+            assert!(all.iter().any(|&(_, said)| said == event), "{all:?}");
+        }
+    }
+
+    #[test]
+    fn on_a_mesh_with_heights_a_unit_is_sent_to_its_place_on_its_level() {
+        // One on the plaza sent up to the platform, and one on the platform
+        // sent down to the plaza, to (30 m, 10 m), which is on both.
+        let mesh = platform(true);
+        let on = |poly, x, y| Location {
+            poly: PolyId(poly),
+            point: p(x, y),
+        };
+        let cases = [
+            (on(3, 17_000, 10_000), on(5, 30_000, 10_000), 6_000),
+            (on(5, 24_000, 10_000), on(3, 30_000, 10_000), 0),
+        ];
+        for (start, goal, height) in cases {
+            let mut crowd = Crowd::new(settings(1, 0));
+            let id = unit(&mut crowd, start, 0);
+            let path = mesh.find_path_between(start, goal).unwrap();
+            assert!(crowd.set_route(id, Follow::new(path)));
+            assert_eq!(said(&mut crowd, &mesh, 6), []);
+            let follow = agent(&crowd, id).follow.as_ref().unwrap();
+            assert_eq!(agent(&crowd, id).tries, 1);
+            assert_eq!(follow.points().last(), Some(&goal.point));
+            assert_eq!(follow.heights().last(), Some(&height), "{goal:?}");
+        }
+    }
+
+    #[test]
+    fn over_the_cap_units_wait_their_turn_in_the_order_of_their_ids() {
+        // Four units would report in tick 6. Each then gets its one route in
+        // its turn, and reports in the sixth tick after it.
+        let mesh = open();
+        for (cap, turns) in [(1, [6, 7, 8, 9]), (2, [6, 6, 7, 7]), (4, [6; 4])] {
+            let mut crowd = Crowd::new(settings(1, cap));
+            let ids: Vec<AgentId> = (0..4)
+                .map(|k| walker(&mut crowd, &mesh, 5_000 + 3_000 * k))
+                .collect();
+            let mut all = Vec::new();
+            for tick in 1..=20_u64 {
+                all.extend(self::tick(&mut crowd, &mesh).into_iter().map(|e| (tick, e)));
+                for (&id, turn) in ids.iter().zip(turns) {
+                    let waits = tick >= 6 && tick < turn;
+                    assert_eq!(agent(&crowd, id).queued, waits, "{id:?} at {tick}");
+                    if waits {
+                        let status = crowd.agent(id).unwrap().status;
+                        assert_eq!(status, Some(Status::Stalled));
+                        assert_eq!(crowd.home(id), None);
+                        assert!(!agent(&crowd, id).on_its_way());
+                    }
+                }
+            }
+            let expected: Vec<(u64, Event)> = ids
+                .iter()
+                .zip(turns)
+                .map(|(&id, turn)| (turn + 6, Event::Stalled(id)))
+                .collect();
+            assert_eq!(all, expected, "cap {cap}");
+        }
+
+        // A unit of a lower id that would report later goes before one of a
+        // higher id that waits.
+        let mut crowd = Crowd::new(settings(1, 1));
+        let late = unit(&mut crowd, mesh.nearest(p(1_000, 5_000), 0).unwrap(), 0);
+        let first = walker(&mut crowd, &mesh, 8_000);
+        let other = walker(&mut crowd, &mesh, 11_000);
+        assert_eq!(said(&mut crowd, &mesh, 1), []);
+        send(&mut crowd, &mesh, late, p(6_000, 5_000));
+        assert_eq!(said(&mut crowd, &mesh, 5), []);
+        // Tick 6: `first` is served, and `other` waits.
+        assert!(agent(&crowd, other).queued);
+        assert_eq!(said(&mut crowd, &mesh, 1), []);
+        // Tick 7: `late` is served, and `other` waits on.
+        assert_eq!(agent(&crowd, late).tries, 1);
+        assert!(agent(&crowd, other).queued);
+        assert_eq!(said(&mut crowd, &mesh, 1), []);
+        assert!(!agent(&crowd, other).queued);
+        assert_eq!(agent(&crowd, first).tries, 1);
+    }
+
+    /// What the game may do to a unit that waits for its turn.
+    #[derive(Clone, Copy, Debug)]
+    enum Call {
+        Stop,
+        Remove,
+        Route,
+        MemberRoute,
+        Group,
+        GroupByLayer,
+        Place,
+        Disband,
+        Firm,
+        Cut,
+    }
+
+    #[test]
+    fn what_each_call_does_to_a_unit_that_waits() {
+        for call in [
+            Call::Stop,
+            Call::Remove,
+            Call::Route,
+            Call::MemberRoute,
+            Call::Group,
+            Call::GroupByLayer,
+            Call::Place,
+            Call::Disband,
+            Call::Firm,
+            Call::Cut,
+        ] {
+            // Two members of a group would report in tick 6: the first has its
+            // turn then, and the second waits, and has it in tick 7.
+            let mut mesh = open();
+            let mut crowd = Crowd::new(settings(1, 1));
+            let first = walker(&mut crowd, &mesh, 8_000);
+            let id = walker(&mut crowd, &mesh, 12_000);
+            let spots = [p(6_000, 8_000), p(6_000, 12_000)].map(|at| mesh.nearest(at, 0).unwrap());
+            let route = mesh
+                .find_path(p(1_000, 8_000), p(6_000, 8_000), 500)
+                .unwrap();
+            let group = crowd
+                .move_group(&[&mesh], &[first, id], route, &spots)
+                .unwrap();
+            // Each straight to its spot, so that both would report in tick 6.
+            let own = mesh
+                .find_path(p(1_000, 12_000), spots[1].point, 500)
+                .unwrap();
+            assert!(crowd.set_member_route(id, own.clone()));
+            assert_eq!(said(&mut crowd, &mesh, 6), [], "{call:?}");
+            assert!(agent(&crowd, id).queued, "{call:?}");
+            assert_eq!(agent(&crowd, id).tries, 0);
+
+            let from = crowd.agent(id).unwrap().at;
+            let back = mesh.find_path_between(from, spots[1]).unwrap();
+            let elsewhere = mesh.nearest(p(1_000, 16_000), 0).unwrap();
+            match call {
+                Call::Stop => assert!(crowd.stop(id)),
+                Call::Remove => assert!(crowd.remove(id)),
+                Call::Route => assert!(crowd.set_route(id, Follow::new(back))),
+                Call::MemberRoute => assert!(crowd.set_member_route(id, back)),
+                Call::Group => {
+                    let group = crowd.move_group(&[&mesh], &[id], own, &[spots[1]]);
+                    group.unwrap();
+                }
+                Call::GroupByLayer => {
+                    let by_layer = [(0, own)];
+                    let group = crowd.move_group_by_layer(&[&mesh], &[id], &by_layer, &[spots[1]]);
+                    group.unwrap();
+                }
+                Call::Place => assert!(crowd.place(id, elsewhere)),
+                Call::Disband => assert!(crowd.disband(group)),
+                Call::Firm => assert!(crowd.set_firm(id, true)),
+                Call::Cut => cut(&mut mesh, &mut crowd),
+            }
+
+            let events = tick(&mut crowd, &mesh);
+            match call {
+                // No route, ever.
+                Call::Stop => {
+                    assert_eq!(events, []);
+                    // The other unit's report is all that is said.
+                    let all = said(&mut crowd, &mesh, 30);
+                    assert_eq!(all, [(12, Event::Stalled(first))]);
+                    assert_eq!(crowd.agent(id).unwrap().status, None);
+                    assert!(!agent(&crowd, id).queued);
+                }
+                Call::Remove => {
+                    assert_eq!(events, []);
+                    assert!(crowd.agent(id).is_none());
+                }
+                // A route of the game: the wait is over and the count is 0.
+                Call::Route | Call::MemberRoute | Call::Group | Call::GroupByLayer => {
+                    assert_eq!(events, [], "{call:?}");
+                    assert!(!agent(&crowd, id).queued);
+                    assert_eq!(agent(&crowd, id).tries, 0, "{call:?}");
+                    assert_eq!(crowd.agent(id).unwrap().status, Some(Status::Moving));
+                    // It would report six ticks after the route, gets its one
+                    // route then, and reports six ticks after that.
+                    let all = said(&mut crowd, &mesh, 20);
+                    let mine: Vec<u64> = all
+                        .iter()
+                        .filter(|&&(_, event)| event == Event::Stalled(id))
+                        .map(|&(tick, _)| tick)
+                        .collect();
+                    assert_eq!(mine, [18], "{call:?}");
+                }
+                // It waits on, and is tried from where it was put.
+                Call::Place => {
+                    assert_eq!(events, []);
+                    assert!(!agent(&crowd, id).queued);
+                    assert_eq!(agent(&crowd, id).tries, 1);
+                    let follow = agent(&crowd, id).follow.as_ref().unwrap();
+                    assert_eq!(follow.points()[0], elsewhere.point);
+                    assert_eq!(follow.points().last(), Some(&spots[1].point));
+                    assert_eq!(crowd.home(id), None);
+                }
+                // It waits on, as a unit in no group, and keeps its place.
+                Call::Disband => {
+                    assert_eq!(events, []);
+                    assert_eq!(crowd.group_of(id), None);
+                    assert_eq!(agent(&crowd, id).tries, 1);
+                    let follow = agent(&crowd, id).follow.as_ref().unwrap();
+                    assert_eq!(follow.points().last(), Some(&spots[1].point));
+                    assert_eq!(agent(&crowd, id).band, None);
+                }
+                // It waits standing firm, and sets out at its turn.
+                Call::Firm => {
+                    assert_eq!(events, []);
+                    assert_eq!(agent(&crowd, id).tries, 1);
+                    assert_eq!(crowd.agent(id).unwrap().status, Some(Status::Moving));
+                    assert!(agent(&crowd, id).firm && !agent(&crowd, id).stands_firm());
+                }
+                // No way at its turn: it reports then.
+                Call::Cut => {
+                    assert_eq!(events, [Event::Stalled(id)]);
+                    assert!(!agent(&crowd, id).queued);
+                    assert_eq!(agent(&crowd, id).tries, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn set_member_route_refuses_a_unit_in_no_group_which_waits_on() {
+        let mesh = open();
+        let mut crowd = Crowd::new(settings(1, 1));
+        let _first = walker(&mut crowd, &mesh, 8_000);
+        let id = walker(&mut crowd, &mesh, 12_000);
+        assert_eq!(said(&mut crowd, &mesh, 6), []);
+        let route = mesh
+            .find_path(p(1_000, 12_000), p(6_000, 12_000), 500)
+            .unwrap();
+        assert!(!crowd.set_member_route(id, route));
+        assert!(agent(&crowd, id).queued);
+    }
+
+    #[test]
+    fn arriving_beside_has_its_turn_before_a_route_is_given() {
+        // A unit at rest 1 m short of the place holds the other off it.
+        let mesh = open();
+        let mut crowd = Crowd::new(CrowdSettings {
+            beside_reach: 8_000,
+            ..settings(3, 0)
+        });
+        let rests = unit(&mut crowd, mesh.nearest(p(5_000, 10_000), 0).unwrap(), 0);
+        let id = walker(&mut crowd, &mesh, 10_000);
+        assert_eq!(said(&mut crowd, &mesh, 30), [(6, Event::Arrived(id))]);
+        assert_eq!(agent(&crowd, id).tries, 0);
+        assert_eq!(crowd.agent(rests).unwrap().status, None);
+    }
+
+    #[test]
+    fn a_swap_of_spots_has_its_turn_before_a_route_is_given() {
+        // A group of two: one on its spot, 2 m ahead of the other, whose spot
+        // is 5 m ahead. In tick 6 that one would report, and swaps spots. In
+        // tick 12, with its spot the mate's old place and the mate at rest
+        // ahead of it, it would report again and there is no one to swap with:
+        // it gets a route.
+        let mesh = open();
+        let mut crowd = Crowd::new(CrowdSettings {
+            spot_swap_after: 100,
+            ..settings(1, 0)
+        });
+        let member = unit(&mut crowd, mesh.nearest(p(1_000, 10_000), 0).unwrap(), 0);
+        let mate = unit(&mut crowd, mesh.nearest(p(3_000, 10_000), 0).unwrap(), 0);
+        let spots = [p(6_000, 10_000), p(3_000, 10_000)].map(|at| mesh.nearest(at, 0).unwrap());
+        let route = mesh
+            .find_path(p(1_000, 10_000), p(3_000, 10_000), 500)
+            .unwrap();
+        crowd
+            .move_group(&[&mesh], &[member, mate], route, &spots)
+            .unwrap();
+        assert_eq!(said(&mut crowd, &mesh, 11), [(1, Event::Arrived(mate))]);
+        assert_eq!(crowd.spot(member), Some(spots[1]));
+        assert_eq!(agent(&crowd, member).tries, 0);
+        assert_eq!(said(&mut crowd, &mesh, 1), []);
+        assert_eq!(agent(&crowd, member).tries, 1);
+        assert_eq!(said(&mut crowd, &mesh, 6), [(18, Event::Stalled(member))]);
     }
 }
 

@@ -414,6 +414,38 @@ fn units_that_arrive_beside_their_spots_bring_the_town_orders_in() {
 }
 
 #[test]
+fn a_town_order_gets_in_with_no_new_route_from_the_game() {
+    // The first town, with the settings of the test above and `retries` at 5:
+    // the crowd gives the routes. Every member arrives, the group is done, and
+    // none reports. The run ends when the group is done. The other two towns
+    // do the same, measured once (the README has it): they are left out for
+    // what they cost.
+    let town = Town::new(1);
+    let meshes = [&town.small, &town.large];
+    let mut order = Order::with_retries(&town, Turning::Slowing, 56_000, 5);
+    let (mut arrived, mut events) = (0, Vec::new());
+    for tick in 1..=TICKS {
+        order.crowd.tick(&meshes, &mut events);
+        for &event in &events {
+            match event {
+                Event::Arrived(_) => arrived += 1,
+                Event::GroupArrived(_) => {
+                    assert_eq!(arrived, UNITS);
+                    // The tick at which the group is done.
+                    assert_eq!(tick, 3801);
+                    return;
+                }
+                Event::Stalled(id) | Event::NeedsRoute(id) => {
+                    panic!("{id:?} reports at tick {tick}")
+                }
+                Event::Corner { .. } => {}
+            }
+        }
+    }
+    panic!("{arrived} arrived, and the group is not done");
+}
+
+#[test]
 fn the_members_first_head_for_the_start_of_their_routes() {
     // Right after the order is given, the units that cannot see the second
     // point of their layer's route from where they stand first head for its
