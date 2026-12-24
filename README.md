@@ -13,8 +13,11 @@ tested. A game may tell a unit of a crowd to stand firm, and put each unit on a
 side, so that a unit at rest makes room for its own side only. That works and
 is tested too. A game may keep the spots of a group off units that stand, and
 let a unit that units at rest keep off its place arrive beside it. That works
-and is tested too. A mesh built from polygons may also carry a height for each
-vertex.
+and is tested too. A crowd may plan again itself for a unit that would report,
+and close a group up on its spots when it is done, so that one order for some
+hundreds of units ends whole and in its block with no new route from the game.
+That works and is tested too. A mesh built from polygons may also carry a
+height for each vertex.
 Where one surface passes over another, as a deck over a road, lookups, routes,
 followers, obstacles and crowds then tell the two apart. That works and is
 tested too. A generated mesh has no heights.
@@ -2885,7 +2888,117 @@ Rust 1.98 or newer, edition 2024; the toolchain is pinned in
     units past 400 that stand. The whole example runs the instructions that
     0.10.1's ran, to within 0.3 per cent, in two runs of each. By the clock it
     is not timed yet.
-12. **Later.** Heights for generated meshes; slopes that slow a unit or lengthen
+12. **Big orders.** Done, within the limits above. One order for some hundreds
+    of units ends whole and in its block, with no new route from the game. With
+    `CrowdSettings::retries` above 0 the crowd plans a route itself for a unit
+    that would report `Stalled` or `NeedsRoute`, up to that many times since
+    the game's last order to it, and `retry_cap` bounds the routes of one tick.
+    With `close_up_every` above 0 a group that is done is paired with its spots
+    again, by the least total of the squares of the distances, until its block
+    is full or `close_up_times` more pairings are used up. With `beside_after`
+    above 0 a unit that units at rest hold off its place arrives beside it when
+    it has got no nearer for that many ticks, within `beside_early_reach`, and
+    not only when it would stall. `assign` gives the answers it gave at about a
+    seventh of the cost. All of it is off by default, and
+    `CrowdSettings::for_groups(radius)` turns it on: `retries` 8, `retry_cap`
+    4, 20 ticks and 8 radii for the early test, and closing up every 100 ticks,
+    24 times. What was decided: `assign` keeps its answers; `for_groups` turns
+    the new rules on; where the crowd finds no route, or has used its tries,
+    the unit reports as before and the game decides; and the early test stays,
+    though it misses one bar that the milestone set (the overlaps, below). With
+    the new settings off a crowd answers as it did, and no recorded fingerprint
+    changed until `for_groups` took them in: then `RECORDED_ORDERS` changed,
+    and no other. It closes as 0.12.0.
+
+    The figures that follow are told in full under Limits and under Groups.
+
+    Big orders on open ground: one group, two that cross and two that swap
+    ground, of 200 and 400 units a group, each from ten starts (60 runs, 30,000
+    units in 100 groups; measured once, with a harness that is not in the
+    repository). With `for_groups(500)` and no route from the game every unit
+    arrives, all 100 groups are done and no unit reports. The last group of a
+    run is done after 2.82 times a lone unit's walk on the mean, and 4.53 at
+    the worst; 99.9 per cent of the members end on a spot of their group (98.8
+    in the worst run); and the last unit stops 2,642 ticks after the order on
+    the mean. With 0.11.0 and no route from the game 24,624 of the 30,000
+    arrive and no group is done. With 0.11.0 and up to five routes a member
+    from the game, 5,036 in all, 98 groups are done, the last of a run after
+    4.31 lone walks on the mean of the 58 runs in which all are (8.97 at the
+    worst); 44.3 per cent of the members end on a spot (31.8 in the worst run);
+    and the last unit stops 4,957 ticks after the order on the mean. The
+    `orders` tests hold four of these orders.
+
+    The scenes that the tests had, with `for_groups` and no route from the
+    game, against 0.11.0 with no route, and in brackets with up to five from
+    the game: two groups of 60 that cross bring in all 120 units, against 118
+    (120); a group of 60 and one of 100 from a shifted start all 160, against
+    156 (160); 10, 25 and 60 units sent one by one to one point all 95, against
+    92 (95); the three town orders all 180, against 134 (180); the 16 groups
+    sent onto units that stand all 392 members with all 16 groups done, against
+    383 and 10 (392 and 16); the 48 random group runs 1,569 of 1,780 with 118
+    of 178 groups done, against 1,397 and 87 (1,535 and 102); and the ten
+    groups of 50 of the timing scene, carried on until all is at rest, 499 of
+    500 with 9 of 10 groups done, against 353 and none (496 and 8). On empty
+    ground every member of those groups ends on a spot, 465 of 465, against
+    340 (394); among obstacles and units that stand more do than did, and not
+    all: 96 of 180 in the towns, against 75 (75), and 156 of 392 onto units
+    that stand, against 102 (111).
+
+    What it costs: a block moves for some time after `GroupArrived` (652 ticks
+    at the median in the 60 runs, 3,807 at the most), nothing says when it is
+    full, and a full block is harder to leave; among obstacles and units that
+    stand the last unit stops later than it did (in the town orders 6,204 ticks
+    after the order on the mean, against 4,400 with 0.11.0 and a game's
+    routes); a unit can say `Arrived` further from its spot (27.7 m against
+    24.2 onto units that stand); the game hears of a unit that cannot get to
+    its place only after the crowd's tries; and a tick in which the crowd finds
+    a route or pairs a group allocates. The deepest that two units are inside
+    each other for 11 ticks running is more than 15 per cent deeper than
+    0.11.0's in three families of scenes: 3,216 mm against 2,788 onto units
+    that stand, 1,596 against 1,362 in the town orders, and 11 against 7 in
+    two groups from a shifted start. The milestone's own bar did not allow
+    that, and the miss was accepted: over more maps the mean is no deeper, and
+    the worst is.
+
+    What stays a limit: a few spots stay empty (35 of 30,000 in the 60 runs);
+    a group that is never done is not closed up; routes know nothing of units,
+    so a unit that others at rest shut out is given the same route again, and
+    groups sent through units that stand gain little (366 of 392 members
+    arrive and 12 of 16 groups are done, where 365 and 12 did with 0.11.0 and
+    a game's routes); a single run can lose members that it had before; two
+    groups sent to one goal stay apart from their spots; two groups of 400
+    that swap ground still take 3.4 to 4.5 lone walks; and `assign` still
+    grows as the cube of the group. See Trying again, Closing up, Arriving
+    beside early, Groups and Big groups on open ground under Limits.
+
+    What was tried and dropped. A function beside `assign` that keeps the
+    group's shape was built and measured: with it the last group of a run was
+    done 9.6 per cent sooner on the mean, but one group of 200 in the 60 runs
+    was never done, the worst run ended with 64 per cent of its members on a
+    spot, and of three groups of 400 from a scattered start two were never
+    done, so it was left out. An early test that asks only a unit that stands
+    clear of other units made the worst overlap onto units that stand
+    shallower and that on the town maps deeper (2,660 and 3,700 mm), and was
+    left out too. A reach of 4 radii for the early test, and one of 16, did
+    worse than 8: see Arriving beside early under Limits. Closing up was first
+    built without the rule of the unit that is getting nowhere: a member that
+    had a new spot then waited for a unit on its way, which the members in its
+    way held, and in the 48 random group runs 4 runs lost a unit and 2 gained
+    one (see Closing up under Groups). In prototypes before the build, which
+    were not measured again on the built code, these forms of closing up did
+    worse than the one that was built: holding a spot against mates, the
+    nearest free spot first, pairing while the group is on its way, the least
+    total of the distances in place of their squares, and mates in place that
+    give way to members that close up.
+
+    Speed: every line that the timing example had prints the same arrivals,
+    new routes and allocations as with 0.11.0, so a crowd with the default
+    settings allocates no more than it did, and three lines are new: the spots
+    of 400 units, who takes which, and both. One call of `assign` runs 16.5 per
+    cent of the instructions that 0.11.0's ran for 200 units, 13.4 for 400 and
+    12.0 for 800, on the block of the `orders` tests from a shifted start. By
+    the clock it is not timed yet.
+13. **Later.** Heights for generated meshes; slopes that slow a unit or lengthen
     a route; a fixed least turning radius and a reverse gear; an approach to a
     spot that brakes for the turn ahead, so that a driving unit does not pass
     its spot and come round; freeing a unit that is held on the tip of a wedge
