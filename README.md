@@ -11,7 +11,9 @@ group, work and are tested. A kind of unit may drive through its turns instead
 of slowing for them, and followers and crowds allow for it. That works and is
 tested. A game may tell a unit of a crowd to stand firm, and put each unit on a
 side, so that a unit at rest makes room for its own side only. That works and
-is tested too. A mesh built from polygons may also carry a height for each
+is tested too. A game may keep the spots of a group off units that stand, and
+let a unit that units at rest keep off its place arrive beside it. That works
+and is tested too. A mesh built from polygons may also carry a height for each
 vertex.
 Where one surface passes over another, as a deck over a road, lookups, routes,
 followers, obstacles and crowds then tell the two apart. That works and is
@@ -99,14 +101,15 @@ file formats with it.
   slowest member, and each member to its own spot. A group of more than one
   class of unit, each class on its own mesh, goes with
   `Crowd::move_group_by_layer`, which takes a route for each layer and makes the
-  same group. The crowd says `GroupArrived` once each has reached its spot.
-  `CrowdSettings::spot_swap_after` (off by default) lets a member that is kept
-  out of its spot by mates that have arrived swap spots with one of them.
-  Members that have arrived can still be pushed off their spots by units of
-  their own side, unless told to stand firm: see Groups below. A game keeps the
-  spots off units that stand with `spots_round_where` and `Crowd::taken`: see
-  Spots there. `CrowdSettings::for_groups(radius)` gives the settings for a game
-  that sends groups.
+  same group. The crowd says `GroupArrived` once each has arrived.
+  `spots_round_where` with `Crowd::taken` keeps the spots off units that stand:
+  see Spots under Groups. `CrowdSettings::spot_swap_after` (off by default) lets
+  a member that is kept out of its spot by mates that have arrived swap spots
+  with one of them. `CrowdSettings::for_groups(radius)` gives the settings for a
+  game that sends groups: those of `for_radius`, with that swap, and the waiting
+  and the arriving beside of Steer above, all turned on. Members that have
+  arrived can still be pushed off their spots by units of their own side,
+  unless told to stand firm: see Groups below.
 - **Heights.** A mesh built with a height for each vertex tells two surfaces
   apart where one passes over another, as a deck over a road. Build, Look up,
   Route, Obstruct, Move, Steer and Group above say what reads the heights. What
@@ -874,7 +877,8 @@ the units are visited, 1 and 7:
   The crowd keeps units off each other, so it crushes none and lets none pass
   through. It does not decide who matters more, and it has no rule for an
   attacker and its target: a unit sent to where a unit of another side is at
-  rest stops beside it and reports `Stalled`, as at a firm unit. A game that
+  rest stops beside it and reports `Stalled`, as at a firm unit (with
+  `beside_reach` above 0 it can arrive there: Arriving beside). A game that
   wants crushing, passing through or such a rule moves those units itself, or
   leaves them out of the crowd.
 
@@ -1563,7 +1567,8 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   be ahead of the other and going its way, and hold each other up for the
   whole `wait_ticks`, so a game does not set it to `u32::MAX`. In a dense
   crowd, units that get stuck in doors, or in a pocket of units that have
-  arrived, report `Stalled` too. A unit reports `NeedsRoute` only at a sight
+  arrived, report `Stalled` too (with `beside_reach` above 0 some of those
+  arrive beside their place). A unit reports `NeedsRoute` only at a sight
   check at which it cannot see the corner it steers for, and then in two cases.
   It is lost: it is more than 6 m (`FollowSettings::lost_reach`) from its
   route. Or its route is shown to be cut (see Cut routes above), as when a wall
@@ -1627,7 +1632,8 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
     blocks, 407 of 432 walkers pass the lines and 265 of 300 the blocks on
     straight routes, and 427 and 290 with an area under each unit that stands.
   - *A goal under it cannot be reached.* A unit sent to where it would overlap
-    a unit that stands firm stops beside it and reports `Stalled`.
+    a unit that stands firm stops beside it and reports `Stalled`, or, with
+    `beside_reach` above 0, can arrive there (see Arriving beside).
   - *Dead centre.* A unit that slows for its turns and meets one head on, dead
     centre, can stall once before it gets round: of the 24 cases of the `firm`
     tests in which one unit passes one, this happens in one, and the unit gets
@@ -1710,7 +1716,8 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   - *A spot on a unit that stands stays taken.* This is the column Onto. Of the
     282 members with such a spot, 266 end `Stalled` after their five new routes,
     so their group is not done, and 16 say `Arrived`; 2 of the 282 end within
-    200 mm of the spot.
+    200 mm of the spot. With `beside_reach` above 0 such a member can arrive
+    beside it (see Arriving beside).
   - *A unit that stands is not a wall.* Members pressed against it overlap it,
     and members pressed among such units overlap each other and can stay so:
     the worst figures are of units 7 m across. It is so without `set_firm` and
@@ -1846,14 +1853,29 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   so on busy ground it waits: in the mazes with units half as wide, the 8 groups
   that arrive whole have 38 per cent of their members within 200 mm of a spot
   100 ticks later, the median 826 mm, and 45 per cent after 300 (the median 252
-  mm).
-- **Swapping spots.** Off by default (`spot_swap_after` 0), because it changes
-  what a member of a group does while the group walks: where it is on, a
-  member that is kept out of its spot by mates that have arrived takes the spot
-  of the mate in its way, and the mate takes its place: `Crowd::spot` is not
-  the spot a member was sent to for long, and a mate that said `Arrived` is
-  then on its way to a spot, perhaps a long way off and behind others, so a
-  game that counts `Arrived` events counts members that are not yet in place.
+  mm). Those figures are with the default settings. With the settings of
+  `for_groups` (see Groups), measured once with a harness that is not in the
+  repository, 468 of the 480 units arrive and 38 of the 48 groups are done on
+  open ground with no route given again, against 425 and 21 with the two
+  switches alone; with routes given again, 474 and 42 against 456 and 34. In
+  mazes one unit wide the settings do little: 207 of the 380 arrive, against
+  195, and 1 of the 38 groups is done with either. In the maze runs of both
+  widths a group can hold units on ground that does not join its spots. Such a
+  member is given, when it reports, a route toward its spot
+  (`find_path_toward`) that ends at the nearest point it can reach, up to 3 m
+  from the spot, and it counts as arrived there: 23 units with the default
+  settings, measured once.
+- **Swapping spots.** Off by default (`spot_swap_after` 0; `for_groups` turns
+  it on), because it changes what a member of a group does while the group
+  walks: where it is on, a member that is kept out of its spot by mates that
+  have arrived takes the spot of the mate in its way, and the mate takes its
+  place: `Crowd::spot` is not the spot a member was sent to for long, and a
+  mate that said `Arrived` is then on its way to a spot, perhaps a long way off
+  and behind others, so a game that counts `Arrived` events counts members that
+  are not yet in place. It happens often: measured once, in the 36 runs on
+  empty ground that Arriving beside, below, tells of, with 4660 units, a mate
+  that has arrived is sent on 4580 times with `for_groups` and 5083 times with
+  the two switches alone.
   It helps a member that mates keep out. It does not help a member that cannot
   stop on its spot: a unit that turns slowly (the large units of the town order
   of the tests, 1820 mrad/s, with the default distances) was seen circling its
@@ -1862,33 +1884,53 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   `follow.arrive_reach` does (the town order of the tests has 700 mm, from
   `CrowdSettings::for_radius(3500)`). Nor does it help a member that no mate
   keeps out: a member with no mate to swap with, or none that makes the two
-  nearer, reports `Stalled` as it did. A swap finds a route, so a tick in which
-  a member swaps allocates. Members ask in ascending
-  id order, each reading the crowd as the members before it left it, and the
-  answer depends on that order where two ask in one tick.
+  nearer, reports `Stalled` as it did (with `beside_reach` above 0 it can
+  arrive beside its spot instead). A swap finds a route, so a tick in which a
+  member swaps allocates. Members ask in ascending id order, each reading the
+  crowd as the members before it left it, and the answer depends on that order
+  where two ask in one tick.
 - **Arriving beside.** Off by default (`beside_reach` 0; `for_groups` turns it
   on). Where it is on:
   - *`Arrived` does not mean in place.* A unit can say it from as far from its
     place as the reach. In the town order of the tests, with 56 m, 27 of the
     180 units say it further than `follow.arrive_reach` (700 mm) from their
     spot, the furthest 22.3 m off. In the 32 runs of groups among units that
-    stand (below), 176 of 784 do, the furthest 24.2 m off.
+    stand (below), 176 of 784 do, the furthest 24.2 m off. Measured once, with
+    a harness that is not in the repository, in 36 runs on empty ground with
+    `for_groups(500)` (one group of 10, 25, 60, 100 or 200 units, or two of 25
+    to 200 that cross, with spots 1.2 m or 1.1 m apart, with no new route and
+    with up to five), 423 of 4660 units arrive beside. At rest, 106 of them are
+    within 200 mm of the spot that is then theirs, 229 within 200 mm of a spot
+    of their group, and 87 more than two radii from every spot.
+  - *An order ends; a block is not filled.* In those 36 runs 1409 units end
+    within 200 mm of their own spot, against 1803 with the two switches alone,
+    while 2841 end within 200 mm of a spot of their group, against 2739. Of a
+    group of 200 that goes alone, over its four runs, 429 of 800 end within
+    200 mm of a spot, against 388 with the switches and 333 with the default
+    settings.
   - *The reach bounds the arrival, not where the unit ends.* The unit goes to
     its place when it can, and can end anywhere that walk leaves it. When the
     runs are at rest, 2 of the 27 are within 200 mm of the spot that they said
     it for, and 17 within 200 mm of their home, which a swap of homes can have
-    changed. Of the 176 those are 9 and 70.
+    changed. Of the 176 those are 9 and 70. Of the 423 on empty ground, 7 end
+    further from their spot than the reach of 8 m, the furthest 11.8 m.
   - *A unit is asked once,* when it would report `Stalled`. One that stalls
     before units at rest take its place or close its way stays `Stalled`.
-  - *One distance for the crowd.* The units of each of those scenes are of one
-    size, and the reach is 16 times their radius (8, 32 and 56 m). With 8 m
-    for every size, measured once, 738 of the 784 arrive and 23 of the 32
-    groups are done, against 757 and 28: for units 7 m across 8 m is little
-    over 2 radii.
-  - *Overlaps.* At rest, the deepest overlap in those 32 runs is 1994 mm with
-    the rule and without it, between units 7 m across. A pair is more than
-    100 mm deep in 1 of the runs with the rule and in 3 without it. In the
-    town runs the deepest is 1 mm.
+  - *One distance for the crowd.* `beside_reach` is one number, and a crowd of
+    several sizes gives `for_groups` the radius of its widest (see Groups). So
+    a narrower unit can say `Arrived` from further off, counted in its own
+    radii.
+  - *Overlaps.* Measured once. In the `random` groups, one run has two members
+    250 mm deep for 11 ticks running, against 101 mm with the two switches
+    alone and 82 mm with the default settings; 4,000 ticks later no pair is
+    overlapped with any of the three. In the town orders the deepest that lasts
+    11 ticks is 1362 mm, against 1325 mm without the reach; with new routes
+    they come to rest with no pair more than 1 mm deep, and with none, one run
+    rests 10 mm overlapped. In the 32 runs among units that stand it is 2788 mm
+    against 2519 mm, and at rest the deepest is 1994 mm with the rule and
+    without it, between units 7 m across; a pair is more than 100 mm deep at
+    rest in 1 of those runs with the rule and in 3 without it. In the 36 runs
+    on empty ground it is 123 mm, against 304 mm with the switches alone.
   - *It helps most onto units that stand.* The 8 scenes of the `sides_crowds`
     test, 196 members in all, each sent onto the units that stand and through
     them, on straight routes and round `Avoid` areas, with `spot_swap_after`
@@ -1904,6 +1946,24 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
     | New routes, no reach | 434 | 90 | 183 | 41 |
     | New routes, with the reach | 2 | 8 | 160 | 14 |
     | Arrivals beside, with the reach | 116 | 31 | 13 | 16 |
+  - *What was tried.* Before the rule was built, other forms of it were
+    measured in prototypes, and these were dropped:
+    - With no test of sight and no reach, a unit said `Arrived` 252 m from its
+      place.
+    - A reach taken from the spots of the unit's group is shorter for a spot in
+      the middle than for one at a corner, and was 45 m where spots were
+      spread.
+    - A search of the pile of units at rest for a chain to the place had no
+      bound on its length (40 m), and did no better than the plain reach.
+    - An arrival beside that took its share of a mate's push left two units
+      overlapped by 162 mm for good.
+    - A rule for members of groups only gave the same figures for the groups,
+      but left out lone units sent to one point, the plainest case of a place
+      that is taken.
+
+    The built rule was also measured with a reach of 8 m for every size: 738 of
+    the 784 units of those 32 runs arrive and 23 of the 32 groups are done,
+    against 757 and 28. For units 7 m across 8 m is little over 2 radii.
 - **A member of a group that is not done can rest off its spot.** A member that
   stays `Stalled` or `NeedsRoute` keeps its group not done (see Leaving). While
   it is not done, a member that has arrived, is off its spot and does not stand
@@ -1923,8 +1983,8 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   have arrived; or it calls `disband`, which reports nothing. After `stop` or
   `disband` the member that rested tries once more, gives up, takes the place it
   is at for its home, and rests. With `spot_swap_after` 20 the two swap spots and
-  the group is done at tick 165. Among units that stand, groups are often not
-  done (see Groups among units that stand).
+  the group is done at tick 165. Among units that stand, with the default
+  settings, groups are often not done (see Groups among units that stand).
   - *A game that gives routes without end.* While a mate is on its way a member
     keeps trying, so such a game keeps it trying.
   - *It rests off its spot.* A member that stopped can stand on a mate's spot.
@@ -1993,8 +2053,9 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   | New routes: units still moving at tick 5000 | 6, 5, 4 | 3, 2, 3 |
 
   The table is for units that slow for their turns. The aim, all 60 units
-  arriving when a new route is given to each that reports, is not met for them:
-  3, 2 and 3 are still moving at the end, on the last route they were given.
+  arriving when a new route is given to each that reports, is not met for them
+  with these settings: 3, 2 and 3 are still moving at the end, on the last route
+  they were given. With the reach, below, it is met.
   Units that drive come nearer: with a pivot of a half turn 59, 60 and 60
   arrive, and one unit of the first town is still moving at the end (see Groups
   of units that drive under Groups). With no new routes 12 to 27 of the 60
@@ -2021,7 +2082,8 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   settings those of `for_groups(3500)`, the order with new routes brings in 60,
   60 and 60 units, the group is done on each of the three towns, and 26, 27 and
   6 new routes are given: 59, against 217 without the reach. 27 of the 180 units
-  arrive beside their spots (see Arriving beside).
+  arrive beside their spots (see Arriving beside). With no new routes 42, 36 and
+  56 units arrive, against 38, 33 and 48, measured once, and no group is done.
 - **Big groups on open ground.** The `orders` tests send one group of 25, 60 or
   100 units 1 m across 150 m over empty ground, and two groups of 60 that cross
   (the figures are under Tests). The units start in a block, 1.2 m between
@@ -2086,7 +2148,11 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   1.1 m apart. From the block, over both spacings, that takes 187 new routes and
   all 26 groups are done, against 589 new routes and 22 groups done with the two
   switches alone, and 3,421 new routes and 8 groups done with the default
-  settings. With no new route a group of 60 or more is not always done.
+  settings. With no new route a group of 60 or more is not always done: from
+  the block, at both spacings, 4 of the 18 such groups are, and none with the
+  two switches alone or with the default settings. Two big groups that cross
+  with no new route fare worst: of two groups of 200, 324 of the 400 units
+  arrive, and neither group is done.
 
   The ten groups of 50 of the timing example are sent over a map with
   obstacles. Measured once, with `for_groups(500)` in place of the default
@@ -2382,14 +2448,15 @@ Rust 1.98 or newer, edition 2024; the toolchain is pinned in
     the two armies on two sides and walkers past a row of firm units (see
     Tests).
 
-    What stays a limit: a unit that stands is not a wall; routes and spots know
-    nothing of units; a goal that a standing unit takes cannot be reached; a
-    unit on its way never stands; a side is one number, with no alliance but an
-    equal one; units of one side at rest are still pushed by weight; there is
-    no crushing, no passing through and no rule for an attacker and its target;
-    and crowds of two sides get no help. See What stays the game's under
-    Crowds, and Standing firm, Sides, Crowds of two sides get no help and
-    Groups among units that stand under Limits.
+    What stays a limit: a unit that stands is not a wall; routes know nothing
+    of units; a unit on its way never stands; a side is one number, with no
+    alliance but an equal one; units of one side at rest are still pushed by
+    weight; there is no crushing, no passing through and no rule for an
+    attacker and its target; and crowds of two sides get no help. Spots on
+    units that stand, and a goal that such a unit takes, were limits here too:
+    item 11 deals with both in part. See What stays the game's under Crowds,
+    and Standing firm, Sides, Crowds of two sides get no help and Groups among
+    units that stand under Limits.
 
     0.10.1 put right two ways in which a unit walked home for ever. A member
     of a group that is not done, off its spot, set out for it again and again.
@@ -2418,7 +2485,65 @@ Rust 1.98 or newer, edition 2024; the toolchain is pinned in
     of 0.10.0's. One line that 0.10.1 did not touch, who takes which spot for
     50 units, reads 5.3 per cent longer, for where its code lies and not for
     what it does (see Tests).
-11. **Later.** Heights for generated meshes; slopes that slow a unit or lengthen
+11. **A place that is taken.** Done, within the limits above. A unit that is
+    sent where others rest, and finds no room at its place, can end its order.
+    `NavMesh::spots_round_where` and `spots_round_at_where`, with
+    `Crowd::taken`, keep a group's spots off units that stand. With
+    `CrowdSettings::beside_reach` above 0, a unit that units at rest keep off
+    its place arrives where it stands, where it would report `Stalled`.
+    `CrowdSettings::for_groups(radius)` turns on the reach and the two settings
+    that Milestone 7 built, all three off by default. What was decided: all off
+    by default; a reach of 16 radii; the rule for every unit, in a group or
+    not; and no new event, as `Crowd::home` tells an arrival beside from one in
+    place. With the reach at 0 a crowd answers as it did, and the eleven
+    recorded fingerprints did not change; a twelfth, `RECORDED_ORDERS`, holds
+    what a crowd with the settings of `for_groups` does. It closes as 0.11.0.
+
+    The rule was tried in other forms first, in prototypes: see Arriving beside
+    under Limits.
+
+    The figures that follow are told in full under Limits.
+
+    Town orders, the order of Big groups on the towns of seeds 1, 2 and 3,
+    whose settings have the two switches already: with new routes 60, 60 and 60
+    units arrive and each group is done, on 59 new routes in all, where 57, 58
+    and 57 arrived, no group was done and 217 new routes were given.
+
+    Units sent one by one to one point, and again up to five times when they
+    report: of 10, 25 and 60, all arrive, on 0, 0 and 10 new routes, where 10,
+    13 and 25 did with the default settings, on 5, 69 and 211.
+
+    Groups among units that stand: in the 32 runs of the `sides_crowds` scenes
+    757 of 784 members arrive and 28 groups are done, where 673 and 17 did with
+    the two switches alone. In the 30 scenes onto units that stand, with spots
+    kept off and up to five new routes, all 732 members arrive and all 30
+    groups are done, where 588 and 5 did with `for_radius`.
+
+    Big groups on open ground, from a block and from five shifted starts: with
+    up to five new routes a member, every group of 10 to 200 arrives whole and
+    is done, whether it goes alone or, from 25 up, crosses another.
+
+    What it costs: a unit can say `Arrived` from as far from its place as 16
+    times the radius; fewer units end on their own spot than with the two
+    switches alone (1409 against 1803 of 4660, in the runs on empty ground of
+    Arriving beside); a swap of spots sends a unit that said `Arrived` on its
+    way again, and allocates; `taken` looks at every unit for each place; and
+    in some runs an overlap that lasts is deeper.
+
+    What stays a limit: a unit is asked once; with no new route a group of 60
+    or more is not always done, nor are two big groups that cross; a unit that
+    stands is not a wall, and routes know nothing of units; the centre of the
+    spots can be under a unit that stands; mazes one unit wide gain little; of
+    the ten groups of 50 of the timing example one is done; and `assign` costs
+    what it did. See Arriving beside, Groups among units that stand, Big groups
+    on open ground, Swapping spots and Groups under Limits.
+
+    Speed: the lines that the timing example had print the same arrivals, new
+    routes and allocations as with 0.10.1, and one line is new: spots for 25
+    units past 400 that stand. The whole example runs the instructions that
+    0.10.1's ran, to within 0.3 per cent, in two runs of each. By the clock it
+    is not timed yet.
+12. **Later.** Heights for generated meshes; slopes that slow a unit or lengthen
     a route; a fixed least turning radius and a reverse gear; an approach to a
     spot that brakes for the turn ahead, so that a driving unit does not pass
     its spot and come round; freeing a unit that is held on the tip of a wedge
@@ -2428,8 +2553,7 @@ Rust 1.98 or newer, edition 2024; the toolchain is pinned in
     generation from arbitrary 3D geometry; flying and swimming volumes; debug
     tooling; ORCA as a second avoider; formations that hold a shape on the way;
     flow fields for very large groups; saving a crowd to bytes; crushing and
-    passing through; a rule for an attacker and its target; spots that keep off
-    units that stand.
+    passing through; a rule for an attacker and its target.
 
 ## Tests
 

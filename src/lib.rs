@@ -170,7 +170,7 @@
 //! round the goal ([`NavMesh::spots_round`]), [`assign`] shares the spots out
 //! so that the walks are as short as they can be and none cross, and
 //! [`Crowd::move_group`] sends them. They go at the speed of the slowest, and
-//! the crowd says [`Event::GroupArrived`] when all have reached their spots:
+//! the crowd says [`Event::GroupArrived`] when all have arrived:
 //!
 //! ```
 //! use vignav::geom::dist;
