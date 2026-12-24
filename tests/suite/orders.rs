@@ -2,9 +2,10 @@
 //! one by one to one point. Each scene runs with the default settings, with two
 //! of the switches that are off by default turned on (`spot_swap_after` 20 and
 //! `wait_ticks` 300), and with [`CrowdSettings::for_groups`], which also sets
-//! `beside_reach` to 8,000, with which a unit arrives beside its place. Two
-//! groups that go alone run from shifted starts as well, with no new route and
-//! with `for_groups`.
+//! `beside_reach` to 8,000, with which a unit arrives beside its place. The two
+//! big orders, of 200 units a group, run with `for_groups` only. Two groups that
+//! go alone run from shifted starts as well, with no new route and with
+//! `for_groups`.
 //!
 //! The units are those of [`typical_limits`], 1 m across and of weight 1, on
 //! one polygon of ground with nothing on it (270 m by 120 m for the groups,
@@ -426,12 +427,17 @@ fn point_scene(units: usize, settings: Settings) -> (Scene, Run) {
     (scene, Run::new(crowd))
 }
 
-/// Asserts, with each of [`SETTINGS`] in turn, what the two runs of one group,
-/// or of two that cross, count: with no new route, and with new routes.
+/// Asserts, with `settings`, what the two runs of one group, or of two that
+/// cross, count: with no new route, and with new routes.
+fn groups_both_with(sizes: &[usize], settings: Settings, expected: [Counts; 2]) {
+    let (scene, run) = group_scene(sizes, 0, settings);
+    assert_eq!(scene.both(run), expected, "{sizes:?}, {settings:?}");
+}
+
+/// [`groups_both_with`] each of [`SETTINGS`] in turn.
 fn groups_both(sizes: &[usize], expected: [[Counts; 2]; SETTINGS.len()]) {
     for (settings, expected) in SETTINGS.into_iter().zip(expected) {
-        let (scene, run) = group_scene(sizes, 0, settings);
-        assert_eq!(scene.both(run), expected, "{sizes:?}, {settings:?}");
+        groups_both_with(sizes, settings, expected);
     }
 }
 
@@ -496,6 +502,32 @@ fn two_groups_of_60_that_cross_without_and_with_new_routes() {
             [counted(114, 6, 0, 0, 0), counted(120, 0, 0, 2, 10)],
             [counted(118, 2, 0, 1, 0), counted(120, 0, 0, 2, 5)],
         ],
+    );
+}
+
+// ---------------------------------------------------------- big orders
+//
+// Orders of 200 units a group, with `for_groups` only, because a run of this
+// size costs far more than the runs above: the run with no new route, then the
+// run with new routes, counted as above. Neither order is done with no new
+// route. Two groups of 200 that swap ground are the scene of the two groups of
+// 60 that cross, with 200 in each.
+
+#[test]
+fn a_group_of_200_without_and_with_new_routes() {
+    groups_both_with(
+        &[200],
+        Settings::Groups,
+        [counted(199, 1, 0, 0, 0), counted(200, 0, 0, 1, 1)],
+    );
+}
+
+#[test]
+fn two_groups_of_200_that_swap_ground_without_and_with_new_routes() {
+    groups_both_with(
+        &[200, 200],
+        Settings::Groups,
+        [counted(324, 76, 0, 0, 0), counted(400, 0, 0, 2, 61)],
     );
 }
 
