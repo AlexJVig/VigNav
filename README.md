@@ -1011,8 +1011,10 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   Groups among units that stand in Limits.
 - **Who takes which.** `assign` is the Hungarian method (Kuhn, Munkres, with
   potentials) on the walks in whole micrometres, so the total walk is the
-  least there is, to a micrometre for each unit. Equal totals go to the lower
-  index, so the answer is always the same. The walks are then tested for
+  least there is, to a micrometre for each unit. Of answers with equal totals
+  it takes one that depends on the order of its steps. It is always the same
+  one for the same points in the same order, but it does not always give the
+  lower spot to the unit with the lower index. The walks are then tested for
   crossing, exactly, and any two that cross are swapped, which is always
   shorter, so no two walks cross. The cost is about *n*² · *m* steps
   for *n* units and *m* spots; the times are given under Groups in Limits.
@@ -1873,9 +1875,10 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   Spots are on a
   square lattice in sight of the goal, so a goal in a small room has room for
   few, and a group of more than about 3,200 gets no more. The assignment costs
-  about *n*³ steps: about 9 ms for 200 units and 0.17 ms for 50 (see the timing
-  example), so a very large group should be split, and a group of a thousand
-  units is a call to make in parts, or over several ticks. In the test of 48
+  about *n*³ steps: about 0.05 ms for 50 units, 1.4 ms for 200 and 9 ms for 400
+  (see the timing example), so a very large group should be split, and a group
+  of a thousand units, about 0.12 s (measured once), is a call to make in
+  parts, or over several ticks. In the test of 48
   groups of 10 on open ground with no route given again, 75.0 per cent of the
   480 units arrive and 5 of the groups arrive whole, against 73.8 per cent of
   the same units sent one by one to the same spots (stage 2's units, each to a
@@ -2776,8 +2779,15 @@ which missing mesh panics. `spots_round_where` and
 `spots_round_at_where` are tested in `src/group.rs`: a `keep` that takes every
 place gives the spots of `spots_round`; a refused place is left out and the rest
 keep their order; the centre stays; each place in sight is asked once, in that
-order, until there are enough; and there are fewer where 32 steps run out. The
-test for a cut route has unit tests in `src/cut.rs` and `src/follow.rs` too, on
+order, until there are enough; and there are fewer where 32 steps run out.
+What `assign` answers is tested there too, against the textbook form of its
+method, which the tests keep: on 3,000 small cases with many ties (points on
+lattices, on lines and on top of one another, units on the spots, more spots
+than units), on 1,200 at the far ends of the coordinates and up to the whole
+range apart, and on costs at the edge of what is counted in 32 bits, with the
+overflow checks on. The case of two answers with one total in which the lower
+unit takes the higher spot is there by itself. The test for a cut route has
+unit tests in `src/cut.rs` and `src/follow.rs` too, on
 rooms and a strip of 2500 squares built by hand: each way and each verdict, the
 first stretch of a route, a leg of more pieces than a walk follows, the anchor,
 and what is forgotten when the point changes.
@@ -2803,8 +2813,10 @@ route queries, obstacle changes (600 laid at once, and one on and off), routes
 among those obstacles, cost areas, generation, `cast`, `move_along`,
 `walls_near` and a thousand units following routes (and the same thousand
 again, driving through their turns), on a map the size of a large one, and of
-the spots round a goal and who takes which, for 50 and 200 units. A line of its
-own gives the spots of 25 units round a goal in the middle of 400 units that
+the spots round a goal and who takes which, for 50, 200 and 400 units (a goal
+with fewer spots than units is left out: of 200 goals, the lines for 50 units
+take 190, those for 200 take 117 and those for 400 take 33). A line of its own
+gives the spots of 25 units round a goal in the middle of 400 units that
 stand, from `spots_round_where` with `Crowd::taken`: 649 places asked, and 0.29
 to 0.30 ms, the least of 20 calls, in eight runs at a load of 58 to 86. The
 cost-area lines lay 300 more shapes of the size of the 600, at a

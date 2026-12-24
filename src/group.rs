@@ -38,6 +38,8 @@
 //! class), and what to do with a member that reports
 //! [`Stalled`](crate::Event::Stalled) or [`NeedsRoute`](crate::Event::NeedsRoute).
 
+use std::ops::{Add, Sub};
+
 use crate::follow::Follow;
 use crate::geom::{COORD_LIMIT, Coord, Point, cross};
 use crate::mesh::{CONVEX_SLACK, Location, NavMesh};
@@ -253,21 +255,24 @@ impl NavMesh {
 ///
 /// The units walk the least in all, each walk measured as a straight line in
 /// micrometres, rounded down, and no two of the walks cross. Of several
-/// answers as short as each other the first is taken: a unit with a lower
-/// index takes the lower spot where it makes no difference. The answer
-/// depends only on the points and their order.
+/// answers with equal totals the method takes one that depends on the order of
+/// its steps. It is always the same one for the same points in the same order,
+/// but it does not always give the lower spot to the unit with the lower
+/// index. The answer depends only on the points and their order.
 ///
 /// # Method
 ///
 /// The Hungarian method of Kuhn (1955) and Munkres (1957), in the form that
 /// keeps a potential for each unit and each spot and takes the units one at a
-/// time, finds the assignment with the least total of the rounded walks, in
-/// `i64`, scanning units and spots in index order. A walk is a whole number
-/// of micrometres rounded down, so two assignments whose true totals differ
-/// by less than that can be told apart wrongly, and the answer can have two
-/// walks that cross while swapping their ends shortens the true total by a
-/// few nanometres. A last pass takes care of that: while two walks cross, it
-/// swaps their spots.
+/// time, finds the assignment with the least total of the rounded walks,
+/// taking the units in index order and the lowest spot index first among
+/// equal ways. It counts in 32 bits where the walks differ by less than about
+/// 536 m, and in 64 bits otherwise, with the same answer either way. A walk is
+/// a whole number of micrometres rounded down, so two assignments whose true
+/// totals differ by less than that can be told apart wrongly, and the answer
+/// can have two walks that cross while swapping their ends shortens the true
+/// total by a few nanometres. A last pass takes care of that: while two walks
+/// cross, it swaps their spots.
 ///
 /// Two walks cross when they have a point in common and swapping the spots
 /// makes the true total strictly shorter. Walks that cross in one point,
@@ -281,10 +286,14 @@ impl NavMesh {
 /// # Cost
 ///
 /// `O(n² · m)` time for `n` units and `m` spots, and `O(n · m)` memory for
-/// the walks. On an Apple M3, in a release build, 50 units take about 0.17 ms
-/// and 200 units about 8.7 ms (see the timing example). The cost grows as the
-/// cube of the size of the group, so a group of a thousand units would take
-/// about a second at that rate, and is better shared out in parts.
+/// the walks: 8 bytes for each, and 4 more while they are searched in 32 bits.
+/// On an Apple M3, in a release build, 50 units take about 0.05 ms, 200 about
+/// 1.4 ms and 400 about 9 ms (see the timing example). The cost grows about as
+/// the cube of the size of the group. A thousand units, measured once, take
+/// about 0.12 s, more than two ticks at 20 a second, so a group of that size
+/// is better shared out in parts. Where some walks are more than about 536 m
+/// longer than others, the search counts in 64 bits and takes about 1.5 to 1.8
+/// times as long.
 ///
 /// # Panics
 ///
@@ -317,80 +326,200 @@ fn walk(a: Point, b: Point) -> i64 {
     (squared * 1_000_000).isqrt() as i64
 }
 
-/// The assignment of `n` units to `m >= n` spots with the least total of
-/// `cost`, which holds the cost of each unit's walk to each spot, a unit at a
-/// time. Returns the spot of each unit.
-///
-/// The Hungarian method in the form with potentials (Kuhn 1955, Munkres 1957;
-/// the shortest-augmenting-path form that takes a unit at a time). Row `i`
-/// and column `j` are counted from 1 in the arrays so that 0 can stand for
-/// "none". A tie goes to the lower index, because the scans are in order and
-/// use a strict comparison.
-fn least_total(n: usize, m: usize, cost: &[i64]) -> Vec<usize> {
-    // More than any total of walks: they are each below 2^43 and there are
-    // fewer than 2^20 units, so no potential comes near it.
-    const FAR: i64 = i64::MAX / 4;
-    let mut unit_potential = vec![0_i64; n + 1];
-    let mut spot_potential = vec![0_i64; m + 1];
-    // The unit now holding each spot, or 0.
-    let mut holder = vec![0_usize; m + 1];
-    // The spot before each spot on the path that makes room for a unit.
-    let mut before = vec![0_usize; m + 1];
-    let mut reach = vec![FAR; m + 1];
-    let mut seen = vec![false; m + 1];
+/// Costs that differ by less than this are searched in 32 bits (see
+/// [`least_total`]): walks, in micrometres, that differ by less than about
+/// 536 m.
+const NARROW: i64 = 1 << 29;
 
-    for unit in 1..=n {
-        holder[0] = unit;
-        let mut spot = 0;
-        reach.fill(FAR);
-        seen.fill(false);
-        loop {
-            seen[spot] = true;
-            let current = holder[spot];
-            let row = &cost[(current - 1) * m..current * m];
-            let (mut delta, mut next) = (FAR, 0);
-            for j in 1..=m {
-                if seen[j] {
-                    continue;
-                }
-                let slack = row[j - 1] - unit_potential[current] - spot_potential[j];
-                if slack < reach[j] {
-                    reach[j] = slack;
-                    before[j] = spot;
-                }
-                if reach[j] < delta {
-                    delta = reach[j];
-                    next = j;
-                }
+/// The assignment of `n` units to `m >= n` spots with the least total of
+/// `cost`, where `cost[unit * m + spot]` is the cost of that unit taking that
+/// spot. Returns the spot of each unit. Where several assignments have the
+/// least total, which of them it gives depends on the order of its steps and
+/// on nothing else, so it is the same for the same matrix.
+///
+/// It takes costs from 0 to `i64::MAX / 3`. That is more than 2^61, the
+/// greatest squared distance in square millimetres between two points in
+/// range. Where the largest cost less the smallest is below `NARROW` it counts
+/// in 32 bits, and the compiler can then try several spots at a time.
+///
+/// # Method
+///
+/// The Hungarian method in the form with potentials (Kuhn 1955, Munkres 1957),
+/// as a shortest augmenting path for one unit after another. A unit's search
+/// settles spots in order of their distance from the unit, the lowest index
+/// first among equals, until it settles a free one. Then the potentials take
+/// what the search found, all at once, and the spots on the way to the free
+/// one pass along.
+///
+/// # Why the answers are those of the textbook form
+///
+/// The textbook form, which the tests keep as a reference, changes potentials
+/// and reaches after each spot it settles, by the distance `d` that the search
+/// moved on. Here they stay as they were, and a reach holds the textbook's
+/// reach plus every `d` so far. Each comparison is between two reaches of one
+/// step, or between a new way and a reach in one step, so the same number is
+/// added to both sides and the outcome is the same. At the end of the search a
+/// settled spot, and the unit that held it, take in one go the `d` that came
+/// after the spot was settled, so the potentials are the same too.
+///
+/// The 32-bit search works on the costs less the smallest of them, which
+/// changes no outcome either. A way goes from unit to spot to unit and so on,
+/// adding a cost on the way out and taking one off on the way back, so it adds
+/// one cost more than it takes off. So every reach of a search is lower by
+/// what was taken from the costs, and so is the potential of each unit that
+/// has been placed, while the potentials of the spots are as they were.
+///
+/// # No overflow
+///
+/// Let the costs searched be from 0 to `c`. The potential `u` of a unit and
+/// `v` of a spot add up to no more than the cost between them, and to just that
+/// for a unit and the spot it holds; `u >= 0` and `v <= 0`; and a free spot
+/// has `v = 0`, as only a settled spot loses potential, and a settled spot is
+/// held from then on. While a unit is being placed some spot is free, so
+/// `u <= c`, and then `v >= -c`, by the unit that holds the spot. A search goes
+/// no further than `c`, the cost of the unit's own step to a free spot. So a
+/// way tried, `(cost - v) + (distance - u)`, is from 0 to `3c`, its first part
+/// from 0 to `2c` and its second from `-c` to `c`. `3c` is below the greatest
+/// value of `i32` for `c < NARROW`, and below that of `i64` for
+/// `c <= i64::MAX / 3`.
+pub(crate) fn least_total(n: usize, m: usize, cost: &[i64]) -> Vec<usize> {
+    debug_assert!(n <= m && cost.len() == n * m);
+    let smallest = cost.iter().copied().min().unwrap_or(0);
+    let largest = cost.iter().copied().max().unwrap_or(0);
+    debug_assert!(smallest >= 0 && largest <= i64::MAX / 3);
+    match narrowed(cost, smallest, largest) {
+        Some(cost) => search(n, m, &cost),
+        None => search(n, m, cost),
+    }
+}
+
+/// Every cost of `cost` less `smallest`, its smallest, as an `i32`, or `None`
+/// where `largest`, its largest, is [`NARROW`] or more above the smallest.
+fn narrowed(cost: &[i64], smallest: i64, largest: i64) -> Option<Vec<i32>> {
+    (largest - smallest < NARROW).then(|| cost.iter().map(|&c| (c - smallest) as i32).collect())
+}
+
+/// The integers that [`search`] counts in: `i32` or `i64`.
+trait Count: Copy + Default + Ord + Add<Output = Self> + Sub<Output = Self> {
+    /// The reach of a spot before any way to it is tried: above every way.
+    const FAR: Self;
+    /// What marks the reach of a settled spot: below every way, so that no way
+    /// replaces it, and above every other value when read without a sign.
+    const SETTLED: Self;
+    /// The integer of the same width without a sign.
+    type Bits: Copy + Ord;
+    /// The bits of the value read without a sign. The least of these over the
+    /// reaches is the least reach of a spot that is not settled.
+    fn bits(self) -> Self::Bits;
+}
+
+impl Count for i32 {
+    const FAR: Self = i32::MAX;
+    const SETTLED: Self = -1;
+    type Bits = u32;
+    fn bits(self) -> u32 {
+        self.cast_unsigned()
+    }
+}
+
+impl Count for i64 {
+    const FAR: Self = i64::MAX;
+    const SETTLED: Self = -1;
+    type Bits = u64;
+    fn bits(self) -> u64 {
+        self.cast_unsigned()
+    }
+}
+
+/// The search of [`least_total`], on costs from 0 up, counted in `T`.
+fn search<T: Count>(n: usize, m: usize, cost: &[T]) -> Vec<usize> {
+    let mut unit_potential = vec![T::default(); n];
+    let mut spot_potential = vec![T::default(); m];
+    // The unit now holding each spot.
+    let mut holder: Vec<Option<usize>> = vec![None; m];
+    // For the search of one unit: the shortest way found to each spot, or
+    // `SETTLED`; and the spots settled, in order, each with the unit that holds
+    // it and its distance.
+    let mut reach = vec![T::FAR; m];
+    let mut settled: Vec<(usize, usize, T)> = Vec::with_capacity(n);
+
+    for unit in 0..n {
+        reach.fill(T::FAR);
+        settled.clear();
+        let (mut current, mut distance) = (unit, T::default());
+        let end = loop {
+            // Try the ways through `current`. There is no branch here, so that
+            // the compiler can take several spots at a time.
+            let row = &cost[current * m..][..m];
+            let base = distance - unit_potential[current];
+            let mut low = T::FAR.bits();
+            for ((&cost, &potential), reach) in row.iter().zip(&spot_potential).zip(&mut reach) {
+                *reach = (cost - potential + base).min(*reach);
+                low = low.min(reach.bits());
             }
-            for j in 0..=m {
-                if seen[j] {
-                    unit_potential[holder[j]] += delta;
-                    spot_potential[j] -= delta;
-                } else {
-                    reach[j] -= delta;
-                }
-            }
-            spot = next;
-            if holder[spot] == 0 {
-                break;
-            }
-        }
+            // The nearest spot not settled, the lowest index among equals.
+            let next = first(&reach, low);
+            distance = reach[next];
+            let Some(held_by) = holder[next] else {
+                break next;
+            };
+            settled.push((next, held_by, distance));
+            reach[next] = T::SETTLED;
+            current = held_by;
+        };
         // Make room along the path found: each spot on it passes to the unit
-        // that held the spot before it.
-        while spot != 0 {
-            let back = before[spot];
-            holder[spot] = holder[back];
-            spot = back;
+        // that held the spot before it. That is the unit of the first step that
+        // came as near to the spot as any did, since only a shorter way takes
+        // the place of one found before; the first step of all is the new
+        // unit's own. It is looked up here, for the few spots of the path, so
+        // that the loop above does not have to note it for every spot.
+        let (mut spot, mut length, mut steps) = (end, distance, settled.len());
+        while cost[unit * m + spot] - spot_potential[spot] != length {
+            let step = settled[..steps]
+                .iter()
+                .position(|&(_, held_by, at)| {
+                    let base = at - unit_potential[held_by];
+                    cost[held_by * m + spot] - spot_potential[spot] + base == length
+                })
+                .expect("some step came that near");
+            let (before, held_by, at) = settled[step];
+            holder[spot] = Some(held_by);
+            (spot, length, steps) = (before, at, step);
+        }
+        holder[spot] = Some(unit);
+        // The unit had no potential. A settled spot and its holder take what
+        // the search moved on after the spot was settled.
+        unit_potential[unit] = distance;
+        for &(spot, held_by, at) in &settled {
+            unit_potential[held_by] = unit_potential[held_by] + (distance - at);
+            spot_potential[spot] = spot_potential[spot] - (distance - at);
         }
     }
     let mut spot_of = vec![0; n];
-    for j in 1..=m {
-        if holder[j] != 0 {
-            spot_of[holder[j] - 1] = j - 1;
+    for (spot, &held_by) in holder.iter().enumerate() {
+        if let Some(unit) = held_by {
+            spot_of[unit] = spot;
         }
     }
     spot_of
+}
+
+/// The first place in `reach` whose bits are `low`. Sixteen places are looked
+/// at together until one of them has it, so that the compiler can take several
+/// at a time.
+fn first<T: Count>(reach: &[T], low: T::Bits) -> usize {
+    let mut at = 0;
+    for places in reach.as_chunks::<16>().0 {
+        if places
+            .iter()
+            .fold(false, |found, way| found | (way.bits() == low))
+        {
+            break;
+        }
+        at += 16;
+    }
+    let found = reach[at..].iter().position(|way| way.bits() == low);
+    at + found.expect("there are at least as many spots as units, so one is not settled")
 }
 
 /// Swaps the spots of any two units whose walks cross, until none do. Each
@@ -1086,6 +1215,365 @@ mod tests {
     #[should_panic(expected = "needs a spot for every unit, but was given 2 units and 1 spots")]
     fn too_few_spots_is_a_mistake() {
         assign(&[p(0, 0), p(1, 1)], &[p(2, 2)]);
+    }
+
+    #[test]
+    fn of_two_answers_with_one_total_the_lower_unit_need_not_take_the_lower_spot() {
+        let units = [p(0, 1000), p(1000, 0)];
+        let spots = [p(2000, 2000), p(0, 0)];
+        assert_eq!(
+            walk(units[0], spots[0]) + walk(units[1], spots[1]),
+            3_236_067
+        );
+        assert_eq!(
+            walk(units[0], spots[1]) + walk(units[1], spots[0]),
+            3_236_067
+        );
+        assert_eq!(assign(&units, &spots), [1, 0]);
+    }
+
+    /// The Hungarian method as the textbooks give it, which changes every
+    /// potential and every reach after each spot that it settles: the reference
+    /// that [`least_total`] is held to. It takes costs whose totals stay well
+    /// below a quarter of the greatest `i64`.
+    fn textbook(n: usize, m: usize, cost: &[i64]) -> Vec<usize> {
+        const FAR: i64 = i64::MAX / 4;
+        // Row `i` and column `j` are counted from 1 in the arrays, so that 0
+        // can stand for "none".
+        let mut unit_potential = vec![0_i64; n + 1];
+        let mut spot_potential = vec![0_i64; m + 1];
+        let mut holder = vec![0_usize; m + 1];
+        let mut before = vec![0_usize; m + 1];
+        let mut reach = vec![FAR; m + 1];
+        let mut seen = vec![false; m + 1];
+        for unit in 1..=n {
+            holder[0] = unit;
+            let mut spot = 0;
+            reach.fill(FAR);
+            seen.fill(false);
+            loop {
+                seen[spot] = true;
+                let current = holder[spot];
+                let row = &cost[(current - 1) * m..current * m];
+                let (mut delta, mut next) = (FAR, 0);
+                for j in 1..=m {
+                    if seen[j] {
+                        continue;
+                    }
+                    let slack = row[j - 1] - unit_potential[current] - spot_potential[j];
+                    if slack < reach[j] {
+                        reach[j] = slack;
+                        before[j] = spot;
+                    }
+                    if reach[j] < delta {
+                        delta = reach[j];
+                        next = j;
+                    }
+                }
+                for j in 0..=m {
+                    if seen[j] {
+                        unit_potential[holder[j]] += delta;
+                        spot_potential[j] -= delta;
+                    } else {
+                        reach[j] -= delta;
+                    }
+                }
+                spot = next;
+                if holder[spot] == 0 {
+                    break;
+                }
+            }
+            while spot != 0 {
+                let back = before[spot];
+                holder[spot] = holder[back];
+                spot = back;
+            }
+        }
+        let mut spot_of = vec![0; n];
+        for j in 1..=m {
+            if holder[j] != 0 {
+                spot_of[holder[j] - 1] = j - 1;
+            }
+        }
+        spot_of
+    }
+
+    /// A small fixed-seed generator.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) % n
+        }
+
+        /// A number from 0 to `n - 1`.
+        fn index(&mut self, n: usize) -> usize {
+            self.below(n as u64) as usize
+        }
+
+        /// `count` different points of a square lattice of `side` points a
+        /// side, `step` apart, from `corner`.
+        fn lattice(&mut self, count: usize, side: usize, step: Coord, corner: Point) -> Vec<Point> {
+            let mut places: Vec<usize> = (0..side * side).collect();
+            for i in 0..count {
+                let j = i + self.index(places.len() - i);
+                places.swap(i, j);
+            }
+            places[..count]
+                .iter()
+                .map(|&k| {
+                    p(
+                        corner.x + (k % side) as Coord * step,
+                        corner.y + (k / side) as Coord * step,
+                    )
+                })
+                .collect()
+        }
+
+        /// `count` points of that lattice, any of them more than once.
+        fn scatter(&mut self, count: usize, side: usize, step: Coord, corner: Point) -> Vec<Point> {
+            (0..count)
+                .map(|_| {
+                    p(
+                        corner.x + self.index(side) as Coord * step,
+                        corner.y + self.index(side) as Coord * step,
+                    )
+                })
+                .collect()
+        }
+    }
+
+    /// Holds [`least_total`] and [`assign`] to the textbook form for `units`
+    /// and `spots`, and says whether the walks were searched in 32 bits.
+    fn same_as_the_textbook(units: &[Point], spots: &[Point]) -> bool {
+        let (n, m) = (units.len(), spots.len());
+        let cost: Vec<i64> = units
+            .iter()
+            .flat_map(|&unit| spots.iter().map(move |&spot| walk(unit, spot)))
+            .collect();
+        let mut expected = textbook(n, m, &cost);
+        assert_eq!(least_total(n, m, &cost), expected, "{units:?} to {spots:?}");
+        uncross(units, spots, &mut expected);
+        assert_eq!(assign(units, spots), expected, "{units:?} to {spots:?}");
+        let smallest = cost.iter().copied().min().unwrap_or(0);
+        let largest = cost.iter().copied().max().unwrap_or(0);
+        narrowed(&cost, smallest, largest).is_some()
+    }
+
+    #[test]
+    fn the_search_gives_the_answers_of_the_textbook_form_where_ties_are_many() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for case in 0..3000 {
+            // Mostly a few units, and now and then some tens of them.
+            let n = if case % 50 == 0 {
+                20 + rng.index(30)
+            } else {
+                1 + rng.index(8)
+            };
+            let m = n + rng.index(4);
+            let step = [1, 1000, 1200][rng.index(3)];
+            // Room for the spots, and not much more.
+            let side = (2..).find(|s| s * s >= m).unwrap() + rng.index(2);
+            let corner = p(-3 * step, 5 * step);
+            let mut spots = rng.lattice(m, side, step, corner);
+            let units = match case % 5 {
+                // Anywhere on the lattice of the spots, more than one to a
+                // point.
+                0 => rng.scatter(n, side, step, corner),
+                // Each on a spot of its own.
+                1 => {
+                    let mut units = spots[..n].to_vec();
+                    units.rotate_left(rng.index(n));
+                    units.reverse();
+                    units
+                }
+                // All on one or two points.
+                2 => {
+                    let two = rng.scatter(2, side, step, corner);
+                    (0..n).map(|_| two[rng.index(2)]).collect()
+                }
+                // Everyone on one line.
+                3 => {
+                    spots = (0..m as Coord).map(|k| p(k * step, 0)).collect();
+                    let places = rng.index(m + 2) + 1;
+                    (0..n)
+                        .map(|_| p(rng.index(places) as Coord * step, 0))
+                        .collect()
+                }
+                // Units on a line, spots in pairs on the two sides of it.
+                _ => {
+                    spots = (0..m as Coord)
+                        .map(|k| p(k / 2 * step, if k % 2 == 0 { step } else { -step }))
+                        .collect();
+                    (0..n)
+                        .map(|_| p(rng.index(m / 2 + 1) as Coord * step, 0))
+                        .collect()
+                }
+            };
+            // The lattice is small, so the walks are close together.
+            assert!(same_as_the_textbook(&units, &spots), "case {case}");
+        }
+    }
+
+    #[test]
+    fn the_search_gives_the_answers_of_the_textbook_form_far_off_and_wide_apart() {
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+        let far = COORD_LIMIT;
+        let (mut narrow, mut wide) = (0, 0);
+        for case in 0..1200 {
+            let n = 1 + rng.index(if case % 50 == 0 { 40 } else { 8 });
+            let m = n + rng.index(4);
+            let side = (2..).find(|s| s * s >= m).unwrap() + rng.index(2);
+            let span = |step: Coord| (side as Coord - 1) * step;
+            let (units, spots) = match case % 4 {
+                // A lattice in a corner of the range.
+                0 => {
+                    let step = 1000;
+                    let edge = |high: bool| if high { far - span(step) } else { -far };
+                    let corner = p(edge(rng.index(2) == 0), edge(rng.index(2) == 0));
+                    let units = rng.scatter(n, side, step, corner);
+                    (units, rng.lattice(m, side, step, corner))
+                }
+                // Units in one corner of the range, or in both, and spots in
+                // the other: walks of up to the whole range.
+                1 => {
+                    let step = 1000;
+                    let low = p(-far, -far);
+                    let high = p(far - span(step), far - span(step));
+                    let mut units = rng.scatter(n, side, step, low);
+                    for unit in units.iter_mut() {
+                        if rng.index(3) == 0 {
+                            *unit = rng.scatter(1, side, step, high)[0];
+                        }
+                    }
+                    (units, rng.lattice(m, side, step, high))
+                }
+                // A lattice with 100 km between its points.
+                2 => {
+                    let step = 100_000_000;
+                    let corner = p(-2 * step, -2 * step);
+                    let units = rng.scatter(n, side, step, corner);
+                    (units, rng.lattice(m, side, step, corner))
+                }
+                // Lattices about as wide as 32 bits hold, on both sides of
+                // that.
+                _ => {
+                    let step = 60_000_000 + rng.index(200_000_000) as Coord;
+                    let step = step / side as Coord;
+                    let corner = p(far - span(step), -far);
+                    let units = rng.scatter(n, side, step, corner);
+                    (units, rng.lattice(m, side, step, corner))
+                }
+            };
+            if same_as_the_textbook(&units, &spots) {
+                narrow += 1;
+            } else {
+                wide += 1;
+            }
+        }
+        assert!(narrow > 300 && wide > 300, "{narrow} narrow, {wide} wide");
+    }
+
+    /// Costs of `n` units for `n` spots, all 0 or `top`, by kind: every unit
+    /// wants the first spot; or the first two; or each pair of units one
+    /// spot; or each unit a spot and the next, and the last unit the first
+    /// spot only, so that the last search walks the whole chain.
+    fn wanted(kind: usize, n: usize, top: i64) -> Vec<i64> {
+        (0..n * n)
+            .map(|k| {
+                let (unit, spot) = (k / n, k % n);
+                let cheap = match kind {
+                    0 => spot == 0,
+                    1 => spot < 2,
+                    2 => spot == unit / 2,
+                    _ if unit + 1 == n => spot == 0,
+                    _ => spot == unit || spot == unit + 1,
+                };
+                if cheap { 0 } else { top }
+            })
+            .collect()
+    }
+
+    /// Four units whose last search tries a way of three times `top`, the
+    /// longest that any search can try. The first unit ends with no potential
+    /// and the first spot with `-top`.
+    fn three_times_the_top(top: i64) -> Vec<i64> {
+        let t = top;
+        [[t, 0, t, t], [0, t, t, t], [0, t, t, t], [t, t, t, t]].concat()
+    }
+
+    #[test]
+    fn costs_at_the_edge_of_32_bits_give_the_answers_of_the_textbook_form() {
+        // The widest costs that are searched in 32 bits, and one more, which
+        // is searched in 64. The overflow checks of the test build are on.
+        let narrow = NARROW - 1;
+        let fits = |cost: &[i64]| {
+            let smallest = cost.iter().copied().min().unwrap();
+            let largest = cost.iter().copied().max().unwrap();
+            narrowed(cost, smallest, largest).is_some()
+        };
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for top in [narrow, narrow + 1] {
+            let mut cases = vec![(4, 4, three_times_the_top(top))];
+            for n in [2, 3, 40, 101] {
+                for kind in 0..4 {
+                    cases.push((n, n, wanted(kind, n, top)));
+                }
+            }
+            for case in 0..300 {
+                let n = 2 + rng.index(if case % 20 == 0 { 60 } else { 8 });
+                let m = n + rng.index(3);
+                // All at the top or at the bottom, a few at the bottom; and
+                // some a step from either.
+                let cost: Vec<i64> = (0..n * m)
+                    .map(|_| match rng.index(n + 4) {
+                        0 => 0,
+                        1 if case % 2 == 0 => 1,
+                        2 if case % 2 == 0 => top - 1,
+                        _ => top,
+                    })
+                    .collect();
+                cases.push((n, m, cost));
+            }
+            for (n, m, mut cost) in cases {
+                // Both ends of the range, so that it is exactly `top`.
+                if !cost.contains(&0) {
+                    cost[0] = 0;
+                }
+                if !cost.contains(&top) {
+                    cost[n * m - 1] = top;
+                }
+                assert_eq!(fits(&cost), top == narrow, "{n} units, top {top}");
+                let expected = textbook(n, m, &cost);
+                assert_eq!(least_total(n, m, &cost), expected, "{cost:?}");
+                // The same costs far above 0.
+                let moved: Vec<i64> = cost.iter().map(|&c| c + (1 << 40)).collect();
+                assert_eq!(fits(&moved), top == narrow);
+                assert_eq!(least_total(n, m, &moved), expected, "{cost:?}");
+            }
+        }
+        // The widest costs taken at all. They are too wide for the textbook
+        // form as it is written here, but to make every cost so many times
+        // larger changes no comparison, so the answers are those of the narrow
+        // costs.
+        let widest = i64::MAX / 3;
+        assert_eq!(
+            least_total(4, 4, &three_times_the_top(widest)),
+            [1, 0, 2, 3]
+        );
+        assert_eq!(textbook(4, 4, &three_times_the_top(narrow)), [1, 0, 2, 3]);
+        for n in [2, 3, 40, 101] {
+            for kind in 0..4 {
+                assert_eq!(
+                    least_total(n, n, &wanted(kind, n, widest)),
+                    textbook(n, n, &wanted(kind, n, narrow)),
+                    "{n} units, kind {kind}"
+                );
+            }
+        }
     }
 
     #[test]

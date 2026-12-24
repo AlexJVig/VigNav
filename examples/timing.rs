@@ -393,10 +393,10 @@ fn main() {
             .collect(),
     );
 
-    // Spots round a goal and who takes which, for a group of 50 and one of
-    // 200 units: a block of units where the first stands, and a goal
-    // somewhere else on the map. Each call is timed alone, best of three.
-    for count in [50_usize, 200] {
+    // Spots round a goal and who takes which, for groups of 50, 200 and 400
+    // units: a block of units where the first stands, and a goal somewhere
+    // else on the map. Each call is timed alone, best of three.
+    for count in [50_usize, 200, 400] {
         let (mut round, mut share, mut both) = (Vec::new(), Vec::new(), Vec::new());
         for k in 0..200 {
             let (from, goal) = (spots[k], spots[2000 + k].point);
