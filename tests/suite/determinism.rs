@@ -3588,3 +3588,422 @@ fn moving_the_map_moves_every_unit_that_stands_by_as_much() {
 fn the_same_units_that_stand_built_twice_answer_the_same() {
     assert_eq!(sides_answers(p(0, 0)), sides_answers(p(0, 0)));
 }
+
+// ------------------------------------------------ orders with `for_groups`
+
+/// The most ticks of a scene of `orders_answers`. None may get this far.
+const MOST_ORDER_TICKS: u32 = 4_000;
+
+/// A scene is at rest when no unit has changed place, and nothing has been
+/// said, for this many ticks in a row: more than the 400 that a unit which
+/// stands still can wait, `wait_ticks` and `stall_ticks`, before it reports.
+const ORDERS_AT_REST: u32 = 500;
+
+/// What the answers of `orders_answers` must hold for their fingerprint to be
+/// worth recording, each count read from the public API. A unit *arrives
+/// beside* where it says `Arrived` further than `follow.arrive_reach` from its
+/// place: its spot, for a member of a group, and the point it was sent to, for
+/// one that is in no group.
+#[derive(Default, PartialEq, Eq, Debug)]
+struct OrderCounts {
+    /// Units that arrive beside: in the group on open ground, among the units
+    /// sent one by one, and in the group sent onto units that stand.
+    beside: [usize; 3],
+    /// Units that have arrived at the end, in each of the three.
+    arrived: [usize; 3],
+    /// Groups that are done, of the two.
+    done: usize,
+    /// Changes of a member's spot, in each of the two groups.
+    swaps: [usize; 2],
+    /// Members of the group on open ground that report `Stalled` in a crowd
+    /// with `wait_ticks` 0, and do not with it.
+    waited: usize,
+    /// Spots on a unit that stands, and the places that were refused as taken.
+    spots_on_a_unit: usize,
+    refused: usize,
+    /// The furthest that any unit that stands was from where it stood.
+    stood_moved: i64,
+    /// Places asked of `taken`: those taken, and those not.
+    taken: [usize; 2],
+}
+
+/// Ground of one rectangle, its corners in metres from `origin`.
+fn open_ground(origin: Point, x0: i32, y0: i32, x1: i32, y1: i32) -> NavMesh {
+    let corners = rect(x0, y0, x1, y1).map(|q| p(origin.x + q.x, origin.y + q.y));
+    NavMesh::from_polygons(&corners, &[[0, 1, 2, 3]]).unwrap()
+}
+
+/// Adds `count` units of `limits` on `side` in a block `columns` wide whose
+/// middle is at `middle`, `apart` between centres.
+fn block_of(
+    stage: &mut Stage,
+    limits: Kinematics,
+    count: usize,
+    columns: usize,
+    middle: Point,
+    apart: Coord,
+    side: u16,
+) -> Vec<AgentId> {
+    let rows = count.div_ceil(columns);
+    let along = |k: usize, of: usize| (2 * k as Coord - (of as Coord - 1)) * apart / 2;
+    (0..count)
+        .map(|k| {
+            let x = middle.x + along(k % columns, columns);
+            let y = middle.y + along(k / columns, rows);
+            stage.add(limits, 1, p(x, y), side)
+        })
+        .collect()
+}
+
+/// Sends `units` as one group to `goal`, as a game does, with a spot for each
+/// `spacing` apart, only on places that `keep` takes. It puts the spots that
+/// the units have in the answers, and gives them back.
+fn send_as_group(
+    stage: &mut Stage,
+    units: &[AgentId],
+    goal: Point,
+    spacing: Coord,
+    answers: &mut Answers,
+    mut keep: impl FnMut(&Crowd, Location) -> bool,
+) -> Vec<Location> {
+    let first = stage.crowd.agent(units[0]).unwrap().at;
+    let route = stage.mesh.find_path_toward(first.point, goal, 500).unwrap();
+    let spots = stage
+        .mesh
+        .spots_round_where(first, goal, units.len(), spacing, |place| {
+            keep(&stage.crowd, place)
+        });
+    assert_eq!(spots.len(), units.len(), "a spot for each");
+    let here: Vec<Point> = units.iter().map(|&id| stage.at(id)).collect();
+    let there: Vec<Point> = spots.iter().map(|spot| spot.point).collect();
+    let mine: Vec<Location> = assign(&here, &there).iter().map(|&k| spots[k]).collect();
+    stage
+        .crowd
+        .move_group(&[stage.mesh], units, route, &mine)
+        .unwrap();
+    mine.iter().for_each(|&spot| answers.location(spot));
+    mine
+}
+
+/// What `run_to_rest` counted.
+#[derive(Default)]
+struct Rested {
+    /// Units that arrived beside.
+    beside: usize,
+    /// Changes of a spot.
+    swaps: usize,
+    /// Members that reported `Stalled`.
+    stalled: Vec<AgentId>,
+    done: usize,
+}
+
+/// Runs `stage` until it is at rest. `group` are the members that are sent as
+/// one; every other unit that was sent was sent to a point of its own. A member
+/// that reports is given a route to its spot, up to 5 times, and a unit in no
+/// group is sent again as `Stage::step` does. A unit arrives beside where it
+/// says `Arrived` further than `arrive_reach` from its place. Each change of a
+/// spot goes into the answers.
+fn run_to_rest(
+    stage: &mut Stage,
+    group: &[AgentId],
+    arrive_reach: Coord,
+    answers: &mut Answers,
+) -> Rested {
+    let mut rested = Rested::default();
+    let mut given = vec![0; group.len()];
+    let mut still = 0;
+    let mut was: Vec<Point> = stage.crowd.agents().map(|(_, u)| u.at.point).collect();
+    while still < ORDERS_AT_REST {
+        assert!(stage.ticks < MOST_ORDER_TICKS, "not at rest");
+        let spots: Vec<Option<Location>> = group.iter().map(|&id| stage.crowd.spot(id)).collect();
+        stage.step(answers);
+        for (&id, &spot) in group.iter().zip(&spots) {
+            if let (Some(old), Some(new)) = (spot, stage.crowd.spot(id))
+                && old != new
+            {
+                rested.swaps += 1;
+                answers.location(new);
+            }
+        }
+        for &event in &stage.events.clone() {
+            match event {
+                Event::Arrived(id) => {
+                    // A member that is taken to swap spots in the tick it
+                    // arrives has another spot after it, so the spot before the
+                    // tick is its place.
+                    let place = match group.iter().position(|&m| m == id) {
+                        Some(k) => spots[k].expect("a member").point,
+                        None => {
+                            let order = stage.orders.iter().find(|order| order.0 == id);
+                            order.expect("sent").1.point
+                        }
+                    };
+                    let apart = dist(stage.at(id), place);
+                    rested.beside += usize::from(apart > i64::from(arrive_reach));
+                }
+                Event::Stalled(id) | Event::NeedsRoute(id) => {
+                    let Some(k) = group.iter().position(|&m| m == id) else {
+                        continue;
+                    };
+                    rested.stalled.push(id);
+                    let here = stage.crowd.agent(id).unwrap().at;
+                    let spot = stage.crowd.spot(id).expect("still in the group");
+                    if given[k] < 5
+                        && let Some(path) = stage.mesh.find_path_between(here, spot)
+                    {
+                        assert!(stage.crowd.set_member_route(id, path));
+                        given[k] += 1;
+                        answers.plain.push(given[k]);
+                    }
+                }
+                Event::GroupArrived(_) => rested.done += 1,
+                Event::Corner { .. } => {}
+            }
+        }
+        let now: Vec<Point> = stage.crowd.agents().map(|(_, u)| u.at.point).collect();
+        still = if now == was && stage.events.is_empty() {
+            still + 1
+        } else {
+            0
+        };
+        was = now;
+    }
+    stage.record(answers);
+    rested
+}
+
+/// How many of `units` have arrived.
+fn arrived(stage: &Stage, units: &[AgentId]) -> usize {
+    let is = |&&id: &&AgentId| stage.status(id) == Some(Status::Arrived);
+    units.iter().filter(is).count()
+}
+
+/// A group of 20 units 1 m across, 50 mm apart, sent to spots 50 mm apart, 8 m
+/// east and 8 m north of it: its members swap spots, wait for one another and
+/// arrive beside their spots. The first 250 ticks are run again with
+/// `wait_ticks` 0, which is not put in the answers, to see who waited.
+fn group_sent_aside(origin: Point, answers: &mut Answers, counts: &mut OrderCounts) {
+    let mesh = open_ground(origin, -10, -10, 20, 20);
+    let goal = p(origin.x + 8_000, origin.y + 8_000);
+    let set_up = |wait_ticks: u32, answers: &mut Answers| {
+        let settings = CrowdSettings {
+            wait_ticks,
+            ..CrowdSettings::for_groups(500)
+        };
+        let mut stage = Stage::new(&mesh, settings);
+        let units = block_of(&mut stage, typical_limits(), 20, 2, origin, 1_050, 0);
+        send_as_group(&mut stage, &units, goal, 1_050, answers, |_, _| true);
+        (stage, units)
+    };
+    let (mut stage, units) = set_up(300, answers);
+    let reach = CrowdSettings::for_groups(500).follow.arrive_reach;
+    let with = run_to_rest(&mut stage, &units, reach, answers);
+    counts.beside[0] = with.beside;
+    counts.arrived[0] = arrived(&stage, &units);
+    counts.done += with.done;
+    counts.swaps[0] = with.swaps;
+
+    let (mut stage, _) = set_up(0, &mut Answers::default());
+    let mut without = Vec::new();
+    for _ in 0..250 {
+        stage.step(&mut Answers::default());
+        without.extend(stage.events.iter().filter_map(|&event| match event {
+            Event::Stalled(id) if !with.stalled.contains(&id) => Some(id),
+            _ => None,
+        }));
+    }
+    counts.waited = without.len();
+}
+
+/// 10 units 1 m across in no group, 2 m apart, sent one by one to one point 15
+/// m east of the middle of their block.
+fn units_sent_to_one_point(origin: Point, answers: &mut Answers, counts: &mut OrderCounts) {
+    let mesh = open_ground(origin, -30, -10, 10, 10);
+    let mut stage = Stage::new(&mesh, CrowdSettings::for_groups(500));
+    let west = p(origin.x - 15_000, origin.y);
+    let units = block_of(&mut stage, typical_limits(), 10, 4, west, 2_000, 0);
+    for &id in &units {
+        stage.send(id, origin, 2);
+    }
+    let reach = CrowdSettings::for_groups(500).follow.arrive_reach;
+    let rested = run_to_rest(&mut stage, &[], reach, answers);
+    counts.beside[1] = rested.beside;
+    counts.arrived[1] = arrived(&stage, &units);
+}
+
+/// 12 units 1.5 m across on side 2 sent as a group onto 9 that stand in a
+/// block, 4 radii apart, every second of them told to stand firm on the group's
+/// own side and the others on side 1, with spots that keep off them
+/// (`spots_round_where` with `Crowd::taken`), in a crowd of `for_groups` for
+/// their radius. What `taken` answers for places all round, for three sides and
+/// two radii, is asked when the group is sent, on its way and at rest.
+fn group_onto_units_that_stand(origin: Point, answers: &mut Answers, counts: &mut OrderCounts) {
+    let r = 750;
+    let limits = Kinematics::per_second(r, 5_000, 5_000, 10_000, 6_000, 20);
+    let mesh = open_ground(origin, -30, -20, 20, 20);
+    let mut stage = Stage::new(&mesh, CrowdSettings::for_groups(r));
+    let posts: Vec<(AgentId, Point)> = (0..9)
+        .map(|k| {
+            let at = p(
+                origin.x + (k % 3 - 1) * 4 * r,
+                origin.y + (k / 3 - 1) * 4 * r,
+            );
+            let firm = k % 2 == 0;
+            let side = if firm { 2 } else { 1 };
+            let id = stage.add(limits, 1, at, side);
+            assert!(stage.crowd.set_firm(id, firm));
+            (id, stage.at(id))
+        })
+        .collect();
+    let west = p(origin.x - 20_000, origin.y);
+    let units = block_of(&mut stage, limits, 12, 4, west, 3 * r, 2);
+
+    // The places round, asked of `taken`.
+    let ask = |stage: &Stage, answers: &mut Answers, counts: &mut OrderCounts| {
+        for j in -5..=5 {
+            for i in -10..=6 {
+                let at = standing(&mesh, p(origin.x + i * 900, origin.y + j * 900));
+                for side in 0..3 {
+                    for radius in [r, 2_000] {
+                        let taken = stage.crowd.taken(&[&mesh], 0, at, radius, side);
+                        answers.plain.push(taken.into());
+                        counts.taken[usize::from(!taken)] += 1;
+                    }
+                }
+            }
+        }
+    };
+
+    // The spots keep off the units that stand: what is asked, and answered, is
+    // put in the answers, and every refusal counted.
+    let mut asked = Vec::new();
+    let side = stage.crowd.side(units[0]).unwrap();
+    let mine = send_as_group(
+        &mut stage,
+        &units,
+        origin,
+        2 * r + 100,
+        answers,
+        |crowd, place| {
+            let taken = crowd.taken(&[&mesh], 0, place, r, side);
+            asked.push((place, taken));
+            !taken
+        },
+    );
+    for (place, taken) in asked {
+        answers.location(place);
+        answers.plain.push(taken.into());
+        counts.refused += usize::from(taken);
+    }
+    let near = 2 * i64::from(r);
+    counts.spots_on_a_unit = mine
+        .iter()
+        .filter(|spot| posts.iter().any(|&(_, q)| dist(spot.point, q) < near))
+        .count();
+
+    ask(&stage, answers, counts);
+    for _ in 0..50 {
+        stage.step(answers);
+    }
+    ask(&stage, answers, counts);
+    let reach = CrowdSettings::for_groups(r).follow.arrive_reach;
+    let rested = run_to_rest(&mut stage, &units, reach, answers);
+    ask(&stage, answers, counts);
+    for &(id, post) in &posts {
+        counts.stood_moved = counts.stood_moved.max(dist(stage.at(id), post));
+    }
+    counts.beside[2] = rested.beside;
+    counts.arrived[2] = arrived(&stage, &units);
+    counts.done += rested.done;
+    counts.swaps[1] = rested.swaps;
+}
+
+/// What a crowd of `CrowdSettings::for_groups` does, on open ground, with the
+/// corner of each map at its place from `origin`: a group sent aside, units sent
+/// one by one to one point, and a group sent onto units that stand with spots
+/// that keep off them. What is asked and what is answered does not depend
+/// on `origin`, except by being moved by it.
+fn orders_answers(origin: Point) -> (Answers, OrderCounts) {
+    let mut answers = Answers::default();
+    let mut counts = OrderCounts::default();
+    group_sent_aside(origin, &mut answers, &mut counts);
+    units_sent_to_one_point(origin, &mut answers, &mut counts);
+    group_onto_units_that_stand(origin, &mut answers, &mut counts);
+    (answers, counts)
+}
+
+/// The fingerprint of the answers above, with the maps at the origin. Like the
+/// others, it must come out the same on every platform, and changes only when
+/// what a crowd does with the settings of `for_groups` is meant to change.
+const RECORDED_ORDERS: u64 = 0x0bb7_6ca8_9873_6451;
+
+#[test]
+fn orders_with_for_groups_match_the_recorded_fingerprint() {
+    let (answers, counts) = orders_answers(p(0, 0));
+    // FNV-1a over every number of every answer.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |value: i64| {
+        for byte in value.to_le_bytes() {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    answers.plain.iter().for_each(|&n| mix(n));
+    answers.points.iter().for_each(|q| {
+        mix(q.x.into());
+        mix(q.y.into());
+    });
+    // The answers must be worth fingerprinting. Where a figure is the point it
+    // is exact; elsewhere the bound leaves room round what was measured, which
+    // is in the comment.
+    assert!(answers.plain.len() > 10_000, "{}", answers.plain.len());
+    // Units arrive beside: 1 of the group of 20, 6 of the 10 sent one by one,
+    // which is most of them, and 3 of the 12 sent onto units that stand.
+    assert!(
+        counts.beside[0] > 0 && counts.beside[1] > 5 && counts.beside[2] > 0,
+        "{counts:?}"
+    );
+    // All arrive, and both groups are done.
+    assert!(
+        counts.arrived == [20, 10, 12] && counts.done == 2,
+        "{counts:?}"
+    );
+    // Members swap spots (18 changes of a spot in the group sent aside and 12
+    // in the other), and 3 of the group sent aside report `Stalled` with no
+    // wait, and do not with it.
+    assert!(counts.swaps.iter().all(|&n| n > 0), "{counts:?}");
+    assert!(counts.waited > 0, "{counts:?}");
+    // Spots keep off the units that stand (21 places refused), and no unit that
+    // stands is moved by a millimetre.
+    assert!(
+        counts.spots_on_a_unit == 0 && counts.refused > 10 && counts.stood_moved == 0,
+        "{counts:?}"
+    );
+    // `taken` says yes 1914 times and no 1452 times.
+    assert!(
+        counts.taken[0] > 1_000 && counts.taken[1] > 1_000,
+        "{counts:?}"
+    );
+    assert_eq!(
+        hash, RECORDED_ORDERS,
+        "orders with for_groups changed; if that is intended, set RECORDED_ORDERS to {hash:#018x}"
+    );
+}
+
+#[test]
+fn moving_the_map_moves_every_order_by_as_much() {
+    let offset = p(-123_457, 98_761);
+    let ((here, here_counts), (there, there_counts)) =
+        (orders_answers(p(0, 0)), orders_answers(offset));
+    assert_eq!(here.plain, there.plain);
+    assert_eq!(here_counts, there_counts);
+    let moved = |q: &Point| p(q.x + offset.x, q.y + offset.y);
+    assert_eq!(
+        here.points.iter().map(moved).collect::<Vec<_>>(),
+        there.points
+    );
+}
+
+#[test]
+fn the_same_orders_built_twice_answer_the_same() {
+    assert_eq!(orders_answers(p(0, 0)), orders_answers(p(0, 0)));
+}

@@ -1,8 +1,10 @@
 //! Orders on open ground: one big group, or two that cross, and many units sent
-//! one by one to one point. Each scene runs with the default settings and with
-//! the two switches that are off by default turned on (`spot_swap_after` 20 and
-//! `wait_ticks` 300). The units sent to one point also run with the switches and
-//! `beside_reach` 8,000, with which a unit arrives beside its place.
+//! one by one to one point. Each scene runs with the default settings, with two
+//! of the switches that are off by default turned on (`spot_swap_after` 20 and
+//! `wait_ticks` 300), and with [`CrowdSettings::for_groups`], which also sets
+//! `beside_reach` to 8,000, with which a unit arrives beside its place. Two
+//! groups that go alone run from shifted starts as well, with no new route and
+//! with `for_groups`.
 //!
 //! The units are those of [`typical_limits`], 1 m across and of weight 1, on
 //! one polygon of ground with nothing on it (270 m by 120 m for the groups,
@@ -18,7 +20,7 @@
 //! new routes, where a member that reports `Stalled` or `NeedsRoute` is given a
 //! route from its own place to its spot ([`Crowd::set_member_route`]), up to 5
 //! times. The scene can also move every start place by up to 300 mm, a shifted
-//! start; every test here starts on the lattice of the block.
+//! start; only the test of shifted starts does that.
 //!
 //! The units sent to one point are in no group. Their block has its middle 40 m
 //! west of (0, 0), and each is sent to (0, 0) by itself. They are sent once, or
@@ -53,9 +55,6 @@ const FAR: Coord = 150_000;
 /// The most new routes that one unit is given.
 const AGAIN: u32 = 5;
 
-/// `beside_reach`, 16 times the radius of the units.
-const BESIDE: Coord = 8_000;
-
 /// The settings that a scene is run with.
 #[derive(Clone, Copy, Debug)]
 enum Settings {
@@ -63,30 +62,24 @@ enum Settings {
     Default,
     /// The default with the two switches turned on.
     Switches,
-    /// The switches, and `beside_reach` [`BESIDE`].
-    Beside,
+    /// `CrowdSettings::for_groups(500)`, for units 1 m across.
+    Groups,
 }
 
-/// The settings, in the order in which every test gives its counts. A test of
-/// units sent to one point runs with all of them, a test of groups with those
-/// that it gives counts for.
-const SETTINGS: [Settings; 3] = [Settings::Default, Settings::Switches, Settings::Beside];
+/// The settings, in the order in which every test gives its counts.
+const SETTINGS: [Settings; 3] = [Settings::Default, Settings::Switches, Settings::Groups];
 
 impl Settings {
     fn values(self) -> CrowdSettings {
         let default = CrowdSettings::default();
-        let switches = CrowdSettings {
-            spot_swap_after: 20,
-            wait_ticks: 300,
-            ..default
-        };
         match self {
             Settings::Default => default,
-            Settings::Switches => switches,
-            Settings::Beside => CrowdSettings {
-                beside_reach: BESIDE,
-                ..switches
+            Settings::Switches => CrowdSettings {
+                spot_swap_after: 20,
+                wait_ticks: 300,
+                ..default
             },
+            Settings::Groups => CrowdSettings::for_groups(500),
         }
     }
 
@@ -433,11 +426,9 @@ fn point_scene(units: usize, settings: Settings) -> (Scene, Run) {
     (scene, Run::new(crowd))
 }
 
-/// Asserts, with each of the first `N` of [`SETTINGS`] in turn, what the two
-/// runs of one group, or of two that cross, count: with no new route, and with
-/// new routes.
-fn groups_both<const N: usize>(sizes: &[usize], expected: [[Counts; 2]; N]) {
-    const { assert!(N <= SETTINGS.len()) };
+/// Asserts, with each of [`SETTINGS`] in turn, what the two runs of one group,
+/// or of two that cross, count: with no new route, and with new routes.
+fn groups_both(sizes: &[usize], expected: [[Counts; 2]; SETTINGS.len()]) {
     for (settings, expected) in SETTINGS.into_iter().zip(expected) {
         let (scene, run) = group_scene(sizes, 0, settings);
         assert_eq!(scene.both(run), expected, "{sizes:?}, {settings:?}");
@@ -456,9 +447,9 @@ fn point_both(units: usize, expected: [[Counts; 2]; SETTINGS.len()]) {
 // -------------------------------------------------------------- groups
 //
 // Each line of a test is one of the settings, the default first, then the
-// switches: the run with no new route, then the run with new routes. A run's
-// counts are units arrived, stalled and still moving, groups done, and new
-// routes given.
+// switches, then `for_groups`: the run with no new route, then the run with new
+// routes. A run's counts are units arrived, stalled and still moving, groups
+// done, and new routes given.
 
 #[test]
 fn a_group_of_25_without_and_with_new_routes() {
@@ -467,6 +458,7 @@ fn a_group_of_25_without_and_with_new_routes() {
         [
             [counted(21, 4, 0, 0, 0), counted(24, 1, 0, 0, 10)],
             [counted(24, 1, 0, 0, 0), counted(25, 0, 0, 1, 1)],
+            [counted(25, 0, 0, 1, 0), counted(25, 0, 0, 1, 0)],
         ],
     );
 }
@@ -478,6 +470,7 @@ fn a_group_of_60_without_and_with_new_routes() {
         [
             [counted(55, 5, 0, 0, 0), counted(59, 1, 0, 0, 8)],
             [counted(59, 1, 0, 0, 0), counted(60, 0, 0, 1, 1)],
+            [counted(60, 0, 0, 1, 0), counted(60, 0, 0, 1, 0)],
         ],
     );
 }
@@ -489,6 +482,7 @@ fn a_group_of_100_without_and_with_new_routes() {
         [
             [counted(88, 12, 0, 0, 0), counted(96, 4, 0, 0, 35)],
             [counted(98, 2, 0, 0, 0), counted(100, 0, 0, 1, 2)],
+            [counted(100, 0, 0, 1, 0), counted(100, 0, 0, 1, 0)],
         ],
     );
 }
@@ -500,14 +494,39 @@ fn two_groups_of_60_that_cross_without_and_with_new_routes() {
         [
             [counted(85, 35, 0, 0, 0), counted(120, 0, 0, 2, 62)],
             [counted(114, 6, 0, 0, 0), counted(120, 0, 0, 2, 10)],
+            [counted(118, 2, 0, 1, 0), counted(120, 0, 0, 2, 5)],
         ],
     );
 }
 
+// ------------------------------------------------------ shifted starts
+//
+// The start in a block is kind to a group that goes alone and gets no new route
+// (see Big groups on open ground in the README), so these two start from a
+// shifted start: of the shifts 1 to 5, the one from which the fewest members get
+// in with `for_groups`, the first of those where two are the same. Measured once
+// for shifts 1 to 5: 60, 59, 58, 57 and 60 of the 60 get in, and 99, 99, 100, 99
+// and 100 of the 100.
+
+#[test]
+fn groups_of_60_and_100_from_shifted_starts_get_in_with_no_new_route() {
+    // The size, the shift, what the run counts, and the floor: the fewest that
+    // may arrive if a change moves the counts.
+    for (size, shift, expected, floor) in [
+        (60, 4, counted(57, 3, 0, 0, 0), 55),
+        (100, 1, counted(99, 1, 0, 0, 0), 95),
+    ] {
+        let (scene, run) = group_scene(&[size], shift, Settings::Groups);
+        let counts = scene.finish(run, Vec::new(), false);
+        assert_eq!(counts, expected, "{size} units, shift {shift}");
+        assert!(counts.arrived >= floor, "{size} units: {counts:?}");
+    }
+}
+
 // --------------------------------------------------- units to one point
 //
-// As for the groups, the run with the units sent once first, and a third line:
-// the switches and the reach. The units are in no group, so no group is done.
+// As for the groups, the run with the units sent once first. The units are in
+// no group, so no group is done.
 
 #[test]
 fn ten_units_sent_to_one_point_once_and_again() {

@@ -16,7 +16,8 @@
 //!
 //! `orders` counts who arrives after an order on open ground, given to one big
 //! group, to two that cross, or to many units one by one, with the default
-//! settings and with the two switches that are off by default turned on.
+//! settings, with the two switches that are off by default turned on, and with
+//! those of `CrowdSettings::for_groups`.
 
 mod avoidance;
 mod build;

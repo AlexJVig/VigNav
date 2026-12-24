@@ -289,12 +289,14 @@
 //! [`Event::GroupArrived`].
 //!
 //! A crowd of bigger units, or a bigger group, can be set up for it.
-//! [`CrowdSettings::for_radius`] makes four distances fit a bigger unit,
-//! [`wait_ticks`](CrowdSettings::wait_ticks) leaves the ticks that a unit waits
-//! behind units on their way out of its stall count, and
+//! [`CrowdSettings::for_radius`] makes four distances fit a bigger unit.
+//! [`CrowdSettings::for_groups`] does that too, and turns on three settings that
+//! are off by default: [`wait_ticks`](CrowdSettings::wait_ticks) leaves the
+//! ticks that a unit waits behind units on their way out of its stall count,
 //! [`spot_swap_after`](CrowdSettings::spot_swap_after) lets a member that mates
-//! keep out of its spot swap spots with a mate that has arrived. The last two
-//! are off by default.
+//! keep out of its spot swap spots with one of them, and
+//! [`beside_reach`](CrowdSettings::beside_reach) lets a unit that units at rest
+//! keep off its place arrive beside it.
 //!
 //! The README carries the limits and the roadmap.
 

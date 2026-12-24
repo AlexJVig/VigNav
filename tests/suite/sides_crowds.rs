@@ -767,21 +767,18 @@ fn a_member_pushed_off_its_spot_by_units_of_another_side_comes_to_rest() {
 // ------------------------------------------------- groups that arrive beside
 //
 // The groups above that are sent onto the units that stand, on straight routes
-// and on routes round the squares, in a crowd with `beside_reach` at 16 radii
-// of its units (8, 32 and 56 m for the three sizes, the units of a crowd being
-// all of one size here), `spot_swap_after` at 20 and `wait_ticks` at 300: a
-// member that would stall in sight of its spot and within the reach of it, held
-// off it by units at rest, arrives where it stands (see the crate's `Arriving
-// beside`).
+// and on routes round the squares, in a crowd of `CrowdSettings::for_groups` for
+// the radius of its units (the units of a crowd being all of one size here):
+// `beside_reach` at 16 radii (8, 32 and 56 m for the three sizes),
+// `spot_swap_after` at 20 and `wait_ticks` at 300. A member that would stall in
+// sight of its spot and within the reach of it, held off it by units at rest,
+// arrives where it stands (see the crate's `Arriving beside`).
 //
 // The groups sent through the units that stand are left out for what their 16
 // runs cost. Measured once with them, with the same settings and a harness that
 // is not in the repository: on straight routes 170 of 196 members arrive (169
 // with no reach) and 5 of the 8 groups are done (4), and round the squares 195
 // arrive (195) and 7 groups are done (7).
-
-/// The crowd's `beside_reach`, in radii of its units.
-const BESIDE_RADII: Coord = 16;
 
 /// What came of a group that arrives beside its spots, or of several added up.
 #[derive(Debug, Default, PartialEq)]
@@ -816,7 +813,7 @@ impl BesideSent {
 }
 
 /// Sends the walkers of a case of `firm` as one group onto the units that
-/// stand, as `send_group_in` does, but in a crowd of the settings above, and
+/// stand, as `send_group_in` does, but in a crowd of `for_groups`, and
 /// runs it until it is at rest: until no unit has changed place, and nothing
 /// has been said, for `LAST` ticks in a row. A new route is given only in the
 /// case's time, and the run must be at rest within `ON` ticks after it.
@@ -835,12 +832,7 @@ impl BesideSent {
 /// arrived at.
 fn send_group_beside(sort: Sort, case: Case) -> BesideSent {
     let r = sort.limits.radius;
-    let settings = CrowdSettings {
-        beside_reach: BESIDE_RADII * r,
-        spot_swap_after: 20,
-        wait_ticks: 300,
-        ..CrowdSettings::for_radius(r)
-    };
+    let settings = CrowdSettings::for_groups(r);
     let arrive_reach = i64::from(settings.follow.arrive_reach);
     let reach = i64::from(settings.beside_reach);
     let mut world = World::with_settings(sort, case, SIDES, ORIGIN, settings);

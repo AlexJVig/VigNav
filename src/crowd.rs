@@ -154,6 +154,8 @@
 //! the spots and knows nothing of units: a game keeps them off units that
 //! stand with [`Crowd::taken`] and
 //! [`spots_round_where`](NavMesh::spots_round_where).
+//! [`CrowdSettings::for_groups`] turns on the settings that help the members of
+//! a group to get in.
 //!
 //! A route is found on one mesh, and units of different classes walk on
 //! different meshes. A group of more than one class is sent with
@@ -642,7 +644,8 @@ pub struct AgentSpec {
 /// What a crowd looks at, and how often.
 ///
 /// The distances of [`CrowdSettings::default`] suit units half a metre in
-/// radius. For bigger units, start from [`CrowdSettings::for_radius`].
+/// radius. For bigger units, start from [`CrowdSettings::for_radius`]. For a
+/// game that sends groups, start from [`CrowdSettings::for_groups`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CrowdSettings {
     /// How routes are followed. Its [`level_gap`](FollowSettings::level_gap) is
@@ -731,6 +734,7 @@ pub struct CrowdSettings {
     /// Do not use `u32::MAX`: two units whose routes cross at less than a
     /// quarter turn can each be ahead of the other and going its way, and hold
     /// each other up, and would then never report.
+    /// [`for_groups`](CrowdSettings::for_groups) sets it to 300.
     pub wait_ticks: u32,
     /// How many ticks a member of a group that is on its way may get no nearer
     /// its spot before it swaps spots with a mate that has arrived, if there
@@ -779,6 +783,7 @@ pub struct CrowdSettings {
     /// About 20 (a second at 20 ticks a second, as `home_swap_after`) asks
     /// early. A swap finds a route, so a tick in which one is made allocates;
     /// a tick in which none is made allocates nothing, as before.
+    /// [`for_groups`](CrowdSettings::for_groups) sets it to 20.
     pub spot_swap_after: u32,
     /// How far, in millimetres, a unit at rest may be from its home before it
     /// goes back: more than this, and it waits for it to be quiet. It goes
@@ -826,7 +831,8 @@ pub struct CrowdSettings {
     /// on it, or is the nearest unit ahead of it on the straight walk to it
     /// (see [Arriving beside](crate::crowd#arriving-beside)). It is one
     /// distance for the whole crowd, whatever the size of a unit. 0, the
-    /// default, or less is off.
+    /// default, or less is off. [`for_groups`](CrowdSettings::for_groups) sets
+    /// it to 16 times the radius.
     pub beside_reach: Coord,
 }
 
@@ -866,7 +872,9 @@ impl CrowdSettings {
     /// `follow.sight_every`, `follow.stall_ticks`, `avoid.horizon` and
     /// `avoid.patience`); `stiffness`; and the rest of `avoid`, whose
     /// `avoid.comfort` is a distance with a default of 0 and so stays 0, as
-    /// does `beside_reach`.
+    /// does `beside_reach`. [`for_groups`](CrowdSettings::for_groups) is this
+    /// with `wait_ticks`, `spot_swap_after` and `beside_reach` turned on, for a
+    /// game that sends groups.
     ///
     /// **Why not the other four.** Scaling them too made things worse. On the
     /// generated towns of the tests (60 units of 2 m and 3.5 m in radius across
@@ -936,6 +944,71 @@ impl CrowdSettings {
             ..base
         }
     }
+
+    /// The settings for a game that sends units in groups:
+    /// [`for_radius`](CrowdSettings::for_radius) of `radius`, with the three
+    /// things that are off by default turned on. Every other field is as
+    /// `for_radius` has it. Nothing is on unless a game calls this: neither
+    /// [`CrowdSettings::default`] nor `for_radius` sets any of the three.
+    ///
+    /// - [`wait_ticks`](CrowdSettings::wait_ticks) 300 (15 s at 20 ticks a
+    ///   second): a unit that waits behind units on their way does not count
+    ///   that time toward [`Stalled`](Event::Stalled), so a queue is not
+    ///   called stuck.
+    /// - [`spot_swap_after`](CrowdSettings::spot_swap_after) 20: a member of a
+    ///   group that mates keep out of its spot swaps spots with one of them.
+    /// - [`beside_reach`](CrowdSettings::beside_reach) 16 times `radius`: a
+    ///   unit that units at rest keep off its place arrives beside it (see
+    ///   [Arriving beside](crate::crowd#arriving-beside)). It is no less than 0,
+    ///   which is off, and no more than [`Coord::MAX`], so a radius of 0 or
+    ///   below leaves it off, as `for_radius` leaves its distances at the
+    ///   default. A radius below 500 has the distances of `for_radius` at their
+    ///   default and a reach of 16 times itself.
+    ///
+    /// `radius` is that of the units, or of the widest where they are of
+    /// several sizes, as for `for_radius`: a crowd has one set of settings. A
+    /// game can set any field itself afterwards.
+    ///
+    /// # What it costs
+    ///
+    /// - **`Arrived` does not mean in place.** A unit may say
+    ///   [`Arrived`](Event::Arrived) from as far from its place as the reach:
+    ///   8 m for units 1 m across, and 56 m for units 7 m across. It goes to
+    ///   its place when the place is free (see
+    ///   [Going home](crate::crowd#going-home)). A game that needs a unit at
+    ///   its place compares where it is with its [home](Crowd::home).
+    /// - **A swap of spots allocates.** It finds a route, and that search
+    ///   allocates. A tick in which no member looks for such a route allocates
+    ///   nothing, as without it. A swap also gives the mate, which was in
+    ///   place, another spot, perhaps a long way off (see `spot_swap_after`).
+    /// - **A real jam reports later.** A unit that is held up may report
+    ///   `Stalled` up to 300 ticks later than it would (see `wait_ticks`).
+    ///
+    /// ```
+    /// use vignav::CrowdSettings;
+    ///
+    /// // For units 1 m across.
+    /// let settings = CrowdSettings::for_groups(500);
+    /// assert_eq!(settings.wait_ticks, 300);
+    /// assert_eq!(settings.spot_swap_after, 20);
+    /// assert_eq!(settings.beside_reach, 8_000);
+    ///
+    /// // All else is as `for_radius` has it, and a game may change any field.
+    /// let mut large = CrowdSettings::for_groups(3_500);
+    /// assert_eq!(large.follow, CrowdSettings::for_radius(3_500).follow);
+    /// assert_eq!(large.beside_reach, 56_000);
+    /// large.beside_reach = 0; // no unit arrives beside its place
+    /// ```
+    pub fn for_groups(radius: Coord) -> Self {
+        Self {
+            wait_ticks: 300,
+            spot_swap_after: 20,
+            // `saturating_mul` does not wrap, and `max` turns a negative
+            // product, which is from a negative radius, into the default.
+            beside_reach: radius.saturating_mul(16).max(0),
+            ..Self::for_radius(radius)
+        }
+    }
 }
 
 impl Default for CrowdSettings {
@@ -955,6 +1028,7 @@ impl Default for CrowdSettings {
     /// without progress (`wait_ticks` 0); see `wait_ticks`. A member of a group
     /// keeps the spot it was given (`spot_swap_after` 0). No unit arrives
     /// beside its place (`beside_reach` 0).
+    /// [`for_groups`](CrowdSettings::for_groups) turns these three on.
     fn default() -> Self {
         Self {
             follow: FollowSettings {
@@ -6098,5 +6172,92 @@ mod beside_tests {
             yes > 1_000 && no > 1_000 && some_far > 500,
             "{yes} {no} {some_far}"
         );
+    }
+}
+
+#[cfg(test)]
+mod for_groups_tests {
+    //! `CrowdSettings::for_groups`: `for_radius` with three settings on.
+
+    use super::*;
+
+    /// `for_radius` of `radius` with the three that `for_groups` turns on, set
+    /// by hand: `CrowdSettings` compares field by field, so a comparison with
+    /// this checks every field.
+    fn by_hand(radius: Coord, beside_reach: Coord) -> CrowdSettings {
+        CrowdSettings {
+            wait_ticks: 300,
+            spot_swap_after: 20,
+            beside_reach,
+            ..CrowdSettings::for_radius(radius)
+        }
+    }
+
+    #[test]
+    fn for_groups_is_for_radius_with_three_settings_on() {
+        // 16 times the radius, by hand.
+        for (radius, reach) in [
+            (1, 16),
+            (250, 4_000),
+            (499, 7_984),
+            (500, 8_000),
+            (753, 12_048),
+            (2_000, 32_000),
+            (3_500, 56_000),
+        ] {
+            let made = CrowdSettings::for_groups(radius);
+            assert_eq!(made, by_hand(radius, reach), "radius {radius}");
+        }
+    }
+
+    #[test]
+    fn for_groups_500_is_the_default_with_the_three() {
+        let default = CrowdSettings::default();
+        assert_eq!(
+            CrowdSettings::for_groups(500),
+            CrowdSettings {
+                wait_ticks: 300,
+                spot_swap_after: 20,
+                beside_reach: 8_000,
+                ..default
+            }
+        );
+        // And neither the default nor `for_radius` turns one of them on.
+        for off in [default, CrowdSettings::for_radius(3_500)] {
+            let three = (off.wait_ticks, off.spot_swap_after, off.beside_reach);
+            assert_eq!(three, (0, 0, 0));
+        }
+    }
+
+    #[test]
+    fn a_radius_of_0_or_below_leaves_the_reach_off() {
+        for radius in [0, -1, -500, -134_217_729, Coord::MIN] {
+            // As `for_radius` of such a radius, which is the default.
+            let made = CrowdSettings::for_groups(radius);
+            assert_eq!(made, by_hand(radius, 0), "radius {radius}");
+            assert_eq!(
+                made,
+                CrowdSettings {
+                    wait_ticks: 300,
+                    spot_swap_after: 20,
+                    ..CrowdSettings::default()
+                },
+                "radius {radius}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_radius_too_big_for_16_times_holds_the_reach_at_the_most() {
+        // 16 times 134,217,727 is 15 under `Coord::MAX`, and one more is over
+        // it. The tests run in debug, where an overflow panics.
+        for (radius, reach) in [
+            (134_217_727, 2_147_483_632),
+            (134_217_728, Coord::MAX),
+            (Coord::MAX, Coord::MAX),
+        ] {
+            let made = CrowdSettings::for_groups(radius);
+            assert_eq!(made, by_hand(radius, reach), "radius {radius}");
+        }
     }
 }
