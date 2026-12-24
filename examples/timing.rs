@@ -20,6 +20,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use vignav::geom::dist;
 use vignav::{
     AgentId, AgentSpec, Angle, Crowd, CrowdSettings, Event, Follow, FollowSettings, Kinematics,
     Layer, Location, Mover, NavMesh, ObstacleKind, Path, Point, Status, Terrain, Turning, assign,
@@ -491,17 +492,19 @@ fn main() {
             army.push((start, route(start, goal)));
         }
     }
-    // The two lines after it run the same crowd, so each draws its headings
+    // The three lines after it run the same crowd, so each draws its headings
     // from a copy of the generator as it is here, and the generator the lines
     // below read is as it would be without them.
     let mut heading_rng = Rng(rng.0);
     let mut driving_rng = Rng(rng.0);
+    let mut sides_rng = Rng(rng.0);
     crowd_run(
         "(a) two armies of 250 crossing, 1200 ticks",
         &mesh,
         &army,
         1200,
         Turning::Slowing,
+        Told::Nothing,
         &mut rng,
     );
 
@@ -539,6 +542,7 @@ fn main() {
         &level_army,
         1200,
         Turning::Slowing,
+        Told::Nothing,
         &mut heading_rng,
     );
     drop(level);
@@ -551,7 +555,22 @@ fn main() {
         &army,
         1200,
         Turning::Driving { pivot: Angle::HALF },
+        Told::Nothing,
         &mut driving_rng,
+    );
+
+    // (a) once more, with each army on a side of its own. The two meet while
+    // both are on their way, where sides change nothing, and each comes to
+    // rest where the other started and has left, so they cross as they do with
+    // no sides: the arrivals, new routes and allocations are (a)'s.
+    crowd_run(
+        "(a) the same two armies, each on its own side, 1200 ticks",
+        &mesh,
+        &army,
+        1200,
+        Turning::Slowing,
+        Told::TwoSides,
+        &mut sides_rng,
     );
 
     // (b) 2000 units spread over the map, each going to a random place.
@@ -567,6 +586,7 @@ fn main() {
         &spread,
         300,
         Turning::Slowing,
+        Told::Nothing,
         &mut rng,
     );
 
@@ -604,6 +624,7 @@ fn main() {
         &idle,
         100,
         Turning::Slowing,
+        Told::Nothing,
         &mut rng,
     );
 
@@ -616,6 +637,57 @@ fn main() {
         1,
         5000,
     );
+
+    // (f) A row of 40 units that are told to stand firm, one every 3 m from
+    // south to north across the middle of the map, wherever there is ground,
+    // and 500 walkers that start in the left fifth, no further south or north
+    // than the row goes, and are sent to the right fifth. Their routes know
+    // nothing of the row. The line has a generator of its own.
+    let mut row_rng = Rng(0xF1A3_57A1_D000_0001);
+    let mut units: Vec<(Location, Option<Path>)> = (40_000..ROWS as i32 * CELL)
+        .step_by(3000)
+        .filter_map(|y| mesh.nearest(Point::new(width / 2 + CELL / 2, y), 0))
+        .take(40)
+        .map(|at| (at, None))
+        .collect();
+    assert_eq!(units.len(), 40, "the map has room for the row");
+    let (south, north) = (units[0].0.point.y, units[39].0.point.y);
+    let beside_the_row = |rng: &mut Rng, left: i32, right: i32| -> Location {
+        loop {
+            let at = Point::new(
+                left + rng.below((right - left) as usize) as i32,
+                south + rng.below((north - south) as usize) as i32,
+            );
+            if let Some(there) = mesh.nearest(at, 0) {
+                break there;
+            }
+        }
+    };
+    for _ in 0..500 {
+        let start = beside_the_row(&mut row_rng, 0, fifth);
+        let goal = beside_the_row(&mut row_rng, 4 * fifth, width);
+        units.push((start, route(start, goal)));
+    }
+    crowd_run(
+        "(f) 500 walkers past a row of 40 units that stand firm, 1200 ticks",
+        &mesh,
+        &units,
+        1200,
+        Turning::Slowing,
+        Told::Firm(40),
+        &mut row_rng,
+    );
+}
+
+/// What the units of a crowd line are told, besides their routes.
+#[derive(Clone, Copy)]
+enum Told {
+    /// Nothing.
+    Nothing,
+    /// The first half of the units are put on side 1, and the rest on side 2.
+    TwoSides,
+    /// The first units, this many of them, are told to stand firm.
+    Firm(usize),
 }
 
 /// Takes each unit along its route, with no crowd, for 600 ticks and prints
@@ -648,13 +720,16 @@ fn follow_run(label: &str, mesh: &NavMesh, mut movers: Vec<(Mover, Follow)>, lim
 
 /// Runs a crowd of units, each at a place and on a route if it has one, for
 /// `ticks` ticks, and prints how long a tick took and what it allocated. Every
-/// unit turns as `turning` says.
+/// unit turns as `turning` says, and is told what `told` says. For units told
+/// to stand firm it also prints the most that any of them was from its place
+/// at the end of any tick.
 fn crowd_run(
     label: &str,
     mesh: &NavMesh,
     units: &[(Location, Option<Path>)],
     ticks: u64,
     turning: Turning,
+    told: Told,
     rng: &mut Rng,
 ) {
     let limits = Kinematics {
@@ -667,13 +742,27 @@ fn crowd_run(
         weight: 1,
     };
     let mut crowd = Crowd::new(CrowdSettings::default());
-    for (at, path) in units {
+    // The units told to stand firm, each with its place.
+    let mut firm: Vec<(AgentId, Point)> = Vec::new();
+    for (k, (at, path)) in units.iter().enumerate() {
         let heading = Angle(rng.below(1 << 32) as u32);
         let id = crowd.add(spec, *at, heading);
+        match told {
+            Told::Nothing => {}
+            Told::TwoSides => {
+                crowd.set_side(id, if k < units.len() / 2 { 1 } else { 2 });
+            }
+            Told::Firm(count) if k < count => {
+                crowd.set_firm(id, true);
+                firm.push((id, at.point));
+            }
+            Told::Firm(_) => {}
+        }
         if let Some(path) = path {
             crowd.set_route(id, Follow::new(path.clone()));
         }
     }
+    let mut furthest = 0;
     // As a game does, a unit that is stuck or has lost its route is given a
     // new one from the polygon it is on, up to five times. That is timed
     // apart from the tick.
@@ -699,6 +788,10 @@ fn crowd_run(
             .iter()
             .filter(|event| matches!(event, Event::Arrived(_)))
             .count();
+        for &(id, place) in &firm {
+            let at = crowd.agent(id).expect("the unit is in the crowd").at;
+            furthest = furthest.max(dist(at.point, place));
+        }
 
         let began = Instant::now();
         for event in &events {
@@ -751,6 +844,9 @@ fn crowd_run(
             routing / ticks as f64,
             worst_routing
         );
+    }
+    if !firm.is_empty() {
+        println!("    and no unit that stands firm was more than {furthest} mm from its place");
     }
 }
 

@@ -2056,16 +2056,16 @@ the same two armies again on a copy of the map with a height of 0 at every
 vertex, where a crowd tells levels apart, though there is only one: 271 arrive
 and no tick allocates, as without heights, and a median tick takes about
 0.05 ms longer, 0.97 to 1.01 ms against 0.93 to 0.96 ms, measured at a load of
-6 to 20; and once more without heights, every unit driving through its turns),
-2000 units with random goals, ten groups of 50, and 500 standing
-still. As a game
+6 to 20; once more without heights, every unit driving through its turns; and
+once more with each army on a side of its own), 2000 units with random goals,
+ten groups of 50, and 500 standing still. As a game
 does, it gives a unit that reports `Stalled` or `NeedsRoute` a new route,
 planned from the polygon the unit is on (for a member of a group, a route to
 its spot), up to five times, and times that apart from the tick. It counts
 allocations too: in these runs a tick of a crowd allocates nothing after the
 tenth tick, when its buffers have grown, but for a unit's first fetch of its
 walls, which allocates the list once: in the 500 standing still, four units
-that went home do it. A last line runs the order of the `town` tests on town 1:
+that went home do it. Another line runs the order of the `town` tests on town 1:
 60 units of two classes sent across a generated town as one group with a route
 for each layer, in a crowd with the settings of `CrowdSettings::for_radius(3500)`,
 `wait_ticks` 300 and `spot_swap_after` 20 (the crowd lines before it have the
@@ -2082,6 +2082,21 @@ arrived, against 0.33 to 0.35 ms, with 598: about 6 per cent longer. The two
 armies take 0.94 to 0.96 ms driving against 0.92 to 0.94 ms, about 3 per cent
 longer; 309 arrive, with 252 new routes, against 271 and 361, and no tick
 allocates after the tenth.
+
+In the line of the two armies on two sides the armies meet while both are on
+their way, where sides change nothing, and each comes to rest where the other
+started and has left. So 271 arrive with 361 new routes, as with no sides, no
+tick allocates after the tenth, and a median tick takes 0.94 to 0.96 ms. A last
+line sends 500 walkers from the left fifth of the map to the right past a row
+of 40 units that stand firm, one every 3 m from south to north across the
+middle, on routes that know nothing of them: 253 walkers arrive, with 336 new
+routes, no unit that stands firm is ever off its place, no tick allocates after
+the tenth, and a median tick takes 1.15 to 1.18 ms. Both are ranges over five
+runs at a load of 3.1 to 3.7, in which this build and the 0.9.0 build ran in
+turn. In those runs the median tick of every crowd line that both builds have
+is within 2 per cent of 0.9.0's, taking the middle run of the five: the two
+armies take 0.94 ms in both, the 2000 units 4.96 ms against 4.90 ms, and the
+ten groups of 50 1.20 ms against 1.18 ms.
 
 ## License
 
