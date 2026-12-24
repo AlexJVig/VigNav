@@ -176,7 +176,7 @@ pub(super) struct Walker {
 /// A case being run.
 pub(super) struct World {
     case: Case,
-    mesh: NavMesh,
+    pub(super) mesh: NavMesh,
     pub(super) crowd: Crowd,
     /// Every unit, in the order added: those that stand first.
     ids: Vec<AgentId>,

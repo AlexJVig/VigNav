@@ -35,6 +35,7 @@ mod overlap;
 mod paths;
 mod random;
 mod sides;
+mod sides_crowds;
 mod sight;
 mod support;
 mod town;

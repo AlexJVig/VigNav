@@ -296,7 +296,8 @@
 //! in a group, once the group has arrived: while it walks, swaps took
 //! mates out of spots that others had yet to reach, and fewer units arrived
 //! (433 of 480 in the groups with new routes, against 437), so a member whose
-//! group has not arrived tries again later instead of giving up. (A member that
+//! group has not arrived tries again later instead of giving up, for as long
+//! as the group is not done: a game ends a group that stays so. (A member that
 //! is on its way can swap *spots* with a mate that has arrived: see [Swapping
 //! spots](#groups).) Swapping
 //! is the one step in a tick that depends on the order of the units: units
@@ -726,7 +727,8 @@ pub struct CrowdSettings {
     /// home by `follow.arrive_reach` before it gives up and takes the place
     /// it is at for its home. A member of a band first tries to swap homes
     /// with a mate (see `home_swaps`), and, if its group has not arrived,
-    /// tries again later instead of giving up.
+    /// tries again later instead of giving up, for as long as the group is not
+    /// done.
     pub home_patience: u32,
     /// How many ticks a unit of a band that is going home may go without
     /// getting nearer home by `follow.arrive_reach` before it tries to swap

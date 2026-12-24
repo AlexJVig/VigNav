@@ -2248,3 +2248,205 @@ fn swaps_end_each_one_brings_the_two_nearer_and_the_group_arrives() {
         ]
     );
 }
+
+// ------------------------------------------------- a group that stays open
+
+/// What a game does at tick 6000 with a group that is not done.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    Nothing,
+    Disband,
+    /// `stop` the member that reports `Stalled`.
+    StopTheStalled,
+    /// Nothing at tick 6000: the crowd lets members swap spots from the first
+    /// tick, with `spot_swap_after` at 20.
+    SwapSpots,
+}
+
+/// What came of `open_group`.
+struct Open {
+    /// In how many ticks each unit moved, in all and in the last 1000.
+    moved: Vec<u64>,
+    moved_late: Vec<u64>,
+    /// How far each ends from the spot that it was given.
+    off_spot: Vec<i64>,
+    /// How far each that has a home ends from it.
+    off_home: Vec<Option<i64>>,
+    status: Vec<Option<Status>>,
+    /// When each `Stalled` was said, and when `GroupArrived`.
+    stalled: Vec<(u64, usize)>,
+    group_arrived: Option<u64>,
+    /// Whether the group is there at the end.
+    open: bool,
+}
+
+/// Five units 4 m across sent as a group over open ground, as the README says
+/// to send one: `CrowdSettings::for_radius`, spots `2 r + 100` mm apart shared
+/// out by `assign`, and a new route to its spot for a member that reports, up
+/// to 5 times. Run for `ticks`.
+fn open_group(end: End, ticks: u64) -> Open {
+    let limits = turning_kinds()[1].1;
+    let r = limits.radius;
+    let corners = [p(0, 0), p(200 * r, 0), p(200 * r, 160 * r), p(0, 160 * r)];
+    let mesh = NavMesh::from_polygons(&corners, &[[0, 1, 2, 3]]).unwrap();
+    let mut crowd = Crowd::new(CrowdSettings {
+        spot_swap_after: if end == End::SwapSpots { 20 } else { 0 },
+        ..CrowdSettings::for_radius(r)
+    });
+    let starts = [
+        p(174_800, 159_600),
+        p(157_200, 166_800),
+        p(162_400, 170_600),
+        p(144_000, 156_600),
+        p(150_200, 152_800),
+    ];
+    let goal = p(190_000, 157_600);
+    let spec = AgentSpec {
+        layer: 0,
+        limits,
+        weight: 1,
+    };
+    let ids = starts.map(|start| crowd.add(spec, standing(&mesh, start), Angle::ZERO));
+    let from = crowd.agent(ids[0]).unwrap().at;
+    let route = mesh.find_path_toward(from.point, goal, 500).unwrap();
+    let spots = mesh.spots_round(from, goal, ids.len(), 2 * r + 100);
+    let there: Vec<Point> = points(&spots);
+    let mine: Vec<Location> = assign(&starts, &there).iter().map(|&k| spots[k]).collect();
+    let group = crowd.move_group(&[&mesh], &ids, route, &mine).unwrap();
+
+    let place = |crowd: &Crowd, id: AgentId| crowd.agent(id).unwrap().at.point;
+    let mut open = Open {
+        moved: vec![0; ids.len()],
+        moved_late: vec![0; ids.len()],
+        off_spot: Vec::new(),
+        off_home: Vec::new(),
+        status: Vec::new(),
+        stalled: Vec::new(),
+        group_arrived: None,
+        open: true,
+    };
+    let mut new_routes = [0; 5];
+    let mut events = Vec::new();
+    for tick in 0..ticks {
+        if tick == 6000 {
+            match end {
+                End::Nothing | End::SwapSpots => {}
+                End::Disband => assert!(crowd.disband(group)),
+                End::StopTheStalled => {
+                    for id in ids {
+                        if crowd.agent(id).unwrap().status == Some(Status::Stalled) {
+                            assert!(crowd.stop(id));
+                        }
+                    }
+                }
+            }
+        }
+        let before = ids.map(|id| place(&crowd, id));
+        crowd.tick(&[&mesh], &mut events);
+        for &event in &events {
+            match event {
+                Event::GroupArrived(id) => {
+                    assert_eq!(id, group);
+                    open.group_arrived = Some(tick);
+                }
+                Event::Stalled(id) | Event::NeedsRoute(id) => {
+                    let k = ids.iter().position(|&unit| unit == id).unwrap();
+                    open.stalled.push((tick, k));
+                    if new_routes[k] < 5
+                        && let Some(spot) = crowd.spot(id)
+                        && let Some(path) =
+                            mesh.find_path_between(crowd.agent(id).unwrap().at, spot)
+                    {
+                        assert!(crowd.set_member_route(id, path));
+                        new_routes[k] += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (k, &id) in ids.iter().enumerate() {
+            if place(&crowd, id) != before[k] {
+                open.moved[k] += 1;
+                open.moved_late[k] += u64::from(tick + 1000 >= ticks);
+            }
+        }
+    }
+    for (k, &id) in ids.iter().enumerate() {
+        let at = place(&crowd, id);
+        open.off_spot.push(dist(at, mine[k].point));
+        open.off_home
+            .push(crowd.home(id).map(|home| dist(at, home)));
+        open.status.push(crowd.agent(id).unwrap().status);
+    }
+    open.open = crowd.members(group).is_some();
+    open
+}
+
+#[test]
+fn a_member_that_has_arrived_keeps_going_back_to_its_spot_while_its_group_is_open() {
+    // The limit that the README states under "A group that is not done keeps
+    // units walking". The first unit arrives on its spot, the middle one, and
+    // is pushed off it to where the second unit's spot is. The second cannot
+    // get to its spot, reports `Stalled` six times, and after its five new
+    // routes stays so, 10.7 m from the spot: the group is not done. The first
+    // does not get back between its mates to the middle, and a member of a
+    // group that is not done does not give up: for the 1000 seconds of this run
+    // it walks and rests in turn, some 4 m from its spot.
+    let [nothing, disband, stop, swap] = <[Open; 4]>::try_from(on_threads(
+        [
+            (End::Nothing, 20_000),
+            (End::Disband, 8000),
+            (End::StopTheStalled, 8000),
+            (End::SwapSpots, 8000),
+        ],
+        |(end, ticks)| open_group(end, ticks),
+    ))
+    .ok()
+    .expect("four runs");
+
+    let arrived = Some(Status::Arrived);
+    let stalled = Some(Status::Stalled);
+    assert_eq!(
+        nothing.status,
+        [arrived, stalled, arrived, arrived, arrived]
+    );
+    assert_eq!(
+        nothing.stalled,
+        [(202, 1), (335, 1), (516, 1), (617, 1), (718, 1), (842, 1)]
+    );
+    assert_eq!((nothing.group_arrived, nothing.open), (None, true));
+    // Measured: it moves in 16,863 of the 20,000 ticks, and in 863 of the last
+    // 1000, and ends 4172 mm from its spot.
+    assert!(nothing.moved[0] >= 16_000, "{:?}", nothing.moved);
+    assert!(nothing.moved_late[0] >= 800, "{:?}", nothing.moved_late);
+    assert!(nothing.off_spot[0] >= 3000, "{:?}", nothing.off_spot);
+    // The others are at rest.
+    assert_eq!(nothing.moved_late[1..], [0, 0, 0, 0]);
+
+    // A game ends such a group. `disband` ends it and says nothing; `stop` on
+    // the member that stays `Stalled` takes that member out, and the group,
+    // whose other members have all arrived, says `GroupArrived` in that tick.
+    // Either way the first unit gives up, takes the place it is at for its
+    // home (it ends 22 mm from it, and 4572 mm from the spot), and every unit
+    // is at rest: none moves in the last 1000 ticks.
+    assert_eq!((disband.group_arrived, disband.open), (None, false));
+    assert_eq!((stop.group_arrived, stop.open), (Some(6000), false));
+    assert_eq!(stop.status, [arrived, None, arrived, arrived, arrived]);
+    for ended in [&disband, &stop] {
+        assert_eq!(ended.moved_late, [0; 5]);
+        assert!(
+            ended.off_home[0].is_some_and(|off| off <= 100),
+            "{:?}",
+            ended.off_home
+        );
+        assert!(ended.off_spot[0] >= 3000, "{:?}", ended.off_spot);
+    }
+
+    // With spots swapped (`spot_swap_after` 20) the second unit takes the spot
+    // in the middle for the one that the first is on, no member reports, and
+    // the group is done at tick 165.
+    assert_eq!(swap.stalled, []);
+    assert_eq!((swap.group_arrived, swap.open), (Some(165), false));
+    assert_eq!(swap.status, [arrived; 5]);
+    assert_eq!(swap.moved_late, [0; 5]);
+}
