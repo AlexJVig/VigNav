@@ -201,6 +201,18 @@ impl World {
     /// The case on ground whose corner is at `origin`, with every walker sent
     /// and no tick run.
     pub(super) fn new(sort: Sort, case: Case, stand: Stand, origin: Point) -> Self {
+        let settings = CrowdSettings::for_radius(sort.limits.radius);
+        Self::with_settings(sort, case, stand, origin, settings)
+    }
+
+    /// [`new`](World::new), with a crowd of `settings`.
+    pub(super) fn with_settings(
+        sort: Sort,
+        case: Case,
+        stand: Stand,
+        origin: Point,
+        settings: CrowdSettings,
+    ) -> Self {
         let r = sort.limits.radius;
         let (width, height) = (200 * r, 160 * r);
         let from_corner = |q: Point| p(origin.x + q.x, origin.y + q.y);
@@ -226,7 +238,7 @@ impl World {
         let mut world = Self {
             case,
             mesh,
-            crowd: Crowd::new(CrowdSettings::for_radius(r)),
+            crowd: Crowd::new(settings),
             ids: Vec::new(),
             posts: posts.clone(),
             walkers: Vec::new(),

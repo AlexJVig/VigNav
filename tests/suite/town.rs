@@ -45,7 +45,26 @@ pub(super) struct Counts {
     /// routes that means they neither arrived nor reported; with new routes,
     /// they are on the last route they were given.
     pub(super) unfinished: usize,
+    /// Whether the group said `GroupArrived`.
+    pub(super) done: bool,
+    /// Units whose `Arrived` came further than `follow.arrive_reach` from
+    /// their spot: those that arrived beside it.
+    pub(super) beside: usize,
+    /// How far from its spot the furthest of those was then, in millimetres.
+    pub(super) furthest: i64,
+    /// Members that arrived, and in the same tick were taken by a later member
+    /// to swap spots with, so that their home was another when they said so.
+    pub(super) swapped_as_they_arrived: usize,
+    /// Whether the run ended with the town at rest: only a run with
+    /// `beside_reach` above 0 looks.
+    at_rest: bool,
 }
+
+/// Ticks in a row in which no unit changes place and nothing is said, after
+/// which nothing more can happen: every wait of a unit that stands still is
+/// shorter (`wait_ticks` and `stall_ticks`, 400 ticks, and `home_patience`,
+/// 200).
+const AT_REST: u32 = 500;
 
 /// Runs the order across the town that `seed` makes, with or without new
 /// routes, and checks every 20 ticks that no unit has left its mesh.
@@ -61,7 +80,7 @@ pub(super) fn run_turning(
     turning: Turning,
     each: &mut dyn FnMut(&[Point]),
 ) -> Counts {
-    run_order(seed, new_routes, turning, each).2
+    run_order(seed, new_routes, turning, 0, each).2
 }
 
 /// Where each unit of `order` is, in the order of the units in the grid.
@@ -73,37 +92,78 @@ fn places(order: &Order) -> Vec<Point> {
         .collect()
 }
 
-/// [`run_turning`], which also gives back the town and the order as the run
-/// left them, for a test that carries it on.
+/// [`run_turning`], with the crowd's `beside_reach` at `beside_reach` mm, which
+/// also gives back the town and the order as the run left them, for a test that
+/// carries it on. With the reach above 0 it checks at each `Arrived` that the
+/// unit is no further from its home than that, or `follow.arrive_reach`. A
+/// member that arrives may, later in the same tick, be taken by a mate to swap
+/// spots with, and its home is then the mate's old spot: for such a member the
+/// check is against the spot it arrived at.
+///
+/// With the reach above 0 the run also ends once the town is at rest, and may
+/// go on up to 4,000 ticks past its time to get there, with no new route given
+/// in them.
 fn run_order(
     seed: u64,
     new_routes: bool,
     turning: Turning,
+    beside_reach: Coord,
     each: &mut dyn FnMut(&[Point]),
 ) -> (Town, Order, Counts) {
     let town = Town::new(seed);
     let meshes = [&town.small, &town.large];
-    let mut order = Order::with_turning(&town, turning);
+    let mut order = Order::with_beside_reach(&town, turning, beside_reach);
+    let arrive_reach = i64::from(CrowdSettings::for_radius(3500).follow.arrive_reach);
+    let (mut done, mut beside, mut furthest, mut swapped) = (false, 0, 0, 0);
 
     let mut arrived = [false; UNITS];
     let mut first_report: [Option<u32>; UNITS] = [None; UNITS];
     let mut given = 0;
     let mut events = Vec::new();
-    for tick in 1..=TICKS {
+    let (mut was, mut still) = (places(&order), 0);
+    let carry = if beside_reach > 0 { 4000 } else { 0 };
+    for tick in 1..=TICKS + carry {
+        // The spots before the tick, for the check of an arrival beside.
+        let spots: Vec<Option<Location>> = if beside_reach > 0 {
+            order.units.iter().map(|&id| order.crowd.spot(id)).collect()
+        } else {
+            Vec::new()
+        };
         order.crowd.tick(&meshes, &mut events);
         for &event in &events {
             match event {
-                Event::Arrived(id) => arrived[id.index() as usize] = true,
+                Event::Arrived(id) => {
+                    arrived[id.index() as usize] = true;
+                    if beside_reach > 0 {
+                        let spot = spots[id.index() as usize].expect("a member").point;
+                        let mut home = order.crowd.home(id).expect("a unit that arrived");
+                        if home != spot {
+                            swapped += 1;
+                            home = spot;
+                        }
+                        let apart = dist(order.crowd.agent(id).unwrap().at.point, home);
+                        assert!(
+                            apart <= i64::from(beside_reach).max(arrive_reach),
+                            "seed {seed}: {id:?} arrived {apart} mm off at tick {tick}"
+                        );
+                        if apart > arrive_reach {
+                            beside += 1;
+                            furthest = furthest.max(apart);
+                        }
+                    }
+                }
                 Event::Stalled(id) | Event::NeedsRoute(id) => {
                     first_report[id.index() as usize].get_or_insert(tick);
                 }
-                Event::Corner { .. } | Event::GroupArrived(_) => {}
+                Event::GroupArrived(_) => done = true,
+                Event::Corner { .. } => {}
             }
         }
-        if new_routes {
+        if new_routes && tick <= TICKS {
             given += order.reroute(&town, &events);
         }
-        each(&places(&order));
+        let now = places(&order);
+        each(&now);
         if tick % 20 == 0 {
             for (k, &id) in order.units.iter().enumerate() {
                 let at = order.crowd.agent(id).unwrap().at;
@@ -111,6 +171,17 @@ fn run_order(
                     meshes[k % 2].contains(at.poly, at.point),
                     "seed {seed}: unit {k} is off its mesh at tick {tick}: {at:?}"
                 );
+            }
+        }
+        if beside_reach > 0 {
+            still = if now == was && events.is_empty() {
+                still + 1
+            } else {
+                0
+            };
+            was = now;
+            if still == AT_REST {
+                break;
             }
         }
     }
@@ -123,6 +194,11 @@ fn run_order(
             .iter()
             .filter(|&&id| order.crowd.agent(id).unwrap().status == Some(Status::Moving))
             .count(),
+        done,
+        beside,
+        furthest,
+        swapped_as_they_arrived: swapped,
+        at_rest: still == AT_REST,
     };
     (town, order, counts)
 }
@@ -272,6 +348,19 @@ fn town_3_with_new_routes() {
     with_new_routes(3, 57, 65, 3);
 }
 
+/// Carries the run of `order` on for 4,000 ticks with no new route, and says
+/// which units changed place in the last 500, by their place in the grid.
+fn moving_after(town: &Town, order: &mut Order) -> Vec<usize> {
+    let meshes = [&town.small, &town.large];
+    let mut watch = Watch::new(places(order));
+    let mut events = Vec::new();
+    for _ in 0..4000 {
+        order.crowd.tick(&meshes, &mut events);
+        watch.tick(places(order));
+    }
+    watch.moving(500)
+}
+
 #[test]
 fn the_town_runs_come_to_rest_once_no_more_routes_are_given() {
     // The six runs above, each carried on for 4,000 ticks with no new route:
@@ -279,18 +368,49 @@ fn the_town_runs_come_to_rest_once_no_more_routes_are_given() {
     // 5 of the 6, 23 units in all.
     let runs = (1..=3_u64).flat_map(|seed| [false, true].map(|new_routes| (seed, new_routes)));
     let moving = on_threads(runs, |(seed, new_routes)| {
-        let (town, mut order, _) = run_order(seed, new_routes, Turning::Slowing, &mut |_| {});
-        let meshes = [&town.small, &town.large];
-        let mut watch = Watch::new(places(&order));
-        let mut events = Vec::new();
-        for _ in 0..4000 {
-            order.crowd.tick(&meshes, &mut events);
-            watch.tick(places(&order));
-        }
-        (seed, new_routes, watch.moving(500))
+        let (town, mut order, _) = run_order(seed, new_routes, Turning::Slowing, 0, &mut |_| {});
+        (seed, new_routes, moving_after(&town, &mut order))
     });
     let moving: Vec<_> = moving.iter().filter(|run| !run.2.is_empty()).collect();
     assert!(moving.is_empty(), "{moving:?}");
+}
+
+#[test]
+fn units_that_arrive_beside_their_spots_bring_the_town_orders_in() {
+    // The three runs with new routes, with `beside_reach` at 56 m, 16 times
+    // the radius that the settings are made for. Without the reach, 57, 58 and
+    // 57 units arrive, no group is done, and 217 new routes are given.
+    //
+    // Each run ends once the town is at rest, and must do so: nothing can
+    // happen after that. Carrying every run on for 4,000 more ticks, as the
+    // test above does, would add about 2 thousand million instructions to the
+    // suite.
+    let runs = on_threads(1..=3_u64, |seed| {
+        let (_, _, got) = run_order(seed, true, Turning::Slowing, 56_000, &mut |_| {});
+        assert!(got.at_rest, "seed {seed}: not at rest");
+        (
+            got.arrived,
+            got.done,
+            got.new_routes,
+            got.beside,
+            got.furthest,
+            got.swapped_as_they_arrived,
+        )
+    });
+    // For each: units arrived, whether the group did, new routes, units that
+    // arrived beside their spot, the furthest such, in millimetres, and units
+    // taken to swap spots with as they arrived.
+    assert_eq!(
+        runs,
+        [
+            (60, true, 26, 11, 22_289, 0),
+            (60, true, 27, 8, 22_207, 2),
+            (60, true, 6, 8, 19_834, 0)
+        ]
+    );
+    // No more than 80 new routes over the three.
+    let new_routes: usize = runs.iter().map(|run| run.2).sum();
+    assert!(new_routes <= 80, "{new_routes} new routes");
 }
 
 #[test]

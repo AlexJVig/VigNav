@@ -154,7 +154,10 @@ impl Default for FollowSettings {
 pub enum Status {
     /// Still on its way.
     Moving,
-    /// Within `arrive_reach` of the goal. The unit slows to a stop on it.
+    /// Within `arrive_reach` of the goal. The unit slows to a stop on it. A
+    /// crowd with [`beside_reach`](crate::CrowdSettings::beside_reach) above 0
+    /// says it too of a unit that units at rest hold off its goal, which stops
+    /// where it is, up to that far from it.
     Arrived,
     /// No progress for `stall_ticks`: a wall, a crowd or too little speed.
     Stalled,
@@ -706,6 +709,13 @@ impl Follow {
     fn finish(&mut self, status: Status) -> Status {
         self.status = status;
         status
+    }
+
+    /// Says that the unit has arrived where it stands, short of its goal. A
+    /// crowd says it of a unit that [arrives
+    /// beside](crate::crowd#arriving-beside) its place.
+    pub(crate) fn arrive_here(&mut self) {
+        self.status = Status::Arrived;
     }
 
     /// Forgets where the point was last seen: the point the unit steers for

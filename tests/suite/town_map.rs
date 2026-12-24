@@ -528,10 +528,21 @@ impl Order {
     ///
     /// As [`new`](Order::new) does.
     pub fn with_turning(town: &Town, turning: Turning) -> Self {
+        Self::with_beside_reach(town, turning, 0)
+    }
+
+    /// [`with_turning`](Order::with_turning), with the crowd's `beside_reach`
+    /// at `beside_reach` mm; 0 is off, as above.
+    ///
+    /// # Panics
+    ///
+    /// As [`new`](Order::new) does.
+    pub fn with_beside_reach(town: &Town, turning: Turning, beside_reach: Coord) -> Self {
         let meshes = [&town.small, &town.large];
         let mut crowd = Crowd::new(CrowdSettings {
             wait_ticks: WAIT_TICKS,
             spot_swap_after: SPOT_SWAP_AFTER,
+            beside_reach,
             ..CrowdSettings::for_radius(WIDEST_RADIUS)
         });
         let (mut units, mut layers) = (Vec::new(), Vec::new());

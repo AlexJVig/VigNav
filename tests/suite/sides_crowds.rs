@@ -763,3 +763,206 @@ fn a_member_pushed_off_its_spot_by_units_of_another_side_comes_to_rest() {
     let (id, unit) = world.crowd.agents().nth(13).unwrap();
     assert_eq!(dist(unit.at.point, world.crowd.home(id).unwrap()), 4630);
 }
+
+// ------------------------------------------------- groups that arrive beside
+//
+// The groups above that are sent onto the units that stand, on straight routes
+// and on routes round the squares, in a crowd with `beside_reach` at 16 radii
+// of its units (8, 32 and 56 m for the three sizes, the units of a crowd being
+// all of one size here), `spot_swap_after` at 20 and `wait_ticks` at 300: a
+// member that would stall in sight of its spot and within the reach of it, held
+// off it by units at rest, arrives where it stands (see the crate's `Arriving
+// beside`).
+//
+// The groups sent through the units that stand are left out for what their 16
+// runs cost. Measured once with them, with the same settings and a harness that
+// is not in the repository: on straight routes 170 of 196 members arrive (169
+// with no reach) and 5 of the 8 groups are done (4), and round the squares 195
+// arrive (195) and 7 groups are done (7).
+
+/// The crowd's `beside_reach`, in radii of its units.
+const BESIDE_RADII: Coord = 16;
+
+/// What came of a group that arrives beside its spots, or of several added up.
+#[derive(Debug, Default, PartialEq)]
+struct BesideSent {
+    members: usize,
+    arrived: usize,
+    /// How many groups reported `GroupArrived`.
+    groups_arrived: usize,
+    /// Routes given again in the case's time.
+    new_routes: usize,
+    /// Members whose `Arrived` came further than `follow.arrive_reach` from
+    /// their spot: those that arrived beside it.
+    beside: usize,
+    /// How far from its spot the furthest of those was then, in millimetres.
+    furthest: i64,
+    /// Members that arrived, and in the same tick were taken by a later member
+    /// to swap spots with, so that their home was another when they said so.
+    swapped_as_they_arrived: usize,
+}
+
+impl BesideSent {
+    fn add(mut self, other: BesideSent) -> BesideSent {
+        self.members += other.members;
+        self.arrived += other.arrived;
+        self.groups_arrived += other.groups_arrived;
+        self.new_routes += other.new_routes;
+        self.beside += other.beside;
+        self.furthest = self.furthest.max(other.furthest);
+        self.swapped_as_they_arrived += other.swapped_as_they_arrived;
+        self
+    }
+}
+
+/// Sends the walkers of a case of `firm` as one group onto the units that
+/// stand, as `send_group_in` does, but in a crowd of the settings above, and
+/// runs it until it is at rest: until no unit has changed place, and nothing
+/// has been said, for `LAST` ticks in a row. A new route is given only in the
+/// case's time, and the run must be at rest within `ON` ticks after it.
+///
+/// Nothing can happen after that, as every wait of a unit that stands still is
+/// shorter: a unit on its way reports within `wait_ticks` and `stall_ticks`,
+/// 400 ticks, and one going home gives up within `home_patience`, 200. So the
+/// run is not carried on further: the case's time and then `ON` ticks for
+/// each of the 16 runs would add about 9 thousand million instructions to the
+/// suite.
+///
+/// It checks at each `Arrived` that the unit is no further from its home than
+/// `beside_reach` or `follow.arrive_reach`. A member that arrives may, later in
+/// the same tick, be taken by a mate to swap spots with, and its home is then
+/// the mate's old spot: for such a member the check is against the spot it
+/// arrived at.
+fn send_group_beside(sort: Sort, case: Case) -> BesideSent {
+    let r = sort.limits.radius;
+    let settings = CrowdSettings {
+        beside_reach: BESIDE_RADII * r,
+        spot_swap_after: 20,
+        wait_ticks: 300,
+        ..CrowdSettings::for_radius(r)
+    };
+    let arrive_reach = i64::from(settings.follow.arrive_reach);
+    let reach = i64::from(settings.beside_reach);
+    let mut world = World::with_settings(sort, case, SIDES, ORIGIN, settings);
+    let members: Vec<AgentId> = world.walkers.iter().map(|walker| walker.id).collect();
+    let mesh = &world.mesh;
+    let crowd = &mut world.crowd;
+    let goal = goal_of(r, To::Onto);
+    let from = crowd.agent(members[0]).unwrap().at;
+    let route = mesh.find_path_toward(from.point, goal, 100_000).unwrap();
+    let spots = mesh.spots_round(from, goal, members.len(), 2 * r + 100);
+    assert_eq!(spots.len(), members.len(), "a spot for each");
+    let starts: Vec<Point> = members
+        .iter()
+        .map(|&id| crowd.agent(id).unwrap().at.point)
+        .collect();
+    let there: Vec<Point> = spots.iter().map(|spot| spot.point).collect();
+    let mine: Vec<Location> = assign(&starts, &there).iter().map(|&k| spots[k]).collect();
+    crowd.move_group(&[mesh], &members, route, &mine).unwrap();
+
+    let mut sent = BesideSent {
+        members: members.len(),
+        ..BesideSent::default()
+    };
+    let mut new_routes = vec![0; members.len()];
+    let mut events = Vec::new();
+    let places =
+        |crowd: &Crowd| -> Vec<Point> { crowd.agents().map(|(_, unit)| unit.at.point).collect() };
+    let (mut was, mut still) = (places(crowd), 0);
+    for tick in 1..=case.ticks() + u64::from(ON) {
+        let spots: Vec<Option<Location>> = members.iter().map(|&id| crowd.spot(id)).collect();
+        crowd.tick(&[mesh], &mut events);
+        for &event in &events {
+            match event {
+                Event::Arrived(id) => {
+                    let k = members.iter().position(|&member| member == id).unwrap();
+                    let spot = spots[k].expect("a member").point;
+                    let at = crowd.agent(id).unwrap().at.point;
+                    let mut home = crowd.home(id).expect("a unit that arrived");
+                    if home != spot {
+                        sent.swapped_as_they_arrived += 1;
+                        home = spot;
+                    }
+                    let apart = dist(at, home);
+                    assert!(
+                        apart <= reach.max(arrive_reach),
+                        "{}: {id:?} arrived {apart} mm off at tick {tick}",
+                        sort.name(case)
+                    );
+                    if apart > arrive_reach {
+                        sent.beside += 1;
+                        sent.furthest = sent.furthest.max(apart);
+                    }
+                }
+                Event::GroupArrived(_) => sent.groups_arrived += 1,
+                // README, New routes for members, up to 5 times each.
+                Event::Stalled(id) | Event::NeedsRoute(id) if tick <= case.ticks() => {
+                    let k = members.iter().position(|&member| member == id).unwrap();
+                    let here = crowd.agent(id).unwrap().at;
+                    let spot = crowd.spot(id).expect("still in the group");
+                    if new_routes[k] < 5
+                        && let Some(path) = mesh.find_path_between(here, spot)
+                    {
+                        assert!(crowd.set_member_route(id, path));
+                        new_routes[k] += 1;
+                        sent.new_routes += 1;
+                    }
+                }
+                Event::Stalled(_) | Event::NeedsRoute(_) | Event::Corner { .. } => {}
+            }
+        }
+        let now = places(crowd);
+        still = if now == was && events.is_empty() {
+            still + 1
+        } else {
+            0
+        };
+        was = now;
+        if still == LAST {
+            break;
+        }
+    }
+    assert_eq!(still, LAST, "{}: not at rest", sort.name(case));
+    sent.arrived = members
+        .iter()
+        .filter(|&&id| crowd.agent(id).unwrap().status == Some(Status::Arrived))
+        .count();
+    sent
+}
+
+#[test]
+fn groups_sent_onto_units_that_stand_arrive_beside_their_spots() {
+    // The 16 runs: the 8 scenes, on straight routes and on routes round the
+    // squares. Measured: all 392 members arrive and all 16 groups are done,
+    // with 10 new routes; 147 members arrive beside their spots, the furthest
+    // 24.2 m off. With the two switches and no reach, 309 arrive and 6 groups
+    // are done; with none of the three, 253 arrive and 1 group is done.
+    let totals = [false, true].map(|round| {
+        let sent = in_every_scene(round, send_group_beside);
+        sent.into_iter()
+            .fold(BesideSent::default(), BesideSent::add)
+    });
+    let expected = |arrived, groups_arrived, new_routes, beside, furthest, swapped| BesideSent {
+        members: 196,
+        arrived,
+        groups_arrived,
+        new_routes,
+        beside,
+        furthest,
+        swapped_as_they_arrived: swapped,
+    };
+    // On straight routes, then round the squares.
+    assert_eq!(
+        totals,
+        [
+            expected(196, 8, 2, 116, 24_205, 1),
+            expected(196, 8, 8, 31, 22_323, 1),
+        ]
+    );
+    // The floors, a little under what was measured, for a change that moves
+    // the counts above: at least 385 of the 392 members arrive, and 15 of the
+    // 16 groups are done.
+    let arrived: usize = totals.iter().map(|sent| sent.arrived).sum();
+    let groups: usize = totals.iter().map(|sent| sent.groups_arrived).sum();
+    assert!(arrived >= 385 && groups >= 15, "{arrived} {groups}");
+}

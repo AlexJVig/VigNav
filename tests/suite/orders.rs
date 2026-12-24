@@ -1,7 +1,8 @@
 //! Orders on open ground: one big group, or two that cross, and many units sent
 //! one by one to one point. Each scene runs with the default settings and with
 //! the two switches that are off by default turned on (`spot_swap_after` 20 and
-//! `wait_ticks` 300).
+//! `wait_ticks` 300). The units sent to one point also run with the switches and
+//! `beside_reach` 8,000, with which a unit arrives beside its place.
 //!
 //! The units are those of [`typical_limits`], 1 m across and of weight 1, on
 //! one polygon of ground with nothing on it (270 m by 120 m for the groups,
@@ -34,6 +35,9 @@
 //!
 //! The counts are asserted as they are, not as they should be: they say what
 //! the library does today, and a change that moves one says which and why.
+//!
+//! In every run no unit says `Arrived` from further from its home than the
+//! greater of `beside_reach` and `follow.arrive_reach`.
 
 use super::support::*;
 
@@ -49,6 +53,9 @@ const FAR: Coord = 150_000;
 /// The most new routes that one unit is given.
 const AGAIN: u32 = 5;
 
+/// `beside_reach`, 16 times the radius of the units.
+const BESIDE: Coord = 8_000;
+
 /// The settings that a scene is run with.
 #[derive(Clone, Copy, Debug)]
 enum Settings {
@@ -56,22 +63,37 @@ enum Settings {
     Default,
     /// The default with the two switches turned on.
     Switches,
+    /// The switches, and `beside_reach` [`BESIDE`].
+    Beside,
 }
 
-/// The settings, in the order in which every test gives its counts.
-const SETTINGS: [Settings; 2] = [Settings::Default, Settings::Switches];
+/// The settings, in the order in which every test gives its counts. A test of
+/// units sent to one point runs with all of them, a test of groups with those
+/// that it gives counts for.
+const SETTINGS: [Settings; 3] = [Settings::Default, Settings::Switches, Settings::Beside];
 
 impl Settings {
-    fn crowd(self) -> Crowd {
-        let settings = CrowdSettings::default();
-        Crowd::new(match self {
-            Settings::Default => settings,
-            Settings::Switches => CrowdSettings {
-                spot_swap_after: 20,
-                wait_ticks: 300,
-                ..settings
+    fn values(self) -> CrowdSettings {
+        let default = CrowdSettings::default();
+        let switches = CrowdSettings {
+            spot_swap_after: 20,
+            wait_ticks: 300,
+            ..default
+        };
+        match self {
+            Settings::Default => default,
+            Settings::Switches => switches,
+            Settings::Beside => CrowdSettings {
+                beside_reach: BESIDE,
+                ..switches
             },
-        })
+        }
+    }
+
+    /// The furthest from its home that a unit may be when it says `Arrived`.
+    fn arrives_within(self) -> Coord {
+        let values = self.values();
+        values.beside_reach.max(values.follow.arrive_reach)
     }
 }
 
@@ -142,6 +164,8 @@ struct Scene {
     mesh: NavMesh,
     /// A run is at rest when no unit has changed place for this many ticks.
     quiet: u32,
+    /// The furthest from its home that a unit may be when it says `Arrived`.
+    within: Coord,
     /// Gives a unit that has reported a new route, and says whether it did.
     again: fn(&NavMesh, &mut Crowd, AgentId) -> bool,
 }
@@ -152,6 +176,8 @@ struct Run {
     crowd: Crowd,
     /// Where each unit was after the last tick.
     was: Vec<Point>,
+    /// The spot that each unit of a group had after the last tick.
+    spots: Vec<Option<Location>>,
     /// For how many of the last ticks no unit has changed place.
     still: u32,
     /// The new routes given to each unit.
@@ -165,11 +191,17 @@ fn places(crowd: &Crowd) -> Vec<Point> {
     crowd.agents().map(|(_, unit)| unit.at.point).collect()
 }
 
+/// The spot of each unit of `crowd` that has one.
+fn spots(crowd: &Crowd) -> Vec<Option<Location>> {
+    crowd.agents().map(|(id, _)| crowd.spot(id)).collect()
+}
+
 impl Run {
     /// The run of `crowd`, with its orders given, before its first tick.
     fn new(crowd: Crowd) -> Self {
         Self {
             was: places(&crowd),
+            spots: spots(&crowd),
             still: 0,
             given: vec![0; crowd.len()],
             groups_done: 0,
@@ -204,7 +236,8 @@ impl Run {
 
 impl Scene {
     /// Runs one tick, and puts its events in `events`. Fails if the run has had
-    /// [`MOST`] ticks and is not at rest.
+    /// [`MOST`] ticks and is not at rest, or if a unit says `Arrived` from too
+    /// far off.
     fn tick(&self, run: &mut Run, events: &mut Vec<Event>) {
         assert!(
             run.crowd.tick_count() < MOST,
@@ -212,9 +245,35 @@ impl Scene {
             run.still
         );
         run.crowd.tick(&[&self.mesh], events);
+        for &event in events.iter() {
+            if let Event::Arrived(id) = event {
+                self.check_arrival(run, id);
+            }
+        }
         let now = places(&run.crowd);
         run.still = if now == run.was { run.still + 1 } else { 0 };
         run.was = now;
+        run.spots = spots(&run.crowd);
+    }
+
+    /// Fails if the unit that has said `Arrived` in the last tick is further
+    /// from its home than it may be. A member that arrives may, later in the
+    /// same tick, be taken by a mate to swap spots with, and its home is then
+    /// the mate's old spot: for such a member the check is against the spot it
+    /// arrived at.
+    fn check_arrival(&self, run: &Run, id: AgentId) {
+        let at = run.crowd.agent(id).unwrap().at.point;
+        let home = run.crowd.home(id).unwrap();
+        let place = match run.spots[id.index() as usize] {
+            Some(spot) if spot.point != home => spot.point,
+            _ => home,
+        };
+        let apart = dist(at, place);
+        assert!(
+            apart <= i64::from(self.within),
+            "{id:?} arrived {apart} mm off at tick {}",
+            run.crowd.tick_count()
+        );
     }
 
     /// Takes the events of the last tick: counts the groups that are done and,
@@ -297,7 +356,7 @@ fn group_scene(sizes: &[usize], shift: u64, settings: Settings) -> (Scene, Run) 
         p(-60_000, 60_000),
     ];
     let mesh = NavMesh::from_polygons(&corners, &[[0, 1, 2, 3]]).unwrap();
-    let mut crowd = settings.crowd();
+    let mut crowd = Crowd::new(settings.values());
 
     let mut drawn = Rng(shift.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let mut offset = || {
@@ -343,6 +402,7 @@ fn group_scene(sizes: &[usize], shift: u64, settings: Settings) -> (Scene, Run) 
     let scene = Scene {
         mesh,
         quiet: 300,
+        within: settings.arrives_within(),
         again: to_its_spot,
     };
     (scene, Run::new(crowd))
@@ -352,7 +412,7 @@ fn group_scene(sizes: &[usize], shift: u64, settings: Settings) -> (Scene, Run) 
 /// with each sent.
 fn point_scene(units: usize, settings: Settings) -> (Scene, Run) {
     let mesh = NavMesh::from_polygons(&rect(-100, -100, 100, 100), &[[0, 1, 2, 3]]).unwrap();
-    let mut crowd = settings.crowd();
+    let mut crowd = Crowd::new(settings.values());
     let ids = block(
         &mut crowd,
         &mesh,
@@ -367,14 +427,17 @@ fn point_scene(units: usize, settings: Settings) -> (Scene, Run) {
     let scene = Scene {
         mesh,
         quiet: 500,
+        within: settings.arrives_within(),
         again: to_the_point,
     };
     (scene, Run::new(crowd))
 }
 
-/// Asserts, with each of [`SETTINGS`] in turn, what the two runs of one group,
-/// or of two that cross, count: with no new route, and with new routes.
-fn groups_both(sizes: &[usize], expected: [[Counts; 2]; SETTINGS.len()]) {
+/// Asserts, with each of the first `N` of [`SETTINGS`] in turn, what the two
+/// runs of one group, or of two that cross, count: with no new route, and with
+/// new routes.
+fn groups_both<const N: usize>(sizes: &[usize], expected: [[Counts; 2]; N]) {
+    const { assert!(N <= SETTINGS.len()) };
     for (settings, expected) in SETTINGS.into_iter().zip(expected) {
         let (scene, run) = group_scene(sizes, 0, settings);
         assert_eq!(scene.both(run), expected, "{sizes:?}, {settings:?}");
@@ -392,9 +455,10 @@ fn point_both(units: usize, expected: [[Counts; 2]; SETTINGS.len()]) {
 
 // -------------------------------------------------------------- groups
 //
-// Each line of a test is one of the settings, the default first: the run with no
-// new route, then the run with new routes. A run's counts are units arrived,
-// stalled and still moving, groups done, and new routes given.
+// Each line of a test is one of the settings, the default first, then the
+// switches: the run with no new route, then the run with new routes. A run's
+// counts are units arrived, stalled and still moving, groups done, and new
+// routes given.
 
 #[test]
 fn a_group_of_25_without_and_with_new_routes() {
@@ -442,8 +506,8 @@ fn two_groups_of_60_that_cross_without_and_with_new_routes() {
 
 // --------------------------------------------------- units to one point
 //
-// As for the groups, the run with the units sent once first. The units are in
-// no group, so no group is done.
+// As for the groups, the run with the units sent once first, and a third line:
+// the switches and the reach. The units are in no group, so no group is done.
 
 #[test]
 fn ten_units_sent_to_one_point_once_and_again() {
@@ -452,6 +516,7 @@ fn ten_units_sent_to_one_point_once_and_again() {
         [
             [counted(8, 2, 0, 0, 0), counted(10, 0, 0, 0, 5)],
             [counted(8, 2, 0, 0, 0), counted(10, 0, 0, 0, 6)],
+            [counted(10, 0, 0, 0, 0), counted(10, 0, 0, 0, 0)],
         ],
     );
 }
@@ -463,6 +528,7 @@ fn twenty_five_units_sent_to_one_point_once_and_again() {
         [
             [counted(8, 17, 0, 0, 0), counted(13, 12, 0, 0, 69)],
             [counted(13, 12, 0, 0, 0), counted(21, 4, 0, 0, 43)],
+            [counted(25, 0, 0, 0, 0), counted(25, 0, 0, 0, 0)],
         ],
     );
 }
@@ -474,6 +540,7 @@ fn sixty_units_sent_to_one_point_once_and_again() {
         [
             [counted(17, 43, 0, 0, 0), counted(25, 35, 0, 0, 211)],
             [counted(22, 38, 0, 0, 0), counted(46, 14, 0, 0, 129)],
+            [counted(57, 3, 0, 0, 0), counted(60, 0, 0, 0, 10)],
         ],
     );
 }
