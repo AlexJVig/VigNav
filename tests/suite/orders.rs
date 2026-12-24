@@ -5,7 +5,9 @@
 //! `beside_reach` to 8,000, with which a unit arrives beside its place. The two
 //! big orders, of 200 units a group, run with `for_groups` only. Two groups that
 //! go alone run from shifted starts as well, with no new route and with
-//! `for_groups`.
+//! `for_groups`. The tests of closing up, at the end, set
+//! [`CrowdSettings::close_up_every`] on top of that, and count who stands on a
+//! spot.
 //!
 //! The units are those of [`typical_limits`], 1 m across and of weight 1, on
 //! one polygon of ground with nothing on it (270 m by 120 m for the groups,
@@ -67,6 +69,8 @@ enum Settings {
     Groups,
     /// `Groups` with `retries` at [`AGAIN`].
     TryingAgain,
+    /// `Groups` with `retries` at 8, and closing up every 100 ticks, 24 times.
+    ClosingUp,
 }
 
 /// The settings, in the order in which every test gives its counts.
@@ -85,6 +89,12 @@ impl Settings {
             Settings::Groups => CrowdSettings::for_groups(500),
             Settings::TryingAgain => CrowdSettings {
                 retries: AGAIN,
+                ..CrowdSettings::for_groups(500)
+            },
+            Settings::ClosingUp => CrowdSettings {
+                retries: 8,
+                close_up_every: 100,
+                close_up_times: 24,
                 ..CrowdSettings::for_groups(500)
             },
         }
@@ -645,4 +655,160 @@ fn sixty_units_sent_to_one_point_get_there_with_no_new_route_from_the_game() {
     let (tried, reports) = to_rest(&scene, run, false);
     assert_eq!(reports, 0);
     assert_eq!(tried.counts(), counted(60, 0, 0, 0, 0));
+}
+
+// -------------------------------------------------------- closing up
+//
+// The settings of `for_groups` with `retries` at 8 and closing up every 100
+// ticks, 24 times. No route comes from the game, and no unit reports. A unit
+// stands on a spot when it is within 200 mm of it, and the spots are 1.2 m
+// apart, so one spot has one unit.
+
+/// How near a spot a unit stands on it.
+const ON: i64 = 200;
+
+/// How many of `units` stand on a spot of `spots` that no other of them stands
+/// on.
+fn on_spots(crowd: &Crowd, units: &[AgentId], spots: &[Option<Location>]) -> usize {
+    let mut taken: Vec<usize> = units
+        .iter()
+        .filter_map(|&id| {
+            let at = crowd.agent(id).unwrap().at.point;
+            spots
+                .iter()
+                .position(|spot| spot.is_some_and(|spot| dist(at, spot.point) <= ON))
+        })
+        .collect();
+    taken.sort_unstable();
+    taken.dedup();
+    taken.len()
+}
+
+/// The units of `crowd`, in id order.
+fn ids(crowd: &Crowd) -> Vec<AgentId> {
+    crowd.agents().map(|(id, _)| id).collect()
+}
+
+/// Carries `run` on to the next tick in which a group is done, with no report.
+fn to_done(scene: &Scene, run: &mut Run) {
+    let mut events = Vec::new();
+    let done = run.groups_done;
+    while run.groups_done == done {
+        scene.tick(run, &mut events);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::Stalled(_) | Event::NeedsRoute(_))),
+            "{events:?}"
+        );
+        scene.take(run, &events, false);
+    }
+}
+
+/// Runs `ticks` ticks of `run`, in which nothing is said.
+fn run_on(scene: &Scene, run: &mut Run, ticks: u32) {
+    let mut events = Vec::new();
+    for _ in 0..ticks {
+        scene.tick(run, &mut events);
+        assert_eq!(events, []);
+    }
+}
+
+#[test]
+fn closing_up_puts_every_member_of_one_group_on_a_spot() {
+    // The size, and how many members stand on a spot in the tick in which the
+    // group is done.
+    for (size, when_done) in [(25, 9), (60, 27), (100, 59)] {
+        let (scene, mut run) = group_scene(&[size], 0, Settings::ClosingUp);
+        let (units, spots) = (ids(&run.crowd), run.spots.clone());
+        to_done(&scene, &mut run);
+        assert_eq!(on_spots(&run.crowd, &units, &spots), when_done, "{size}");
+        let (run, reports) = to_rest(&scene, run, false);
+        assert_eq!(reports, 0);
+        assert_eq!(run.counts(), counted(size, 0, 0, 1, 0));
+        assert_eq!(on_spots(&run.crowd, &units, &spots), size, "{size}");
+    }
+}
+
+#[test]
+fn closing_up_puts_every_member_of_two_groups_that_cross_on_a_spot() {
+    let (scene, run) = group_scene(&[60, 60], 0, Settings::ClosingUp);
+    let (units, spots) = (ids(&run.crowd), run.spots.clone());
+    let (run, reports) = to_rest(&scene, run, false);
+    assert_eq!(reports, 0);
+    assert_eq!(run.counts(), counted(120, 0, 0, 2, 0));
+    // Each group on its own spots.
+    for (units, spots) in units.chunks(60).zip(spots.chunks(60)) {
+        assert_eq!(on_spots(&run.crowd, units, spots), 60);
+    }
+}
+
+#[test]
+fn a_quarter_of_a_group_that_closes_up_is_sent_away_and_the_rest_fill_spots() {
+    let (scene, mut run) = group_scene(&[60], 0, Settings::ClosingUp);
+    let spots = run.spots.clone();
+    to_done(&scene, &mut run);
+    run_on(&scene, &mut run, 50);
+    // The 15 that stand furthest north go 40 m north as a group of their own.
+    let mut units = ids(&run.crowd);
+    units.sort_by_key(|&id| (-run.crowd.agent(id).unwrap().at.point.y, id));
+    let (away, stay) = units.split_at(15);
+    let first = run.crowd.agent(away[0]).unwrap().at;
+    let goal = p(first.point.x, first.point.y + 40_000);
+    let route = scene.mesh.find_path_toward(first.point, goal, 500).unwrap();
+    let there = scene.mesh.spots_round(first, goal, away.len(), APART);
+    let here: Vec<Point> = away
+        .iter()
+        .map(|&id| run.crowd.agent(id).unwrap().at.point)
+        .collect();
+    let points: Vec<Point> = there.iter().map(|spot| spot.point).collect();
+    let mine: Vec<Location> = assign(&here, &points).iter().map(|&k| there[k]).collect();
+    run.crowd
+        .move_group(&[&scene.mesh], away, route, &mine)
+        .unwrap();
+    run.spots = self::spots(&run.crowd);
+    run.still = 0;
+
+    let (run, reports) = to_rest(&scene, run, false);
+    assert_eq!(reports, 0);
+    assert_eq!(run.groups_done, 2);
+    assert_eq!(on_spots(&run.crowd, stay, &spots), 45);
+    let new_spots: Vec<Option<Location>> = mine.into_iter().map(Some).collect();
+    assert_eq!(on_spots(&run.crowd, away, &new_spots), 15);
+}
+
+#[test]
+fn a_member_stopped_placed_removed_or_told_to_stand_firm_moves_no_other() {
+    // Once with the group closed up and at rest, and once 50 ticks after it is
+    // done, while it closes up.
+    for at_rest in [true, false] {
+        let (scene, mut run) = group_scene(&[60], 0, Settings::ClosingUp);
+        let (units, spots) = (ids(&run.crowd), run.spots.clone());
+        to_done(&scene, &mut run);
+        if at_rest {
+            run = to_rest(&scene, run, false).0;
+        } else {
+            run_on(&scene, &mut run, 50);
+        }
+        let was = places(&run.crowd);
+        assert!(run.crowd.stop(units[30]));
+        assert!(run.crowd.set_firm(units[31], true));
+        assert!(run.crowd.remove(units[32]));
+        let off = standing(&scene.mesh, p(FAR, 40_000));
+        assert!(run.crowd.place(units[0], off));
+        run.was = places(&run.crowd);
+        run.spots = self::spots(&run.crowd);
+        run.still = 0;
+
+        let (run, reports) = to_rest(&scene, run, false);
+        assert_eq!(reports, 0);
+        let stay = [&units[1..30], &units[33..]].concat();
+        assert_eq!(on_spots(&run.crowd, &stay, &spots), 56);
+        if at_rest {
+            for id in stay {
+                let at = run.crowd.agent(id).unwrap().at.point;
+                assert_eq!(at, was[id.index() as usize], "{id:?}");
+            }
+        }
+    }
 }

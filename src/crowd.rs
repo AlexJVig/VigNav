@@ -38,7 +38,8 @@
 //!    depends on the order of the units. Then each unit's exact position,
 //!    velocity, radius and weight, its [side](#sides), whether it stands firm,
 //!    and whether it is *on its way*: it has a route and the route is
-//!    [`Moving`](Status::Moving), or it is going home.
+//!    [`Moving`](Status::Moving), or it is going home. And whether a unit on a
+//!    route is getting nowhere (see [Closing up](#closing-up)).
 //!    If [`wait_ticks`](CrowdSettings::wait_ticks) is above 0, also where the
 //!    route of each unit that is on its way steers it, as a vector from the
 //!    unit to its next corner. On a mesh with heights, a unit is at home only on
@@ -128,6 +129,12 @@
 //! 8. **Groups.** A group whose members have all arrived says
 //!    [`Event::GroupArrived`] and is dissolved, after the events of the units.
 //!    Groups are taken in ascending id order, so their events are too.
+//! 9. **Closing up.** With [`close_up_every`](CrowdSettings::close_up_every)
+//!    above 0, a group that was done in this tick, or whose next pairing falls
+//!    in it, has its members paired with its spots again (see [Closing
+//!    up](#closing-up)), in the order in which the groups were done. It reads
+//!    the units as they are after step 8, their places and whether they stand,
+//!    and sets the homes that step 1 of the next tick reads. It says nothing.
 //!
 //! # Waiting
 //!
@@ -159,7 +166,8 @@
 //! stand with [`Crowd::taken`] and
 //! [`spots_round_where`](NavMesh::spots_round_where).
 //! [`CrowdSettings::for_groups`] turns on the settings that help the members of
-//! a group to get in.
+//! a group to get in. To have them on their spots afterwards there is [closing
+//! up](#closing-up).
 //!
 //! A route is found on one mesh, and units of different classes walk on
 //! different meshes. A group of more than one class is sent with
@@ -296,6 +304,78 @@
 //! many routes are looked for in a tick, in ascending id order, and a unit
 //! over the cap waits and says nothing.
 //!
+//! # Closing up
+//!
+//! When a group is done many of its members are off their spots: they arrived,
+//! made way for mates that walked further in, and took the place where they
+//! stood for their home, or swapped homes. With
+//! [`CrowdSettings::close_up_every`] above 0 (0, off, by default) the crowd
+//! fills the block. In the tick in which a group is done, after its
+//! [`Event::GroupArrived`], and every `close_up_every` ticks after, it pairs
+//! the group's members with the group's spots again.
+//!
+//! - **The spots** are those that the members had when the group was done,
+//!   each for the layer of the member that had it. A member that had left the
+//!   group before took its spot with it.
+//! - **The members** are those that the group had then, but those told to
+//!   [stand firm](#standing-firm). A member that the game then sends
+//!   ([`set_route`](Crowd::set_route), [`move_group`](Crowd::move_group) or
+//!   [`move_group_by_layer`](Crowd::move_group_by_layer)),
+//!   [`stop`](Crowd::stop)s, [`place`](Crowd::place)s,
+//!   [`remove`](Crowd::remove)s or tells to stand firm leaves the closing up,
+//!   for good. Its spot is free for the others, and the pairing of the others
+//!   goes on.
+//! - **The pairs** are those with the least total of the squares of the
+//!   straight distances from where each member stands to its spot, so a few
+//!   short steps are taken rather than one long one. A distance counts in whole
+//!   square centimetres, rounded down, and no more than that of a little over
+//!   231 m. Among equal totals the answer depends on the order of the members
+//!   (ascending id) and of the spots (that of the members that had them), and
+//!   on nothing else.
+//! - **Left out** is a spot that has a unit on it which takes no part in this
+//!   closing up and [stands to](#sides) a member: the test of
+//!   [`Crowd::taken`], with the radius of the widest of the members of the
+//!   layer. (Where the members are of more sides than one, any such unit at
+//!   rest counts.) And left out is a pair in which the member does not see the
+//!   spot from where it stands, on the spot's level; a member within
+//!   `follow.arrive_reach` of a spot needs no sight of it. A member with no
+//!   spot that it may take keeps the place where it stands for its home. (Sight
+//!   is asked of the pairs that an answer makes, not of every member for every
+//!   spot: those unseen are barred and the whole is solved again, up to 8
+//!   times, and a member whose pair is then still unseen gets no spot.)
+//! - **Going there.** The spot that a member is paired with is its
+//!   [home](Crowd::home). ([`Crowd::spot`] is `None`, as for any unit in no
+//!   group.) It sets out once when it is further than `follow.arrive_reach`
+//!   from it, not `home_reach`, and goes as a unit goes home: when it is
+//!   quiet, in sight, choosing among the others, and giving up after
+//!   `home_patience`, when it takes the place it is at. Until it has set out,
+//!   a unit on its way that is *getting nowhere* does not keep it from being
+//!   quiet: one that has got no nearer its goal for `home_quiet` ticks, as
+//!   its follower counts them (by `follow.stall_progress` along its route, and
+//!   no tick it was held up in a queue: see [Waiting](#waiting)). Such a unit
+//!   can be waiting for this very member to move, while the member waits for it
+//!   to go by. The next pairing gives it a spot again. Members that are closed
+//!   up swap no homes. Mates that are in their places do not give way to a mate
+//!   that walks to its spot, as they do not to any unit that goes home: it goes
+//!   round them.
+//! - **The end.** A group is closed up when a pairing leaves every member
+//!   within `follow.arrive_reach` of its home, and at the latest with its
+//!   [`close_up_times`](CrowdSettings::close_up_times)th pairing after the
+//!   first. From then on the crowd does nothing more to it: its members are as
+//!   those of any group that is done, and can swap homes again.
+//!
+//! A group that is never done, and one that is [disbanded](Crowd::disband), is
+//! not closed up. Nothing is said when a member is paired, when it goes, or at
+//! the end.
+//!
+//! What it does not do. It is for the block of a group on its own: the spots
+//! of two groups that fall together are each group's own, and a spot under a
+//! unit of another group of the same side is not left out (that unit gives
+//! way), so both can be paired with one place. The block shuffles for some
+//! seconds after it is done, and a full block is harder to get out of. A
+//! pairing takes time that grows as the cube of the size of the group, and
+//! allocates.
+//!
 //! # Going home
 //!
 //! A unit at rest that does not [stand firm](#standing-firm) gives way to the
@@ -304,7 +384,8 @@
 //! *home* ([`Crowd::home`]): where it was added or
 //! [`place`](Crowd::place)d, where the last route that it
 //! [`Arrived`](Status::Arrived) at ended (its goal, or its spot, for a member
-//! of a group), or the place that it gave up trying to get back to. A unit that
+//! of a group), the place that it gave up trying to get back to, or the spot
+//! that [closing up](#closing-up) paired it with. A unit that
 //! is given a route, is [`stop`](Crowd::stop)ped, or reports
 //! [`Stalled`](Event::Stalled) or [`NeedsRoute`](Event::NeedsRoute)
 //! has none, until it next comes to rest in one of those ways. The home is the
@@ -314,11 +395,13 @@
 //! A unit at rest more than `home_reach` (300 mm) from its home, and not
 //! [standing firm](#standing-firm), waits until it is quiet: no unit that is
 //! on its way, not counting those going home themselves, has been within
-//! `home_quiet_reach` (4 m) of it for `home_quiet` ticks (20, a second). Then,
-//! if home is in [`line_of_sight`](NavMesh::line_of_sight), it goes home: it
-//! asks for the velocity that is straight at home and stops on it, and
-//! [`choose`](crate::avoid::choose)s as any unit does, among the others and
-//! the walls. There is no route, and nothing is allocated. It stops within
+//! `home_quiet_reach` (4 m) of it for `home_quiet` ticks (20, a second). (A
+//! member that [closing up](#closing-up) has yet to send does not count a unit
+//! that is getting nowhere.) Then, if home is in
+//! [`line_of_sight`](NavMesh::line_of_sight), it goes home: it asks for the
+//! velocity that is straight at home and stops on it, and
+//! [`choose`](crate::avoid::choose)s as any unit does, among the others and the
+//! walls. There is no route, and nothing is allocated. It stops within
 //! `follow.arrive_reach` of home. If its distance has not fallen by that much
 //! in `home_patience` ticks (200, ten seconds) it gives up, and takes the
 //! place it is at for its home; if home goes out of sight it waits again.
@@ -373,11 +456,13 @@
 //! place that the mate leaves. A swap can be asked for again by either, and so
 //! the hole passes outward to the unit, one mate at a time. Each unit counts
 //! its swaps since its home was set, by arriving, by
-//! [`place`](Crowd::place) or by giving up, and takes part in no more than
+//! [`place`](Crowd::place), by giving up or by a pairing of [closing
+//! up](#closing-up), and takes part in no more than
 //! `home_swaps` (8) of them, so the chain ends; a unit that cannot swap gives
 //! up as before. A unit that was sent alone has no band, so a game's own goal
 //! for a lone unit never moves. A swap is made between the units that are not
-//! in a group, once the group has arrived: while it walks, swaps took
+//! in a group, once the group has arrived, and, with [closing
+//! up](#closing-up), once it is closed up: while it walks, swaps took
 //! mates out of spots that others had yet to reach, and fewer units arrived
 //! (433 of 480 in the groups with new routes, against 437), so a member whose
 //! group has not arrived does not take the place it is at for its home either:
@@ -625,7 +710,7 @@ use crate::angle::Angle;
 use crate::avoid::{self, AvoidSettings, Neighbour, Wish};
 use crate::follow::{self, Follow, FollowSettings, Status};
 use crate::geom::{Coord, Point, dist_sq};
-use crate::group::{GroupId, member_route};
+use crate::group::{GroupId, least_total, member_route};
 use crate::mesh::{CONVEX_SLACK, Location, NavMesh, PolyId};
 use crate::motion::{Kinematics, Mover, Velocity};
 use crate::path::{Path, same_level};
@@ -861,7 +946,9 @@ pub struct CrowdSettings {
     /// firm](crate::crowd#standing-firm) does not go back while it does, nor
     /// does a member that has stopped trying (see `home_patience`). See
     /// [`Crowd::home`] and [Going home](crate::crowd#going-home).
-    /// `Coord::MAX` turns going home off.
+    /// `Coord::MAX` turns going home off, all but the one walk that each
+    /// pairing of [`close_up_every`](CrowdSettings::close_up_every) gives a
+    /// member.
     pub home_reach: Coord,
     /// How many ticks in a row a unit that is away from home waits, with no
     /// unit on its way within `home_quiet_reach` of it, before it goes back.
@@ -869,7 +956,10 @@ pub struct CrowdSettings {
     /// do not keep each other waiting. Nor does it count a tick in which a
     /// unit that [stands to](crate::crowd#sides) it is on its home and stays
     /// there (see [Going home](crate::crowd#going-home)). `u32::MAX` makes it
-    /// wait for ever, and with 0 it waits for neither.
+    /// wait for ever, and with 0 it waits for neither. It is also for how long
+    /// a unit on its way must have got no nearer its goal to be no traffic to a
+    /// member that closing up has yet to send (see [Closing
+    /// up](crate::crowd#closing-up)).
     pub home_quiet: u32,
     /// How near, in millimetres between centres, a unit on its way must be to
     /// a unit that waits to go home to keep it waiting. No more than `reach`,
@@ -890,8 +980,9 @@ pub struct CrowdSettings {
     /// `home_patience` or more makes it try only then.
     pub home_swap_after: u32,
     /// The most swaps of homes that a unit takes part in between the time its
-    /// home was set (by arriving, by [`place`](Crowd::place) or by giving up)
-    /// and the next time it is set, so that a chain of swaps ends. 0 turns
+    /// home was set (by arriving, by [`place`](Crowd::place), by giving up or
+    /// by a pairing of [`close_up_every`](CrowdSettings::close_up_every)) and
+    /// the next time it is set, so that a chain of swaps ends. 0 turns
     /// swapping off. See [Going home](crate::crowd#going-home).
     pub home_swaps: u8,
     /// How far from its place, in millimetres, a unit may be and still arrive
@@ -904,6 +995,35 @@ pub struct CrowdSettings {
     /// default, or less is off. [`for_groups`](CrowdSettings::for_groups) sets
     /// it to 16 times the radius.
     pub beside_reach: Coord,
+    /// The ticks from one pairing of *closing up* to the next. 0, the default,
+    /// is off: the crowd closes no group up, and is as it was before there was
+    /// this setting, tick for tick.
+    ///
+    /// When a group is done many of its members are off their spots: they
+    /// arrived, made way for mates, and took the place where they stood for
+    /// their home. With this above 0, in the tick in which a group is done
+    /// (after its [`Event::GroupArrived`]), and every this many ticks after,
+    /// the crowd pairs the group's members with the group's spots again, by the
+    /// least total of the squares of the straight distances from where each
+    /// member stands, and each member takes the spot it is paired with for its
+    /// [home](Crowd::home). It sets out once for it from further than
+    /// `follow.arrive_reach`, not `home_reach`, and goes as a unit goes home.
+    /// Members that are closed up swap no homes. Closing up ends when a pairing
+    /// leaves every member within `follow.arrive_reach` of its home, or after
+    /// [`close_up_times`](CrowdSettings::close_up_times) more pairings.
+    /// [Closing up](crate::crowd#closing-up) has the whole rule.
+    ///
+    /// A tick with a pairing takes time that grows as the cube of the size of
+    /// the group, and allocates. 100 (5 s at 20 ticks a second), 24 times,
+    /// served the tests. [`for_groups`](CrowdSettings::for_groups) does not set
+    /// it.
+    pub close_up_every: u32,
+    /// The most pairings of [`close_up_every`](CrowdSettings::close_up_every)
+    /// that follow the first one, which is made in the tick in which a group is
+    /// done. With 0, the default, there is only that one. It means nothing with
+    /// `close_up_every` at 0. [`for_groups`](CrowdSettings::for_groups) does
+    /// not set it.
+    pub close_up_times: u32,
 }
 
 /// The walls a unit's list has room for to begin with.
@@ -936,10 +1056,11 @@ impl CrowdSettings {
     /// distances `reach` (8 m), `wall_reach` (6 m), `home_quiet_reach` (4 m),
     /// `follow.stall_progress` (500 mm) and `follow.level_gap` (2 m, a height
     /// between surfaces and not the size of a unit); the counts (`max_neighbours`,
-    /// `max_walls`, `home_swaps`, `retries`, `retry_cap`, and the samples
+    /// `max_walls`, `home_swaps`, `retries`, `retry_cap`, `close_up_times`,
+    /// and the samples
     /// `avoid.directions` and `avoid.rings`); the times (`wall_refresh`,
     /// `wait_ticks`, `spot_swap_after`, `home_quiet`, `home_patience`,
-    /// `home_swap_after`,
+    /// `home_swap_after`, `close_up_every`,
     /// `follow.sight_every`, `follow.stall_ticks`, `avoid.horizon` and
     /// `avoid.patience`); `stiffness`; and the rest of `avoid`, whose
     /// `avoid.comfort` is a distance with a default of 0 and so stays 0, as
@@ -1101,7 +1222,8 @@ impl Default for CrowdSettings {
     /// beside its place (`beside_reach` 0).
     /// [`for_groups`](CrowdSettings::for_groups) turns these three on.
     /// The crowd gives no route in place of a report (`retries` 0, and
-    /// `retry_cap` 0).
+    /// `retry_cap` 0). No group is closed up (`close_up_every` 0, and
+    /// `close_up_times` 0).
     fn default() -> Self {
         Self {
             follow: FollowSettings {
@@ -1126,6 +1248,8 @@ impl Default for CrowdSettings {
             home_swap_after: 20,
             home_swaps: 8,
             beside_reach: 0,
+            close_up_every: 0,
+            close_up_times: 0,
         }
     }
 }
@@ -1170,7 +1294,10 @@ pub enum Event {
     /// route itself, as for [`Stalled`](Event::Stalled).
     NeedsRoute(AgentId),
     /// Every member still in a group has arrived. The group is dissolved. It
-    /// comes after the events of the units, groups in ascending id order.
+    /// comes after the events of the units, groups in ascending id order. With
+    /// [`close_up_every`](CrowdSettings::close_up_every) above 0 the crowd
+    /// then [closes the group up](crate::crowd#closing-up), and says nothing of
+    /// that.
     GroupArrived(GroupId),
 }
 
@@ -1278,6 +1405,16 @@ struct Agent {
     /// status, but `settings.retry_cap` routes had been looked for in that
     /// tick: it says nothing, and is tried or reports in a later one.
     queued: bool,
+    /// The group that the crowd is closing up, if it is one of the members
+    /// that are paired (see `CrowdSettings::close_up_every`): it was a member
+    /// when the group was done, and the game has given it no order since (see
+    /// [`Agent::quit_closing`]). It swaps no homes meanwhile. Some
+    /// `Crowd::closing` has this group.
+    closing: Option<GroupId>,
+    /// A pairing has given it a spot, and it has neither set out since nor
+    /// been found within `arrive_reach` of home: until then it sets out from
+    /// further than that, and not only from further than `home_reach`.
+    fresh: bool,
 }
 
 /// What is known of the height of the ground at a unit's home. A home is a
@@ -1348,6 +1485,34 @@ impl Agent {
             .is_some_and(|follow| follow.status() == Status::Moving)
     }
 
+    /// Takes it out of the closing up of its group, if it is in one: the game
+    /// has sent it, stopped it, moved it or told it to stand firm. The pairing
+    /// of the others goes on.
+    fn quit_closing(&mut self) {
+        self.closing = None;
+        self.fresh = false;
+    }
+
+    /// Whether a unit of `radius` put at `place` would be on this one: their
+    /// centres strictly nearer than the two radii together, and the two not on
+    /// different levels. `level` is the height of the ground at the place, and
+    /// `own` that under this unit, which is asked only of a unit near enough.
+    fn is_on(
+        &self,
+        place: Point,
+        level: Option<Coord>,
+        radius: Coord,
+        gap: Coord,
+        own: impl FnOnce(&Agent) -> Option<Coord>,
+    ) -> bool {
+        let near = i64::from(radius) + i64::from(self.spec.limits.radius);
+        if near <= 0 {
+            return false;
+        }
+        let apart = apart_from(self.mover.exact(), place);
+        apart < (i128::from(near) * 1000).pow(2) && !other_level(level, own(self), gap, apart)
+    }
+
     /// If it is on its way, the vector, in micrometres, from where it is to
     /// the point its route steers for. A unit going home has none.
     fn wants(&self) -> Option<(i64, i64)> {
@@ -1357,6 +1522,43 @@ impl Agent {
             i64::from(corner.x) * 1000 - x,
             i64::from(corner.y) * 1000 - y,
         ))
+    }
+
+    /// Whether a pairing of closing up may give it `spot`, a place of `mesh`:
+    /// it is within `arrive` of the spot and on its level, or it sees the spot
+    /// from where it stands, on the spot's level.
+    fn may_take(&self, mesh: &NavMesh, spot: Location, arrive: Coord, gap: Coord) -> bool {
+        let level = height_of(mesh, spot).map(|height| (height, gap));
+        let apart = apart_from(self.mover.exact(), spot.point);
+        at_home(mesh, self.mover.at, apart, arrive, level)
+            || sees_home(mesh, self.mover.at, spot.point, level)
+    }
+
+    /// Takes what a pairing of closing up gives it, and returns its home: the
+    /// point of `spot`, or with none the place where it stands. Where that is
+    /// another home than it had, it starts on it afresh. With a spot it then
+    /// sets out from further than `arrive_reach`, unless it is on its way
+    /// there already.
+    fn take_pair(&mut self, mesh: &NavMesh, spot: Option<Location>) -> Point {
+        let (home, ground) = match spot {
+            Some(spot) => (
+                spot.point,
+                height_of(mesh, spot).map_or(HomeGround::Of(spot.poly), HomeGround::Height),
+            ),
+            None => (self.mover.at.point, HomeGround::Of(self.mover.at.poly)),
+        };
+        if self.home != Some(home) {
+            self.homing = false;
+            self.waiting = false;
+            self.quiet = 0;
+            self.home_best = 0;
+            self.home_idle = 0;
+        }
+        self.home = Some(home);
+        self.home_ground = ground;
+        self.swaps = 0;
+        self.fresh = spot.is_some() && !self.homing;
+        home
     }
 
     /// Looks for a route from where it is to its place, the spot of a member of
@@ -1460,28 +1662,12 @@ impl Agent {
             i128::from(y) - i128::from(home.y) * 1000,
         );
         let apart = dx * dx + dy * dy;
-        let within = |reach: Coord| apart <= (i128::from(reach) * 1000).pow(2);
         let level = self
             .home_height(mesh)
             .map(|height| (height, settings.follow.level_gap));
-        // Whether the unit is at home: within `reach` of it, and on its level.
-        // The unit's own height is read only for a unit that is within reach.
-        let at_home = |unit: &Self, reach: Coord| {
-            within(reach)
-                && level.is_none_or(|(height, gap)| {
-                    height_of(mesh, unit.mover.at).is_none_or(|own| {
-                        same_level(
-                            own,
-                            height,
-                            gap,
-                            (apart.unsigned_abs().isqrt() / 1000) as i64,
-                        )
-                    })
-                })
-        };
         let arrive = settings.follow.arrive_reach;
         if self.homing {
-            if at_home(self, arrive) {
+            if at_home(mesh, self.mover.at, apart, arrive, level) {
                 self.homing = false;
                 self.quiet = 0;
                 return;
@@ -1504,18 +1690,57 @@ impl Agent {
                     self.waiting = true;
                 }
             }
-        } else if !at_home(self, settings.home_reach) {
+        } else if !at_home(
+            mesh,
+            self.mover.at,
+            apart,
+            // A unit that a pairing has just given a spot goes to it from
+            // nearer than it would go back.
+            if self.fresh {
+                arrive
+            } else {
+                settings.home_reach
+            },
+            level,
+        ) {
             self.waiting = true;
             if self.quiet >= settings.home_quiet && sees_home(mesh, self.mover.at, home, level) {
                 self.homing = true;
+                self.fresh = false;
                 self.waiting = false;
                 self.home_best = (apart.unsigned_abs().isqrt() / 1000) as i64;
                 self.home_idle = 0;
             }
         } else {
             self.quiet = 0;
+            self.fresh = false;
         }
     }
+}
+
+/// Whether the unit at `at` is at home: within `reach` of it, and on its level.
+/// `apart` is the square of the distance on the plan from the unit to its home,
+/// in micrometres, and `level` the height of the home and the gap, on a mesh
+/// with heights. The height under the unit is read only where it is within
+/// reach.
+fn at_home(
+    mesh: &NavMesh,
+    at: Location,
+    apart: i128,
+    reach: Coord,
+    level: Option<(Coord, Coord)>,
+) -> bool {
+    apart <= (i128::from(reach) * 1000).pow(2)
+        && level.is_none_or(|(height, gap)| {
+            height_of(mesh, at).is_none_or(|own| {
+                same_level(
+                    own,
+                    height,
+                    gap,
+                    (apart.unsigned_abs().isqrt() / 1000) as i64,
+                )
+            })
+        })
 }
 
 /// The height of the ground under a unit at `at`, on a mesh with heights; `None`
@@ -1598,6 +1823,10 @@ struct Body {
     rested: u32,
     /// It stands firm: it will not move out of any unit's way.
     firm: bool,
+    /// It is on its way and has got no nearer its goal for `home_quiet` ticks,
+    /// as its follower counts them: it is not traffic to a member that closing
+    /// up has yet to send (see [`neighbours_and_quiet`]).
+    getting_nowhere: bool,
 }
 
 impl Body {
@@ -1754,6 +1983,13 @@ struct Scratch {
     /// The greatest radius of the units, in millimetres, as step 6 found it
     /// for the grid that step 7 reads (see [`arrives_beside`]).
     widest: i64,
+    /// For a pairing of a group that is closing up (see [`pair_group`]): its
+    /// members that are paired, by their places in the list; the spots of one
+    /// layer that may be taken; and the cost of each member taking each spot.
+    /// Kept so that a later pairing has no need to allocate them.
+    paired: Vec<usize>,
+    open: Vec<Location>,
+    costs: Vec<i64>,
 }
 
 /// Makes `list` able to hold `most` items without growing.
@@ -1797,6 +2033,9 @@ pub struct Crowd {
     agents: Vec<Agent>,
     /// In ascending id order.
     groups: Vec<Group>,
+    /// The groups that are done and that the crowd is closing up, in the order
+    /// in which they were done.
+    closing: Vec<Closing>,
     next_id: u32,
     next_group: u32,
     ticks: u64,
@@ -1810,6 +2049,7 @@ impl Crowd {
             settings,
             agents: Vec::new(),
             groups: Vec::new(),
+            closing: Vec::new(),
             next_id: 0,
             next_group: 0,
             ticks: 0,
@@ -1856,6 +2096,8 @@ impl Crowd {
             rested: 0,
             tries: 0,
             queued: false,
+            closing: None,
+            fresh: false,
         });
         id
     }
@@ -1891,6 +2133,7 @@ impl Crowd {
         self.agents[slot].band = None;
         self.agents[slot].tries = 0;
         self.agents[slot].queued = false;
+        self.agents[slot].quit_closing();
         true
     }
 
@@ -1910,6 +2153,7 @@ impl Crowd {
         self.agents[slot].home = None;
         self.agents[slot].band = None;
         self.agents[slot].queued = false;
+        self.agents[slot].quit_closing();
         true
     }
 
@@ -1940,11 +2184,18 @@ impl Crowd {
     /// against it by others behind them can overlap it. Routes know nothing of
     /// it, so a game that wants routes to go round a unit that stands firm
     /// lays an [`Avoid`](crate::ObstacleKind::Avoid) area under it.
+    ///
+    /// A member of a group that the crowd is [closing
+    /// up](crate::crowd#closing-up) that is told to stand firm leaves the
+    /// closing up, and releasing it does not bring it back.
     pub fn set_firm(&mut self, id: AgentId, firm: bool) -> bool {
         let Some(slot) = self.slot(id) else {
             return false;
         };
         self.agents[slot].firm = firm;
+        if firm {
+            self.agents[slot].quit_closing();
+        }
         true
     }
 
@@ -2069,18 +2320,10 @@ impl Crowd {
         let level = height_of(mesh_of(layer), place);
         let gap = self.settings.follow.level_gap;
         self.agents.iter().any(|unit| {
-            let near = i64::from(radius) + i64::from(unit.spec.limits.radius);
-            if near <= 0 || !unit.stands_to_side(side) {
-                return false;
-            }
-            let apart = apart_from(unit.mover.exact(), place.point);
-            apart < (i128::from(near) * 1000).pow(2)
-                && !other_level(
-                    level,
-                    height_of(mesh_of(unit.spec.layer), unit.mover.at),
-                    gap,
-                    apart,
-                )
+            unit.stands_to_side(side)
+                && unit.is_on(place.point, level, radius, gap, |unit| {
+                    height_of(mesh_of(unit.spec.layer), unit.mover.at)
+                })
         })
     }
 
@@ -2107,6 +2350,7 @@ impl Crowd {
         agent.swaps = 0;
         agent.stopped = false;
         agent.rested = 0;
+        agent.quit_closing();
         true
     }
 
@@ -2205,7 +2449,11 @@ impl Crowd {
     /// group is dissolved, and when the group is gone a member that cannot
     /// get back to its spot, which a mate has closed in, may swap homes with
     /// a mate of its band that walks on its layer, so it may end on another
-    /// member's spot, of its own layer.
+    /// member's spot, of its own layer. With
+    /// [`close_up_every`](CrowdSettings::close_up_every) above 0 the crowd
+    /// pairs the members with the spots again once the group is done, and they
+    /// swap no homes while it does (see [Closing
+    /// up](crate::crowd#closing-up)).
     ///
     /// With [`spot_swap_after`](CrowdSettings::spot_swap_after) above 0 (it is
     /// 0, and off, by default), a member that is on its way and has got no
@@ -2392,6 +2640,7 @@ impl Crowd {
             agent.spot = Some(spot);
             agent.tries = 0;
             agent.queued = false;
+            agent.quit_closing();
         }
         let members: Vec<AgentId> = slots.iter().map(|&slot| self.agents[slot].id).collect();
         limit(&mut self.agents, &members);
@@ -2420,7 +2669,9 @@ impl Crowd {
     /// now, the one its route ends at. So a game reads it when it needs it,
     /// and does not keep it. Members swap homes (see [Going
     /// home](crate::crowd#going-home)) only when their group has arrived and
-    /// is gone, and then this is `None`.
+    /// is gone, and then this is `None`. So it is while the crowd [closes the
+    /// group up](crate::crowd#closing-up): the group is gone, and the spot a
+    /// member is paired with is its [`home`](Crowd::home).
     pub fn spot(&self, id: AgentId) -> Option<Location> {
         let agent = &self.agents[self.slot(id)?];
         agent.group.and(agent.spot)
@@ -2455,10 +2706,13 @@ impl Crowd {
     /// place it gave up trying to get back to; for a unit of a band, also the
     /// home of a mate that it swapped with (see [Going
     /// home](crate::crowd#going-home)), so after a group has arrived a
-    /// member's home can be another member's spot. `None` for a unit that has
-    /// been given a route, [`stop`](Crowd::stop)ped, or reported
-    /// [`Event::Stalled`] or [`Event::NeedsRoute`] since, or is not in the
-    /// crowd. See [`CrowdSettings::home_reach`].
+    /// member's home can be another member's spot; for a member of a group
+    /// that the crowd [closes up](crate::crowd#closing-up), the spot it was
+    /// paired with last, or, if there was none that it might take, the place
+    /// where it stood then. `None` for a unit that has been given a route,
+    /// [`stop`](Crowd::stop)ped, or reported [`Event::Stalled`] or
+    /// [`Event::NeedsRoute`] since, or is not in the crowd. See
+    /// [`CrowdSettings::home_reach`].
     ///
     /// A unit that [stands firm](crate::crowd#standing-firm) keeps its home,
     /// and does not go back to it until it is released. A unit whose home is
@@ -2575,6 +2829,7 @@ impl Crowd {
             settings,
             agents,
             groups,
+            closing,
             ticks,
             scratch,
             ..
@@ -2593,7 +2848,8 @@ impl Crowd {
 
         separate(settings, agents, scratch, meshes);
         update_routes(settings, agents, scratch, meshes, *ticks, events);
-        finish_groups(agents, groups, events);
+        finish_groups(settings, agents, groups, closing, *ticks, events);
+        close_up(settings, agents, meshes, scratch, closing, *ticks);
         *ticks += 1;
     }
 }
@@ -2660,7 +2916,8 @@ fn swap_homes(settings: &CrowdSettings, agents: &mut [Agent]) {
 
 /// Swaps the home of the unit in `slot`, which is going home and getting
 /// nowhere, with a mate's, if there is a mate that it should. Neither is in a
-/// group that is still walking, and neither has swapped the most it may. The
+/// group that is still walking or that the crowd is closing up, and neither
+/// has swapped the most it may. The
 /// mate is of the same band and walks on the same layer, is at rest and not
 /// going home, does not stand firm, has a home, and has not swapped this tick;
 /// the unit is nearer to the mate's home than to its own, and the two are,
@@ -2680,7 +2937,7 @@ fn swap_with_mate(settings: &CrowdSettings, agents: &mut [Agent], slot: usize) -
     let (Some(band), Some(own)) = (unit.band, unit.home) else {
         return false;
     };
-    if unit.swaps >= settings.home_swaps || unit.group.is_some() {
+    if unit.swaps >= settings.home_swaps || unit.group.is_some() || unit.closing.is_some() {
         return false;
     }
     let layer = unit.spec.layer;
@@ -2699,6 +2956,7 @@ fn swap_with_mate(settings: &CrowdSettings, agents: &mut [Agent], slot: usize) -
             || mate.swaps >= settings.home_swaps
             || mate.on_its_way()
             || mate.group.is_some()
+            || mate.closing.is_some()
             || mate.firm
         {
             continue;
@@ -2776,6 +3034,9 @@ fn snapshot(
         side: agent.side,
         rested: agent.rested,
         firm: agent.stands_firm(),
+        getting_nowhere: agent.follow.as_ref().is_some_and(|follow| {
+            follow.status() == Status::Moving && follow.idle() >= settings.home_quiet
+        }),
     }));
 }
 
@@ -2783,6 +3044,12 @@ fn snapshot(
 /// its way, or going home, or waiting to go, and each unit that waits counts
 /// a quiet tick if no unit that is on its way, and not going home, is within
 /// reach of it, and its home is not covered, and none otherwise.
+///
+/// For a member that a pairing of closing up has given a spot, and that has not
+/// set out for it (see `Agent::fresh`), a unit that is getting nowhere (see
+/// `Body::getting_nowhere`) is not counted: that unit and the member can each
+/// wait for the other to move, the one because the member is in its way, the
+/// other because the unit is on its way and near.
 ///
 /// The home of a unit that waits is *covered* if a unit is on it that stays
 /// there (see [`home_covered`]). A unit stays where it is if it does not itself
@@ -2845,9 +3112,10 @@ fn neighbours_and_quiet(settings: &CrowdSettings, agents: &mut [Agent], scratch:
         let here = bodies[i].at;
         // It does not set out for a home that it could not stop on.
         let mut busy = covered[i];
+        let fresh = agent.fresh;
         grid.around(i, |j| {
             let body = &bodies[j];
-            if j != i && body.active && !body.homing {
+            if j != i && body.active && !body.homing && !(fresh && body.getting_nowhere) {
                 let (dx, dy) = (body.at.0 - here.0, body.at.1 - here.1);
                 // Each is at most 2^26, so the squares are at most 2^52. A unit
                 // on another level is not traffic.
@@ -3773,8 +4041,17 @@ fn arrives_beside_by_all(
 }
 
 /// Step 8: a group whose members have all arrived says so, and ends. Groups
-/// are taken in ascending id order, so their events are too.
-fn finish_groups(agents: &mut [Agent], groups: &mut Vec<Group>, events: &mut Vec<Event>) {
+/// are taken in ascending id order, so their events are too. With
+/// `close_up_every` above 0 the crowd sets out to close up each that ends so,
+/// from this tick on (see [`close_up`]).
+fn finish_groups(
+    settings: &CrowdSettings,
+    agents: &mut [Agent],
+    groups: &mut Vec<Group>,
+    closing: &mut Vec<Closing>,
+    tick: u64,
+    events: &mut Vec<Event>,
+) {
     if groups.is_empty() {
         return;
     }
@@ -3794,6 +4071,9 @@ fn finish_groups(agents: &mut [Agent], groups: &mut Vec<Group>, events: &mut Vec
     }
     for group in groups.iter().filter(|group| group.waiting == 0) {
         events.push(Event::GroupArrived(group.id));
+        if settings.close_up_every > 0 {
+            closing.push(Closing::start(agents, group, tick, settings.close_up_times));
+        }
     }
     for agent in agents.iter_mut() {
         let Some(id) = agent.group else {
@@ -3807,6 +4087,243 @@ fn finish_groups(agents: &mut [Agent], groups: &mut Vec<Group>, events: &mut Vec
         }
     }
     groups.retain(|group| group.waiting > 0);
+}
+
+/// A group that is done and that the crowd is closing up: see [Closing
+/// up](crate::crowd#closing-up). The members that take part are those whose
+/// `Agent::closing` names it.
+#[derive(Clone, Debug)]
+struct Closing {
+    /// The id that the group had.
+    group: GroupId,
+    /// The tick of the next pairing.
+    next: u64,
+    /// How many pairings are to come after the next.
+    left: u32,
+    /// The spots that the members had when the group was done, each with the
+    /// layer of the member that had it, in the order of those members, which
+    /// is ascending id.
+    spots: Vec<(u16, Location)>,
+}
+
+impl Closing {
+    /// The closing up of `group`, which is done in this tick, with the first
+    /// pairing in it and up to `times` after. Its spots are those of the
+    /// members it has, and those of them that are not told to stand firm take
+    /// part.
+    fn start(agents: &mut [Agent], group: &Group, tick: u64, times: u32) -> Self {
+        let mut spots = Vec::with_capacity(group.members.len());
+        for agent in agents.iter_mut() {
+            if agent.group != Some(group.id) {
+                continue;
+            }
+            spots.extend(agent.spot.map(|spot| (agent.spec.layer, spot)));
+            if !agent.firm {
+                agent.closing = Some(group.id);
+            }
+        }
+        Self {
+            group: group.id,
+            next: tick,
+            left: times,
+            spots,
+        }
+    }
+}
+
+/// Step 9: each group that the crowd is closing up and whose next pairing is
+/// due is paired (see [`pair_group`]). One whose pairing leaves every member
+/// within `arrive_reach` of its home, or was its last, is done with: from then
+/// on its members are as those of any group that is done. Groups are taken in
+/// the order in which they were done.
+fn close_up(
+    settings: &CrowdSettings,
+    agents: &mut [Agent],
+    meshes: &[&NavMesh],
+    scratch: &mut Scratch,
+    closing: &mut Vec<Closing>,
+    tick: u64,
+) {
+    closing.retain_mut(|group| {
+        if tick < group.next {
+            return true;
+        }
+        let settled = pair_group(settings, agents, meshes, scratch, group);
+        if !settled && group.left > 0 {
+            group.left -= 1;
+            group.next += u64::from(settings.close_up_every);
+            return true;
+        }
+        for agent in agents.iter_mut() {
+            if agent.closing == Some(group.group) {
+                agent.closing = None;
+            }
+        }
+        false
+    });
+}
+
+/// The most that a pair costs in a pairing of closing up, which a pair a little
+/// over 231 m apart reaches (see [`pair_cost`]).
+const FARTHEST: i64 = (1 << 29) - 2;
+
+/// The cost of a pair that is not to be made: above every cost that is. All
+/// costs are then less than `2^29` apart, so [`least_total`] counts in 32 bits
+/// however far the members are from the spots.
+const NO_PAIR: i64 = (1 << 29) - 1;
+
+/// The most times that one layer of one pairing is solved, where members turn
+/// out not to see the spots that they are given (see [`pair_group`]).
+const MOST_LOOKS: u32 = 8;
+
+/// What it costs to pair a unit that is at `at`, in micrometres, with `spot`:
+/// the square of the distance on the plan in whole square centimetres, rounded
+/// down, and no more than [`FARTHEST`].
+fn pair_cost(at: (i64, i64), spot: Point) -> i64 {
+    let dx = (at.0 - i64::from(spot.x) * 1000).unsigned_abs();
+    let dy = (at.1 - i64::from(spot.y) * 1000).unsigned_abs();
+    // From 2^28 micrometres (268 m) on an axis the square alone is past the
+    // most. Below that the two squares and their sum fit 57 bits.
+    if dx >= 1 << 28 || dy >= 1 << 28 {
+        return FARTHEST;
+    }
+    (((dx * dx + dy * dy) / 100_000_000) as i64).min(FARTHEST)
+}
+
+/// One pairing of one group (see [Closing up](crate::crowd#closing-up)). The
+/// members that take part, a layer at a time, are paired with the spots of
+/// their layer, and each takes its pair for its home, or, where there is none
+/// that it may take, the place where it stands. Returns whether every one of
+/// them is then within `arrive_reach` of its home.
+///
+/// The pairs are those with the least total of [`pair_cost`], by
+/// [`least_total`], which takes the members in ascending id order and, among
+/// equal ways, the earlier spot of [`Closing::spots`] first. Left out are the
+/// spots that a unit which takes no part and [stands
+/// to](crate::crowd#sides) one of the members would be under, and the pairs in
+/// which the member does not see the spot.
+///
+/// Sight is not asked of every pair, which would be a walk for each member and
+/// each spot. The pairs are solved, the ones that are made are looked at, those
+/// that are not seen are barred, and the whole is solved again. Where every
+/// pair of an answer is seen, it is the least of all the answers that have no
+/// pair unseen. After [`MOST_LOOKS`] answers, a member whose pair is still
+/// unseen gets no spot.
+fn pair_group(
+    settings: &CrowdSettings,
+    agents: &mut [Agent],
+    meshes: &[&NavMesh],
+    scratch: &mut Scratch,
+    group: &Closing,
+) -> bool {
+    let Scratch {
+        paired,
+        open,
+        costs,
+        grid,
+        widest,
+        ..
+    } = scratch;
+    // The members that take part, a layer at a time, and in a layer in
+    // ascending id order, which is the order of their places in the list.
+    paired.clear();
+    paired.extend((0..agents.len()).filter(|&i| agents[i].closing == Some(group.group)));
+    paired.sort_unstable_by_key(|&i| (agents[i].spec.layer, i));
+
+    let gap = settings.follow.level_gap;
+    let arrive = settings.follow.arrive_reach;
+    let mut settled = true;
+    let mut first = 0;
+    while first < paired.len() {
+        let layer = agents[paired[first]].spec.layer;
+        let count = paired[first..]
+            .iter()
+            .take_while(|&&i| agents[i].spec.layer == layer)
+            .count();
+        let members = &paired[first..first + count];
+        first += count;
+        let mesh = meshes[usize::from(layer)];
+
+        // The spots that may be taken: those of the layer with no unit on
+        // them that takes no part and will not make room for one of the
+        // members (where the members are of more sides than one, no unit at
+        // rest), tested for the widest of the members.
+        let side = agents[members[0]].side;
+        let sides = members.iter().any(|&i| agents[i].side != side);
+        let radius = members
+            .iter()
+            .map(|&i| agents[i].spec.limits.radius)
+            .max()
+            .unwrap_or(0);
+        // A unit on a spot is within the two radii of it, and is in the grid of
+        // step 6 where it was before its push: one cell is room for that, as
+        // for [`arrives_beside`].
+        let margin = (i64::from(radius) + *widest) * 1000 + grid.side;
+        open.clear();
+        open.extend(
+            group
+                .spots
+                .iter()
+                .filter(|&&(of, _)| of == layer)
+                .map(|&(_, spot)| spot)
+                .filter(|&spot| {
+                    let level = height_of(mesh, spot);
+                    let x = i64::from(spot.point.x) * 1000;
+                    let y = i64::from(spot.point.y) * 1000;
+                    let mut covered = false;
+                    grid.within((x - margin, y - margin), (x + margin, y + margin), |j| {
+                        let unit = &agents[j];
+                        covered = covered
+                            || (unit.closing != Some(group.group)
+                                && (unit.stands_to_side(side)
+                                    || (sides && !unit.on_its_way() && !unit.homing))
+                                && unit.is_on(spot.point, level, radius, gap, |unit| {
+                                    height_of(meshes[usize::from(unit.spec.layer)], unit.mover.at)
+                                }));
+                    });
+                    !covered
+                }),
+        );
+
+        // A row for each member and a column for each spot, and, where there
+        // are fewer spots than members, columns that stand for none.
+        let (n, m) = (members.len(), members.len().max(open.len()));
+        costs.clear();
+        costs.resize(n * m, NO_PAIR);
+        for (row, &i) in costs.chunks_exact_mut(m).zip(members) {
+            let at = agents[i].mover.exact();
+            for (cost, spot) in row.iter_mut().zip(open.iter()) {
+                *cost = pair_cost(at, spot.point);
+            }
+        }
+        let mut looks = 1;
+        let spot_of = loop {
+            let spot_of = least_total(n, m, costs);
+            let mut unseen = false;
+            for ((row, &i), &k) in costs.chunks_exact_mut(m).zip(members).zip(&spot_of) {
+                if row[k] < NO_PAIR && !agents[i].may_take(mesh, open[k], arrive, gap) {
+                    row[k] = NO_PAIR;
+                    unseen = true;
+                }
+            }
+            if !unseen || looks == MOST_LOOKS {
+                break spot_of;
+            }
+            looks += 1;
+        };
+
+        for ((row, &i), &k) in costs.chunks_exact(m).zip(members).zip(&spot_of) {
+            let agent = &mut agents[i];
+            let home = agent.take_pair(mesh, (row[k] < NO_PAIR).then(|| open[k]));
+            let level = agent.home_height(mesh).map(|height| (height, gap));
+            let apart = apart_from(agent.mover.exact(), home);
+            settled &= at_home(mesh, agent.mover.at, apart, arrive, level);
+        }
+    }
+    paired.clear();
+    open.clear();
+    costs.clear();
+    settled
 }
 
 /// Gives every one of `members`, which are in the crowd, the top speed of
@@ -3838,7 +4355,7 @@ mod tests {
     use super::*;
     use crate::generate::{Layer, Terrain};
 
-    const CENTRE: Point = Point::new(20_000, 10_000);
+    pub(super) const CENTRE: Point = Point::new(20_000, 10_000);
 
     fn p(x: Coord, y: Coord) -> Point {
         Point::new(x, y)
@@ -3847,7 +4364,7 @@ mod tests {
     /// The spots of a square lattice, `2n + 1` across, 1100 mm apart (100 mm
     /// between two units of 1 m): the centre first, then the others row by
     /// row.
-    fn lattice(n: Coord) -> Vec<Point> {
+    pub(super) fn lattice(n: Coord) -> Vec<Point> {
         let mut spots = vec![CENTRE];
         for dy in -n..=n {
             for dx in -n..=n {
@@ -5451,6 +5968,7 @@ mod tests {
             side: 0,
             rested: 0,
             firm: false,
+            getting_nowhere: false,
         }
     }
 
@@ -6885,6 +7403,753 @@ mod retry_tests {
         assert_eq!(said(&mut crowd, &mesh, 1), []);
         assert_eq!(agent(&crowd, member).tries, 1);
         assert_eq!(said(&mut crowd, &mesh, 6), [(18, Event::Stalled(member))]);
+    }
+}
+
+#[cfg(test)]
+mod closing_tests {
+    //! [Closing up](crate::crowd#closing-up), one clause at a time. A group is
+    //! done at once: its members are put where a test wants them and told that
+    //! they have arrived, which leaves them as an arrival does, at rest with
+    //! their spots for homes. The units are 1 m across unless a test says
+    //! otherwise, on open ground 40 m by 20 m.
+
+    use super::tests::{CENTRE, lattice};
+    use super::*;
+    use crate::ObstacleKind;
+
+    fn p(x: Coord, y: Coord) -> Point {
+        Point::new(x, y)
+    }
+
+    fn open() -> NavMesh {
+        let corners = [p(0, 0), p(40_000, 0), p(40_000, 20_000), p(0, 20_000)];
+        NavMesh::from_polygons(&corners, &[vec![0, 1, 2, 3]]).unwrap()
+    }
+
+    fn settings(every: u32, times: u32) -> CrowdSettings {
+        CrowdSettings {
+            close_up_every: every,
+            close_up_times: times,
+            ..CrowdSettings::default()
+        }
+    }
+
+    /// A unit of `radius` on layer `layer` at `at`, with a top speed of `top`
+    /// millimetres a second. One of 0 stays where it is put.
+    fn unit_of(
+        crowd: &mut Crowd,
+        mesh: &NavMesh,
+        at: Point,
+        radius: Coord,
+        layer: u16,
+        top: u32,
+    ) -> AgentId {
+        let spec = AgentSpec {
+            layer,
+            limits: crate::Kinematics::per_second(radius, top, 5_000, 10_000, 6_000, 20),
+            weight: 1,
+        };
+        crowd.add(spec, mesh.nearest(at, 0).unwrap(), Angle::ZERO)
+    }
+
+    /// Units 1 m across on layer 0 at `at`, that walk.
+    fn walkers(crowd: &mut Crowd, mesh: &NavMesh, at: &[Point]) -> Vec<AgentId> {
+        at.iter()
+            .map(|&at| unit_of(crowd, mesh, at, 500, 0, 5_000))
+            .collect()
+    }
+
+    /// Units 1 m across on layer 0 at `at`, that cannot move.
+    fn standers(crowd: &mut Crowd, mesh: &NavMesh, at: &[Point]) -> Vec<AgentId> {
+        at.iter()
+            .map(|&at| unit_of(crowd, mesh, at, 500, 0, 0))
+            .collect()
+    }
+
+    /// Sends `members` as a group to `spots` and, without their having walked,
+    /// says of each that it has arrived, and where an arrival would put its
+    /// home.
+    fn sent_and_arrived(
+        crowd: &mut Crowd,
+        mesh: &NavMesh,
+        members: &[AgentId],
+        spots: &[Point],
+    ) -> GroupId {
+        let places: Vec<Location> = spots
+            .iter()
+            .map(|&spot| mesh.nearest(spot, 0).unwrap())
+            .collect();
+        let from = crowd.agent(members[0]).unwrap().at;
+        let route = mesh.find_path_between(from, places[0]).unwrap();
+        let group = crowd
+            .move_group(&[mesh, mesh], members, route, &places)
+            .unwrap();
+        for (&id, spot) in members.iter().zip(&places) {
+            let slot = crowd.slot(id).unwrap();
+            let agent = &mut crowd.agents[slot];
+            agent.follow.as_mut().unwrap().arrive_here();
+            agent.home = Some(spot.point);
+            agent.home_ground = HomeGround::Of(spot.poly);
+        }
+        group
+    }
+
+    /// Runs one tick, and gives what was said.
+    fn tick(crowd: &mut Crowd, mesh: &NavMesh) -> Vec<Event> {
+        let mut events = Vec::new();
+        crowd.tick(&[mesh, mesh], &mut events);
+        events
+    }
+
+    fn run(crowd: &mut Crowd, mesh: &NavMesh, ticks: u32) {
+        for _ in 0..ticks {
+            tick(crowd, mesh);
+        }
+    }
+
+    /// [`sent_and_arrived`], and the tick in which the group is done.
+    fn done(crowd: &mut Crowd, mesh: &NavMesh, members: &[AgentId], spots: &[Point]) -> GroupId {
+        let group = sent_and_arrived(crowd, mesh, members, spots);
+        assert_eq!(tick(crowd, mesh), [Event::GroupArrived(group)]);
+        group
+    }
+
+    fn agent(crowd: &Crowd, id: AgentId) -> &Agent {
+        &crowd.agents[crowd.slot(id).unwrap()]
+    }
+
+    fn homes(crowd: &Crowd, ids: &[AgentId]) -> Vec<Point> {
+        ids.iter().map(|&id| crowd.home(id).unwrap()).collect()
+    }
+
+    fn place_of(crowd: &Crowd, id: AgentId) -> Point {
+        crowd.agent(id).unwrap().at.point
+    }
+
+    /// Moves a unit as a push would: its home and all else stay. `Crowd::place`
+    /// would take it out of the closing up.
+    fn put(crowd: &mut Crowd, mesh: &NavMesh, id: AgentId, at: Point) {
+        let slot = crowd.slot(id).unwrap();
+        crowd.agents[slot].mover.place(mesh.nearest(at, 0).unwrap());
+        crowd.agents[slot].walls_valid = false;
+    }
+
+    /// Three spots in a row, 2 m apart.
+    const ROW: [Point; 3] = [
+        Point::new(10_000, 5_000),
+        Point::new(12_000, 5_000),
+        Point::new(14_000, 5_000),
+    ];
+
+    /// Three units each 1.5 m above its own spot of [`ROW`].
+    const ABOVE: [Point; 3] = [
+        Point::new(10_000, 6_500),
+        Point::new(12_000, 6_500),
+        Point::new(14_000, 6_500),
+    ];
+
+    #[test]
+    fn it_is_off_by_default_and_a_done_group_is_left_as_it_is() {
+        let default = CrowdSettings::default();
+        assert_eq!((default.close_up_every, default.close_up_times), (0, 0));
+        assert_eq!(CrowdSettings::for_radius(3_500).close_up_every, 0);
+        let groups = CrowdSettings::for_groups(3_500);
+        assert_eq!((groups.close_up_every, groups.close_up_times), (0, 0));
+
+        // Times alone do nothing.
+        let mesh = open();
+        let mut crowd = Crowd::new(settings(0, 24));
+        let units = walkers(&mut crowd, &mesh, &ABOVE);
+        let spots = [ROW[2], ROW[0], ROW[1]];
+        done(&mut crowd, &mesh, &units, &spots);
+        assert!(crowd.closing.is_empty());
+        for &id in &units {
+            assert_eq!(agent(&crowd, id).closing, None);
+            assert!(!agent(&crowd, id).fresh);
+        }
+        assert_eq!(homes(&crowd, &units), spots);
+    }
+
+    #[test]
+    fn a_done_group_is_paired_by_the_least_total_of_squares_in_that_tick() {
+        let mesh = open();
+        // Each unit 2 m short of the next spot. By lengths, one unit that goes
+        // 6 m and two that stay walk as far in all as three that go 2 m. By
+        // squares the three short steps are the less: 12 against 36.
+        let at = [p(8_000, 5_000), p(10_000, 5_000), p(12_000, 5_000)];
+        let mut crowd = Crowd::new(settings(100, 24));
+        let units = walkers(&mut crowd, &mesh, &at);
+        // The spots as they were shared out say the opposite.
+        done(&mut crowd, &mesh, &units, &[ROW[2], ROW[0], ROW[1]]);
+        assert_eq!(homes(&crowd, &units), ROW);
+        for &id in &units {
+            // The group is gone, so there is no spot to read.
+            assert_eq!(crowd.group_of(id), None);
+            assert_eq!(crowd.spot(id), None);
+            assert!(agent(&crowd, id).fresh);
+        }
+        assert_eq!(crowd.closing.len(), 1);
+        assert_eq!(crowd.closing[0].spots.len(), 3);
+    }
+
+    #[test]
+    fn a_tie_goes_by_the_order_of_the_members_and_of_the_spots() {
+        let mesh = open();
+        // Two units, each as far from one spot as from the other.
+        let at = [p(10_000, 4_000), p(10_000, 6_000)];
+        let (west, east) = (p(9_000, 5_000), p(11_000, 5_000));
+        for spots in [[west, east], [east, west]] {
+            let mut crowd = Crowd::new(settings(100, 24));
+            let units = walkers(&mut crowd, &mesh, &at);
+            done(&mut crowd, &mesh, &units, &spots);
+            // The first of the members takes the first of the spots, which is
+            // the one it had.
+            assert_eq!(homes(&crowd, &units), spots);
+        }
+    }
+
+    #[test]
+    fn the_same_units_added_in_another_order_are_paired_alike() {
+        let mesh = open();
+        let at = [p(8_000, 5_300), p(10_100, 6_000), p(12_200, 5_200)];
+        let mut found = Vec::new();
+        for order in [[0, 1, 2], [2, 0, 1], [1, 2, 0]] {
+            let mut crowd = Crowd::new(settings(100, 24));
+            let places: Vec<Point> = order.iter().map(|&k| at[k]).collect();
+            let units = walkers(&mut crowd, &mesh, &places);
+            let spots: Vec<Point> = order.iter().map(|&k| ROW[2 - k]).collect();
+            done(&mut crowd, &mesh, &units, &spots);
+            let mut pairs: Vec<(usize, Point)> =
+                order.into_iter().zip(homes(&crowd, &units)).collect();
+            pairs.sort_by_key(|&(k, _)| k);
+            found.push(pairs);
+        }
+        assert_eq!(found[0], [(0, ROW[0]), (1, ROW[1]), (2, ROW[2])]);
+        assert_eq!(found[1], found[0]);
+        assert_eq!(found[2], found[0]);
+    }
+
+    #[test]
+    fn a_member_sets_out_past_a_unit_that_gets_nowhere() {
+        let mesh = open();
+        let spot = p(10_000, 5_000);
+        // With closing up off the member is a unit that was pushed off its
+        // home, and waits as such a unit does.
+        for (every, sets_out) in [(0, None), (100, Some(42))] {
+            let mut made = settings(every, 24);
+            made.follow.stall_ticks = 1_000;
+            let mut crowd = Crowd::new(made);
+            let member = walkers(&mut crowd, &mesh, &[p(10_000, 6_500)])[0];
+            // 2 m from it, a unit that cannot move and is on its way: it gets
+            // no nearer, and reports only after `stall_ticks`.
+            let other = standers(&mut crowd, &mesh, &[p(12_000, 6_500)])[0];
+            let from = crowd.agent(other).unwrap().at;
+            let route = mesh.find_path_between(from, mesh.nearest(p(30_000, 6_500), 0).unwrap());
+            crowd.set_route(other, Follow::new(route.unwrap()));
+            done(&mut crowd, &mesh, &[member], &[spot]);
+            // Under way for `home_quiet` ticks and no nearer, it is not traffic
+            // any more, and the member counts its `home_quiet` quiet ticks.
+            let mut first = None;
+            while first.is_none() && crowd.tick_count() < 200 {
+                tick(&mut crowd, &mesh);
+                first = agent(&crowd, member).homing.then(|| crowd.tick_count());
+            }
+            assert_eq!(first, sets_out, "every {every}");
+            assert_eq!(crowd.agent(other).unwrap().status, Some(Status::Moving));
+        }
+    }
+
+    #[test]
+    fn a_member_sets_out_once_from_further_than_arrive_reach() {
+        let mesh = open();
+        let spot = p(10_000, 5_000);
+        // 200 mm off: further than `arrive_reach`, 100, and not so far as
+        // `home_reach`, 300.
+        let off = p(10_200, 5_000);
+        let mut crowd = Crowd::new(settings(100, 3));
+        let units = walkers(&mut crowd, &mesh, &[off]);
+        done(&mut crowd, &mesh, &units, &[spot]);
+        // It waits to be quiet, as any unit that goes home, and goes.
+        while !agent(&crowd, units[0]).homing {
+            assert!(agent(&crowd, units[0]).fresh);
+            tick(&mut crowd, &mesh);
+        }
+        // Having set out, it is as any unit that goes home.
+        assert!(!agent(&crowd, units[0]).fresh);
+        while crowd.tick_count() < 61 {
+            tick(&mut crowd, &mesh);
+        }
+        assert!(crate::geom::dist(place_of(&crowd, units[0]), spot) <= 100);
+        // Pushed back to where it was, it stays there: it has set out once.
+        put(&mut crowd, &mesh, units[0], off);
+        for _ in 61..100 {
+            tick(&mut crowd, &mesh);
+            assert!(!agent(&crowd, units[0]).homing);
+            assert_eq!(place_of(&crowd, units[0]), off);
+        }
+        // The next pairing, 100 ticks after the group was done, gives it the
+        // spot again.
+        assert_eq!(crowd.tick_count(), 100);
+        assert!(!agent(&crowd, units[0]).fresh);
+        tick(&mut crowd, &mesh);
+        assert!(agent(&crowd, units[0]).fresh);
+        run(&mut crowd, &mesh, 60);
+        assert!(!agent(&crowd, units[0]).fresh);
+        assert!(crate::geom::dist(place_of(&crowd, units[0]), spot) <= 100);
+    }
+
+    #[test]
+    fn a_group_that_is_done_with_every_member_on_a_spot_is_closed_up_at_once() {
+        let mesh = open();
+        let mut crowd = Crowd::new(settings(100, 24));
+        let at = [p(10_000, 5_000), p(12_000, 5_050), p(14_000, 4_950)];
+        let units = walkers(&mut crowd, &mesh, &at);
+        done(&mut crowd, &mesh, &units, &ROW);
+        assert!(crowd.closing.is_empty());
+        for &id in &units {
+            assert_eq!(agent(&crowd, id).closing, None);
+        }
+        assert_eq!(homes(&crowd, &units), ROW);
+    }
+
+    #[test]
+    fn closing_up_ends_after_the_most_pairings_and_then_nothing_more_is_done() {
+        let mesh = open();
+        let base = settings(100, 2);
+        let mut crowd = Crowd::new(CrowdSettings {
+            home_patience: 30,
+            ..base
+        });
+        let at = p(10_000, 6_500);
+        let units = standers(&mut crowd, &mesh, &[at]);
+        done(&mut crowd, &mesh, &units, &[ROW[0]]);
+        // Pairings at ticks 0, 100 and 200. In between the unit, which cannot
+        // move, sets out, gives up after its patience and takes the place it
+        // is at, and the next pairing gives it the spot again.
+        for pairing in 0..3 {
+            assert_eq!(crowd.home(units[0]), Some(ROW[0]), "pairing {pairing}");
+            assert_eq!(crowd.closing.len(), usize::from(pairing < 2));
+            run(&mut crowd, &mesh, 60);
+            assert_eq!(crowd.home(units[0]), Some(at), "pairing {pairing}");
+            run(&mut crowd, &mesh, 40);
+        }
+        // No pairing at tick 300, nor later.
+        run(&mut crowd, &mesh, 300);
+        assert_eq!(crowd.home(units[0]), Some(at));
+        assert_eq!(agent(&crowd, units[0]).closing, None);
+        assert!(crowd.closing.is_empty());
+    }
+
+    #[test]
+    fn with_no_times_there_is_one_pairing() {
+        let mesh = open();
+        let mut crowd = Crowd::new(settings(100, 0));
+        let units = standers(&mut crowd, &mesh, &ABOVE);
+        done(&mut crowd, &mesh, &units, &[ROW[2], ROW[0], ROW[1]]);
+        assert_eq!(homes(&crowd, &units), ROW);
+        assert!(crowd.closing.is_empty());
+        // The members set out from further than `arrive_reach` all the same.
+        assert!(agent(&crowd, units[0]).fresh);
+    }
+
+    /// The lattice of 3 across as a group done at once, with unit 0 (whose
+    /// spot is the centre) standing 3.3 m below it, and units that cannot
+    /// move, so that each stays where it is put and gets no nearer any home.
+    fn stuck(times: u32) -> (NavMesh, Crowd, Vec<AgentId>) {
+        let mesh = open();
+        let mut crowd = Crowd::new(settings(500, times));
+        let spots = lattice(1);
+        let mut at = spots.clone();
+        at[0] = p(CENTRE.x, CENTRE.y - 3_300);
+        let units = standers(&mut crowd, &mesh, &at);
+        done(&mut crowd, &mesh, &units, &spots);
+        (mesh, crowd, units)
+    }
+
+    #[test]
+    fn members_that_are_closed_up_swap_no_homes() {
+        let below = p(CENTRE.x, CENTRE.y - 1_100);
+        let above = lattice(1)
+            .iter()
+            .position(|&spot| spot == p(CENTRE.x, CENTRE.y + 1_100))
+            .unwrap();
+        // All the members closed up; then unit 0 taken out of the closing up,
+        // and then the mate that it would swap with. `place` takes a unit out
+        // and leaves it in its band.
+        for (times, placed) in [(0, None), (1, None), (1, Some(0)), (1, Some(above))] {
+            let (mesh, mut crowd, units) = stuck(times);
+            // The pairing has given unit 0 the spot below the centre.
+            assert_eq!(crowd.home(units[0]), Some(below));
+            if let Some(k) = placed {
+                let at = crowd.agent(units[k]).unwrap().at;
+                crowd.place(units[k], at);
+            }
+            // Unit 0 is put beyond the far side of the block, where mates that
+            // are at rest have homes much nearer to it than its own.
+            put(&mut crowd, &mesh, units[0], p(CENTRE.x, CENTRE.y + 3_300));
+            let home = crowd.home(units[0]);
+            // It waits 20 ticks, sets out, and asks after 20 more.
+            run(&mut crowd, &mesh, 60);
+            // With no more pairings the group is closed up in the tick it was
+            // done, and then its members swap as before.
+            let swapped = crowd.home(units[0]) != home;
+            assert_eq!(swapped, times == 0, "{times} times, {placed:?} placed");
+            assert_eq!(crowd.closing.len(), times as usize);
+        }
+    }
+
+    #[test]
+    fn a_spot_under_a_unit_that_stands_and_takes_no_part_is_left_out() {
+        let mesh = open();
+        // Two members, each 2 m above its own spot.
+        let at = [p(10_000, 7_000), p(12_000, 7_000)];
+        let spots = [ROW[0], ROW[1]];
+        for (side, firm, covers) in [
+            (1, false, true),  // another side, at rest
+            (1, true, true),   // another side, firm
+            (0, true, true),   // their side, firm
+            (0, false, false), // their side, at rest: it gives way
+        ] {
+            let mut crowd = Crowd::new(settings(100, 24));
+            let units = standers(&mut crowd, &mesh, &at);
+            let other = standers(&mut crowd, &mesh, &[spots[0]])[0];
+            crowd.set_side(other, side);
+            crowd.set_firm(other, firm);
+            done(&mut crowd, &mesh, &units, &spots);
+            let expected = if covers {
+                // The spot left goes to the unit nearer it, and the other has
+                // none: it keeps the place where it stands.
+                [at[0], spots[1]]
+            } else {
+                spots
+            };
+            assert_eq!(homes(&crowd, &units), expected, "side {side}, firm {firm}");
+            assert_eq!(agent(&crowd, units[0]).fresh, !covers);
+            assert!(agent(&crowd, units[1]).fresh);
+        }
+    }
+
+    #[test]
+    fn a_spot_is_covered_by_a_unit_nearer_to_it_than_the_two_radii() {
+        let mesh = open();
+        for (dx, dy, covers) in [
+            (999, 0, true),
+            (-999, 0, true),
+            (0, 999, true),
+            (0, -999, true),
+            (700, 700, true),
+            (1_000, 0, false),
+            (-710, -710, false),
+        ] {
+            let mut crowd = Crowd::new(settings(100, 24));
+            let units = standers(&mut crowd, &mesh, &[p(10_000, 9_000)]);
+            let other = standers(&mut crowd, &mesh, &[p(10_000 + dx, 5_000 + dy)])[0];
+            crowd.set_firm(other, true);
+            done(&mut crowd, &mesh, &units, &[ROW[0]]);
+            let home = crowd.home(units[0]).unwrap();
+            assert_eq!(home == ROW[0], !covers, "{dx}, {dy}");
+        }
+    }
+
+    #[test]
+    fn with_members_of_two_sides_any_unit_at_rest_that_is_not_one_covers_a_spot() {
+        let mesh = open();
+        // The two members stand 300 mm above each other's spots, and do not
+        // count as covering them.
+        let at = [p(12_000, 5_300), p(10_000, 5_300)];
+        let spots = [ROW[0], ROW[1]];
+        for other in [None, Some(0)] {
+            let mut crowd = Crowd::new(settings(100, 24));
+            let units = standers(&mut crowd, &mesh, &at);
+            crowd.set_side(units[1], 1);
+            if let Some(side) = other {
+                // A unit at rest of the first member's side, on the second
+                // spot: it will not make room for the second member.
+                let id = standers(&mut crowd, &mesh, &[p(12_000, 4_200)])[0];
+                crowd.set_side(id, side);
+            }
+            done(&mut crowd, &mesh, &units, &spots);
+            let expected = if other.is_some() {
+                [at[0], spots[0]]
+            } else {
+                [spots[1], spots[0]]
+            };
+            assert_eq!(homes(&crowd, &units), expected, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_spot_is_covered_for_the_widest_of_the_members() {
+        let mesh = open();
+        // A firm unit 1.2 m from the first spot: a unit of 0.5 m radius fits
+        // beside it, one of 1 m does not.
+        for (radius, covers) in [(500, false), (1_000, true)] {
+            let mut crowd = Crowd::new(settings(100, 24));
+            let first = unit_of(&mut crowd, &mesh, p(10_000, 9_000), 500, 0, 0);
+            let second = unit_of(&mut crowd, &mesh, p(14_000, 9_000), radius, 0, 0);
+            let other = standers(&mut crowd, &mesh, &[p(8_800, 5_000)])[0];
+            crowd.set_firm(other, true);
+            done(&mut crowd, &mesh, &[first, second], &[ROW[0], ROW[2]]);
+            let home = crowd.home(first).unwrap();
+            assert_eq!(home == ROW[0], !covers, "radius {radius}: {home:?}");
+        }
+    }
+
+    #[test]
+    fn a_firm_member_takes_no_part_and_a_spot_it_is_on_is_left_out() {
+        let mesh = open();
+        let mut crowd = Crowd::new(settings(100, 24));
+        // The first member stands on the second's spot, the others above
+        // theirs.
+        let at = [p(12_000, 5_000), ABOVE[1], ABOVE[2]];
+        let units = standers(&mut crowd, &mesh, &at);
+        crowd.set_firm(units[0], true);
+        done(&mut crowd, &mesh, &units, &ROW);
+        // It keeps the home it had. Its own spot, which it is not on, is free:
+        // the second member takes it, and its own is under the first.
+        assert_eq!(agent(&crowd, units[0]).closing, None);
+        assert_eq!(homes(&crowd, &units), [ROW[0], ROW[0], ROW[2]]);
+    }
+
+    /// Open ground with a wall across it from y 6 m to 6.2 m, open at its
+    /// ends.
+    fn walled() -> NavMesh {
+        let mut mesh = open();
+        let wall = [
+            p(5_000, 6_000),
+            p(30_000, 6_000),
+            p(30_000, 6_200),
+            p(5_000, 6_200),
+        ];
+        mesh.add_obstacle(&wall, ObstacleKind::Blocked).unwrap();
+        mesh
+    }
+
+    #[test]
+    fn a_member_is_given_only_a_spot_that_it_sees() {
+        let mesh = walled();
+        let mut crowd = Crowd::new(settings(100, 24));
+        // Both spots are below the wall. One member is below it too and one
+        // above, nearer to the spots, which it does not see.
+        let at = [p(10_000, 1_000), p(11_000, 7_000)];
+        let units = standers(&mut crowd, &mesh, &at);
+        let spots = [p(10_000, 5_000), p(12_000, 5_000)];
+        done(&mut crowd, &mesh, &units, &spots);
+        assert_eq!(homes(&crowd, &units), [spots[0], at[1]]);
+        assert!(!agent(&crowd, units[1]).fresh);
+        // With a spot on its side of the wall, it is given that one.
+        let mut crowd = Crowd::new(settings(100, 24));
+        let at = [p(10_000, 1_000), p(11_000, 7_000)];
+        let units = standers(&mut crowd, &mesh, &at);
+        let spots = [p(20_000, 9_000), p(11_000, 5_000)];
+        done(&mut crowd, &mesh, &units, &spots);
+        assert_eq!(homes(&crowd, &units), [spots[1], spots[0]]);
+    }
+
+    #[test]
+    fn a_member_within_arrive_reach_of_a_spot_needs_no_sight_of_it() {
+        // A wall 20 mm thick, and a spot 80 mm from the unit beyond it.
+        let mut mesh = open();
+        let wall = [
+            p(10_030, 4_000),
+            p(10_050, 4_000),
+            p(10_050, 6_000),
+            p(10_030, 6_000),
+        ];
+        mesh.add_obstacle(&wall, ObstacleKind::Blocked).unwrap();
+        let spot = p(10_080, 5_000);
+        for (x, taken) in [(10_000, true), (9_900, false)] {
+            let mut crowd = Crowd::new(settings(100, 24));
+            let at = p(x, 5_000);
+            let units = standers(&mut crowd, &mesh, &[at]);
+            let from = crowd.agent(units[0]).unwrap().at;
+            assert!(mesh.line_of_sight(from, spot).is_none());
+            done(&mut crowd, &mesh, &units, &[spot]);
+            let home = if taken { spot } else { at };
+            assert_eq!(homes(&crowd, &units), [home]);
+        }
+    }
+
+    #[test]
+    fn a_spot_is_seen_and_covered_on_its_own_level_only() {
+        // A platform 6 m over a plaza (see `crate::motion::tests`): polygon 3
+        // is the plaza under it, and polygon 5 the deck.
+        let mesh = crate::motion::tests::platform(true);
+        let on = |poly, x, y| Location {
+            poly: PolyId(poly),
+            point: Point::new(x, y),
+        };
+        let spot = on(5, 30_000, 10_000);
+        for (member, stander, given) in [
+            // 50 mm from the spot on the plan and 6 m under it: it is not at
+            // the spot, and sees no way up to it.
+            (on(3, 30_050, 10_000), None, false),
+            // On the deck.
+            (on(5, 26_000, 10_000), None, true),
+            // A firm unit under the spot does not cover it, and one on it
+            // does.
+            (on(5, 26_000, 10_000), Some(on(3, 30_000, 10_000)), true),
+            (on(5, 26_000, 10_000), Some(on(5, 30_000, 10_000)), false),
+        ] {
+            let mut crowd = Crowd::new(settings(100, 24));
+            let spec = AgentSpec {
+                layer: 0,
+                limits: crate::Kinematics::per_second(500, 0, 5_000, 10_000, 6_000, 20),
+                weight: 1,
+            };
+            let id = crowd.add(spec, member, Angle::ZERO);
+            if let Some(at) = stander {
+                let other = crowd.add(spec, at, Angle::ZERO);
+                crowd.set_firm(other, true);
+            }
+            let route = mesh.find_path_between(member, spot).unwrap();
+            crowd.move_group(&[&mesh], &[id], route, &[spot]).unwrap();
+            let slot = crowd.slot(id).unwrap();
+            let agent = &mut crowd.agents[slot];
+            agent.follow.as_mut().unwrap().arrive_here();
+            agent.home = Some(spot.point);
+            agent.home_ground = HomeGround::Of(spot.poly);
+            tick(&mut crowd, &mesh);
+            let home = if given { spot.point } else { member.point };
+            assert_eq!(crowd.home(id), Some(home), "{member:?}, {stander:?}");
+        }
+    }
+
+    #[test]
+    fn each_layer_is_paired_with_its_own_spots() {
+        let mesh = open();
+        let mut crowd = Crowd::new(settings(100, 24));
+        // Each of the two stands on the spot of the other.
+        let (a, b) = (p(10_000, 5_000), p(20_000, 5_000));
+        let first = unit_of(&mut crowd, &mesh, a, 500, 0, 0);
+        let second = unit_of(&mut crowd, &mesh, b, 500, 1, 0);
+        done(&mut crowd, &mesh, &[first, second], &[b, a]);
+        assert_eq!(homes(&crowd, &[first, second]), [b, a]);
+    }
+
+    #[test]
+    fn a_member_that_the_game_takes_leaves_the_closing_up_and_frees_its_spot() {
+        let mesh = open();
+        type Take = fn(&mut Crowd, &NavMesh, AgentId);
+        let takes: [(&str, Take); 6] = [
+            ("set_route", |crowd, mesh, id| {
+                let from = crowd.agent(id).unwrap().at;
+                let to = mesh.nearest(p(30_000, 15_000), 0).unwrap();
+                let path = mesh.find_path_between(from, to).unwrap();
+                assert!(crowd.set_route(id, Follow::new(path)));
+            }),
+            ("move_group", |crowd, mesh, id| {
+                let from = crowd.agent(id).unwrap().at;
+                let to = mesh.nearest(p(30_000, 15_000), 0).unwrap();
+                let path = mesh.find_path_between(from, to).unwrap();
+                assert!(crowd.move_group(&[mesh], &[id], path, &[to]).is_some());
+            }),
+            ("stop", |crowd, _, id| assert!(crowd.stop(id))),
+            ("place", |crowd, _, id| {
+                let at = crowd.agent(id).unwrap().at;
+                assert!(crowd.place(id, at));
+            }),
+            ("remove", |crowd, _, id| assert!(crowd.remove(id))),
+            ("set_firm", |crowd, _, id| {
+                assert!(crowd.set_firm(id, true));
+            }),
+        ];
+        for (call, take) in takes {
+            let mut crowd = Crowd::new(settings(100, 24));
+            let units = standers(&mut crowd, &mesh, &ABOVE);
+            done(&mut crowd, &mesh, &units, &ROW);
+            let (taken, stayers) = (units[0], &units[1..]);
+            let before = |crowd: &Crowd| {
+                stayers
+                    .iter()
+                    .map(|&id| (crowd.home(id), place_of(crowd, id)))
+                    .collect::<Vec<_>>()
+            };
+            let kept = before(&crowd);
+            take(&mut crowd, &mesh, taken);
+            if call != "remove" {
+                assert_eq!(agent(&crowd, taken).closing, None, "{call}");
+                assert!(!agent(&crowd, taken).fresh, "{call}");
+            }
+            // The call moves no stayer, and no stayer's home.
+            assert_eq!(before(&crowd), kept, "{call}");
+            assert_eq!(crowd.closing.len(), 1, "{call}");
+            run(&mut crowd, &mesh, 40);
+            assert_eq!(before(&crowd), kept, "{call}");
+            // The second member comes to stand by the spot that the first had,
+            // and the next pairing gives it that spot.
+            put(&mut crowd, &mesh, stayers[0], p(10_000, 5_200));
+            run(&mut crowd, &mesh, 60);
+            assert_eq!(crowd.home(stayers[0]), Some(ROW[0]), "{call}");
+            if call == "set_firm" {
+                // Releasing it does not bring it back.
+                crowd.set_firm(taken, false);
+                run(&mut crowd, &mesh, 100);
+                assert_eq!(agent(&crowd, taken).closing, None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_group_that_is_not_done_or_is_disbanded_is_not_closed_up() {
+        let mesh = open();
+        // The third member is on its way and cannot move.
+        let waiting = |crowd: &mut Crowd| {
+            let units = standers(crowd, &mesh, &ABOVE);
+            let group = sent_and_arrived(crowd, &mesh, &units, &ROW);
+            let from = crowd.agent(units[2]).unwrap().at;
+            let to = mesh.nearest(ROW[2], 0).unwrap();
+            let path = mesh.find_path_between(from, to).unwrap();
+            assert!(crowd.set_member_route(units[2], path));
+            tick(crowd, &mesh);
+            (units, group)
+        };
+        let mut crowd = Crowd::new(settings(10, 24));
+        let (units, group) = waiting(&mut crowd);
+        run(&mut crowd, &mesh, 50);
+        assert!(crowd.members(group).is_some());
+        assert!(crowd.closing.is_empty());
+        assert_eq!(homes(&crowd, &units[..2]), [ROW[0], ROW[1]]);
+
+        assert!(crowd.disband(group));
+        run(&mut crowd, &mesh, 50);
+        assert!(crowd.closing.is_empty());
+        assert_eq!(homes(&crowd, &units[..2]), [ROW[0], ROW[1]]);
+
+        // A group that is done because the member it waited for is stopped is
+        // closed up, without that member and its spot.
+        let mut crowd = Crowd::new(settings(10, 24));
+        let (units, group) = waiting(&mut crowd);
+        assert!(crowd.stop(units[2]));
+        assert_eq!(tick(&mut crowd, &mesh), [Event::GroupArrived(group)]);
+        assert_eq!(crowd.closing.len(), 1);
+        assert_eq!(crowd.closing[0].spots.len(), 2);
+        assert_eq!(agent(&crowd, units[2]).closing, None);
+        assert_eq!(crowd.home(units[2]), None);
+    }
+
+    #[test]
+    fn a_cost_is_the_square_of_the_distance_in_square_centimetres() {
+        let cost = |dx: i64, dy: i64| pair_cost((dx, dy), p(0, 0));
+        // Micrometres: 1 cm is 10,000.
+        assert_eq!(cost(0, 0), 0);
+        assert_eq!(cost(9_999, 0), 0);
+        assert_eq!(cost(10_000, 0), 1);
+        assert_eq!(cost(-10_000, 10_000), 2);
+        // Rounded down: 1.4 cm squared is 1.96.
+        assert_eq!(cost(14_000, 0), 1);
+        assert_eq!(cost(3_000_000, -4_000_000), 250_000);
+        // The most is reached a little past 231.7 m, and holds.
+        assert_eq!(cost(231_700_000, 0), 536_848_900);
+        assert_eq!(cost(231_710_000, 0), FARTHEST);
+        assert_eq!(cost((1 << 28) - 1, (1 << 28) - 1), FARTHEST);
+        assert_eq!(cost(1 << 28, 0), FARTHEST);
+        // At the far ends of the coordinates nothing overflows.
+        let far = i64::from(crate::geom::COORD_LIMIT) * 1000;
+        let corner = p(crate::geom::COORD_LIMIT, crate::geom::COORD_LIMIT);
+        assert_eq!(pair_cost((-far, -far), corner), FARTHEST);
+        const { assert!(NO_PAIR > FARTHEST && NO_PAIR < 1 << 29) };
     }
 }
 
