@@ -1,0 +1,479 @@
+//! Orders on open ground: one big group, or two that cross, and many units sent
+//! one by one to one point. Each scene runs with the default settings and with
+//! the two switches that are off by default turned on (`spot_swap_after` 20 and
+//! `wait_ticks` 300).
+//!
+//! The units are those of [`typical_limits`], 1 m across and of weight 1, on
+//! one polygon of ground with nothing on it (270 m by 120 m for the groups,
+//! 200 m square for the units sent to one point), and they start in a block
+//! with 1.2 m between centres.
+//!
+//! A group starts with its middle at (0, 0), heading east, and is sent 150 m
+//! east as a game sends one: a route from its first member, spots 1.2 m apart
+//! round the goal ([`NavMesh::spots_round`]), shared out by [`assign`], and
+//! [`Crowd::move_group`]. A second group starts with its middle at (150 m, 0),
+//! heading west, and is sent to (0, 0), so that the two cross. Each of these
+//! scenes runs with no new route, where the events are only counted, and with
+//! new routes, where a member that reports `Stalled` or `NeedsRoute` is given a
+//! route from its own place to its spot ([`Crowd::set_member_route`]), up to 5
+//! times. The scene can also move every start place by up to 300 mm, a shifted
+//! start; every test here starts on the lattice of the block.
+//!
+//! The units sent to one point are in no group. Their block has its middle 40 m
+//! west of (0, 0), and each is sent to (0, 0) by itself. They are sent once, or
+//! sent again: a unit that reports `Stalled` or `NeedsRoute` is sent there
+//! again the same way, up to 5 times.
+//!
+//! A scene that runs both ways, with new routes and without, is one run up to
+//! the first tick in which a unit reports. So that much is run once: the crowd
+//! is cloned there, and each copy takes the events of that tick in its own way
+//! and carries on.
+//!
+//! A run ends when no unit has changed place for 300 ticks, or for 500 with the
+//! units sent one by one, and every run must end so, not at 12,000 ticks.
+//!
+//! The counts are asserted as they are, not as they should be: they say what
+//! the library does today, and a change that moves one says which and why.
+
+use super::support::*;
+
+/// The most ticks of a run. No run may get this far.
+const MOST: u64 = 12_000;
+
+/// Between the centres of units that stand in a block, and of the spots.
+const APART: Coord = 1_200;
+
+/// How far a group goes.
+const FAR: Coord = 150_000;
+
+/// The most new routes that one unit is given.
+const AGAIN: u32 = 5;
+
+/// The settings that a scene is run with.
+#[derive(Clone, Copy, Debug)]
+enum Settings {
+    /// `CrowdSettings::default()`.
+    Default,
+    /// The default with the two switches turned on.
+    Switches,
+}
+
+/// The settings, in the order in which every test gives its counts.
+const SETTINGS: [Settings; 2] = [Settings::Default, Settings::Switches];
+
+impl Settings {
+    fn crowd(self) -> Crowd {
+        let settings = CrowdSettings::default();
+        Crowd::new(match self {
+            Settings::Default => settings,
+            Settings::Switches => CrowdSettings {
+                spot_swap_after: 20,
+                wait_ticks: 300,
+                ..settings
+            },
+        })
+    }
+}
+
+/// What a run counted.
+#[derive(Debug, PartialEq, Eq)]
+struct Counts {
+    /// Units whose status is `Arrived` at the end.
+    arrived: usize,
+    /// Units whose status is `Stalled` at the end.
+    stalled: usize,
+    /// Units whose route is still `Moving` at the end.
+    moving: usize,
+    /// Groups for which `Event::GroupArrived` was reported.
+    groups_done: usize,
+    /// New routes given to units that reported.
+    new_routes: usize,
+}
+
+/// [`Counts`], in the order of its fields.
+const fn counted(
+    arrived: usize,
+    stalled: usize,
+    moving: usize,
+    groups_done: usize,
+    new_routes: usize,
+) -> Counts {
+    Counts {
+        arrived,
+        stalled,
+        moving,
+        groups_done,
+        new_routes,
+    }
+}
+
+/// Adds `count` units in a block whose middle is at `middle`, all on the
+/// ground of `mesh` and heading `heading`, each moved from its place in the
+/// block by what `offset` gives for it.
+fn block(
+    crowd: &mut Crowd,
+    mesh: &NavMesh,
+    count: usize,
+    middle: Point,
+    heading: Angle,
+    offset: &mut dyn FnMut() -> (Coord, Coord),
+) -> Vec<AgentId> {
+    let columns = (1..).find(|c| c * c >= count).unwrap();
+    let rows = count.div_ceil(columns);
+    // The place of column or row `k` of `of`, from the middle.
+    let along = |k: usize, of: usize| (2 * k as Coord - (of as Coord - 1)) * APART / 2;
+    (0..count)
+        .map(|k| {
+            let (dx, dy) = offset();
+            let x = middle.x + along(k % columns, columns) + dx;
+            let y = middle.y + along(k / columns, rows) + dy;
+            let spec = AgentSpec {
+                layer: 0,
+                limits: typical_limits(),
+                weight: 1,
+            };
+            crowd.add(spec, standing(mesh, p(x, y)), heading)
+        })
+        .collect()
+}
+
+/// What the runs of a scene go by, beside the crowd that they run.
+struct Scene {
+    mesh: NavMesh,
+    /// A run is at rest when no unit has changed place for this many ticks.
+    quiet: u32,
+    /// Gives a unit that has reported a new route, and says whether it did.
+    again: fn(&NavMesh, &mut Crowd, AgentId) -> bool,
+}
+
+/// A run as far as it has got. A clone carries on as the run itself would.
+#[derive(Clone)]
+struct Run {
+    crowd: Crowd,
+    /// Where each unit was after the last tick.
+    was: Vec<Point>,
+    /// For how many of the last ticks no unit has changed place.
+    still: u32,
+    /// The new routes given to each unit.
+    given: Vec<u32>,
+    /// Groups for which `Event::GroupArrived` was reported.
+    groups_done: usize,
+}
+
+/// Where each unit of `crowd` is.
+fn places(crowd: &Crowd) -> Vec<Point> {
+    crowd.agents().map(|(_, unit)| unit.at.point).collect()
+}
+
+impl Run {
+    /// The run of `crowd`, with its orders given, before its first tick.
+    fn new(crowd: Crowd) -> Self {
+        Self {
+            was: places(&crowd),
+            still: 0,
+            given: vec![0; crowd.len()],
+            groups_done: 0,
+            crowd,
+        }
+    }
+
+    /// What the units are doing now, with what the run has counted.
+    fn counts(&self) -> Counts {
+        let of = |status| {
+            self.crowd
+                .agents()
+                .filter(|(_, unit)| unit.status == Some(status))
+                .count()
+        };
+        let counts = counted(
+            of(Status::Arrived),
+            of(Status::Stalled),
+            of(Status::Moving),
+            self.groups_done,
+            self.given.iter().sum::<u32>() as usize,
+        );
+        // No unit is left in want of a route.
+        assert_eq!(
+            counts.arrived + counts.stalled + counts.moving,
+            self.crowd.len(),
+            "{counts:?}"
+        );
+        counts
+    }
+}
+
+impl Scene {
+    /// Runs one tick, and puts its events in `events`. Fails if the run has had
+    /// [`MOST`] ticks and is not at rest.
+    fn tick(&self, run: &mut Run, events: &mut Vec<Event>) {
+        assert!(
+            run.crowd.tick_count() < MOST,
+            "not at rest after {MOST} ticks: nothing has moved for {} of them",
+            run.still
+        );
+        run.crowd.tick(&[&self.mesh], events);
+        let now = places(&run.crowd);
+        run.still = if now == run.was { run.still + 1 } else { 0 };
+        run.was = now;
+    }
+
+    /// Takes the events of the last tick: counts the groups that are done and,
+    /// with `new_routes`, gives each unit that reports a new route, up to
+    /// [`AGAIN`] times.
+    fn take(&self, run: &mut Run, events: &[Event], new_routes: bool) {
+        for &event in events {
+            match event {
+                Event::GroupArrived(_) => run.groups_done += 1,
+                Event::Stalled(id) | Event::NeedsRoute(id) if new_routes => {
+                    let k = id.index() as usize;
+                    if run.given[k] < AGAIN && (self.again)(&self.mesh, &mut run.crowd, id) {
+                        run.given[k] += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Carries `run` on until it is at rest, and counts. `events` are those of
+    /// its last tick, not yet taken: none if it has had no tick.
+    fn finish(&self, mut run: Run, mut events: Vec<Event>, new_routes: bool) -> Counts {
+        loop {
+            self.take(&mut run, &events, new_routes);
+            if run.still == self.quiet {
+                return run.counts();
+            }
+            self.tick(&mut run, &mut events);
+        }
+    }
+
+    /// Both runs of the scene from `run`, which has had no tick: the one with no
+    /// new route, then the one with new routes. What they share is run once.
+    fn both(&self, mut run: Run) -> [Counts; 2] {
+        let mut events = Vec::new();
+        // As one run, up to the first report, or to rest with none.
+        loop {
+            self.tick(&mut run, &mut events);
+            let reported = events
+                .iter()
+                .any(|event| matches!(event, Event::Stalled(_) | Event::NeedsRoute(_)));
+            if reported || run.still == self.quiet {
+                break;
+            }
+            self.take(&mut run, &events, false);
+        }
+        [
+            self.finish(run.clone(), events.clone(), false),
+            self.finish(run, events, true),
+        ]
+    }
+}
+
+/// Gives a member of a group a route from its own place to its spot.
+fn to_its_spot(mesh: &NavMesh, crowd: &mut Crowd, id: AgentId) -> bool {
+    let here = crowd.agent(id).unwrap().at;
+    let Some(spot) = crowd.spot(id) else {
+        return false;
+    };
+    mesh.find_path_between(here, spot)
+        .is_some_and(|route| crowd.set_member_route(id, route))
+}
+
+/// Sends a unit in no group to (0, 0) from where it is.
+fn to_the_point(mesh: &NavMesh, crowd: &mut Crowd, id: AgentId) -> bool {
+    let here = crowd.agent(id).unwrap().at.point;
+    let route = mesh.find_path_toward(here, p(0, 0), 500).unwrap();
+    crowd.set_route(id, Follow::new(route))
+}
+
+/// The scene of one group, or of two that cross, with `sizes` units in each,
+/// and the run of it with the orders given. A `shift` above 0 is a shifted
+/// start, drawn from it.
+fn group_scene(sizes: &[usize], shift: u64, settings: Settings) -> (Scene, Run) {
+    let corners = [
+        p(-60_000, -60_000),
+        p(FAR + 60_000, -60_000),
+        p(FAR + 60_000, 60_000),
+        p(-60_000, 60_000),
+    ];
+    let mesh = NavMesh::from_polygons(&corners, &[[0, 1, 2, 3]]).unwrap();
+    let mut crowd = settings.crowd();
+
+    let mut drawn = Rng(shift.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let mut offset = || {
+        if shift == 0 {
+            return (0, 0);
+        }
+        // A point of a disc of 300 mm.
+        loop {
+            let dx = drawn.below(601) as Coord - 300;
+            let dy = drawn.below(601) as Coord - 300;
+            if dx * dx + dy * dy <= 300 * 300 {
+                return (dx, dy);
+            }
+        }
+    };
+    // Where each group starts, how it faces and where it goes.
+    let ways = [
+        (p(0, 0), Angle::ZERO, p(FAR, 0)),
+        (p(FAR, 0), Angle::HALF, p(0, 0)),
+    ];
+    let groups: Vec<(Vec<AgentId>, Point)> = sizes
+        .iter()
+        .zip(ways)
+        .map(|(&size, (middle, heading, goal))| {
+            let units = block(&mut crowd, &mesh, size, middle, heading, &mut offset);
+            (units, goal)
+        })
+        .collect();
+    for (units, goal) in &groups {
+        let first = crowd.agent(units[0]).unwrap().at;
+        let route = mesh.find_path_toward(first.point, *goal, 500).unwrap();
+        let spots = mesh.spots_round(first, *goal, units.len(), APART);
+        assert_eq!(spots.len(), units.len(), "a spot for each");
+        let here: Vec<Point> = units
+            .iter()
+            .map(|&id| crowd.agent(id).unwrap().at.point)
+            .collect();
+        let there: Vec<Point> = spots.iter().map(|spot| spot.point).collect();
+        let mine: Vec<Location> = assign(&here, &there).iter().map(|&k| spots[k]).collect();
+        crowd.move_group(&[&mesh], units, route, &mine).unwrap();
+    }
+
+    let scene = Scene {
+        mesh,
+        quiet: 300,
+        again: to_its_spot,
+    };
+    (scene, Run::new(crowd))
+}
+
+/// The scene of `units` units sent one by one to one point, and the run of it
+/// with each sent.
+fn point_scene(units: usize, settings: Settings) -> (Scene, Run) {
+    let mesh = NavMesh::from_polygons(&rect(-100, -100, 100, 100), &[[0, 1, 2, 3]]).unwrap();
+    let mut crowd = settings.crowd();
+    let ids = block(
+        &mut crowd,
+        &mesh,
+        units,
+        p(-40_000, 0),
+        Angle::ZERO,
+        &mut || (0, 0),
+    );
+    for id in ids {
+        assert!(to_the_point(&mesh, &mut crowd, id));
+    }
+    let scene = Scene {
+        mesh,
+        quiet: 500,
+        again: to_the_point,
+    };
+    (scene, Run::new(crowd))
+}
+
+/// Asserts, with each of [`SETTINGS`] in turn, what the two runs of one group,
+/// or of two that cross, count: with no new route, and with new routes.
+fn groups_both(sizes: &[usize], expected: [[Counts; 2]; SETTINGS.len()]) {
+    for (settings, expected) in SETTINGS.into_iter().zip(expected) {
+        let (scene, run) = group_scene(sizes, 0, settings);
+        assert_eq!(scene.both(run), expected, "{sizes:?}, {settings:?}");
+    }
+}
+
+/// Asserts, with each of [`SETTINGS`] in turn, what the two runs of `units`
+/// units sent to one point count: sent once, and sent again.
+fn point_both(units: usize, expected: [[Counts; 2]; SETTINGS.len()]) {
+    for (settings, expected) in SETTINGS.into_iter().zip(expected) {
+        let (scene, run) = point_scene(units, settings);
+        assert_eq!(scene.both(run), expected, "{units} units, {settings:?}");
+    }
+}
+
+// -------------------------------------------------------------- groups
+//
+// Each line of a test is one of the settings, the default first: the run with no
+// new route, then the run with new routes. A run's counts are units arrived,
+// stalled and still moving, groups done, and new routes given.
+
+#[test]
+fn a_group_of_25_without_and_with_new_routes() {
+    groups_both(
+        &[25],
+        [
+            [counted(21, 4, 0, 0, 0), counted(24, 1, 0, 0, 10)],
+            [counted(24, 1, 0, 0, 0), counted(25, 0, 0, 1, 1)],
+        ],
+    );
+}
+
+#[test]
+fn a_group_of_60_without_and_with_new_routes() {
+    groups_both(
+        &[60],
+        [
+            [counted(55, 5, 0, 0, 0), counted(59, 1, 0, 0, 8)],
+            [counted(59, 1, 0, 0, 0), counted(60, 0, 0, 1, 1)],
+        ],
+    );
+}
+
+#[test]
+fn a_group_of_100_without_and_with_new_routes() {
+    groups_both(
+        &[100],
+        [
+            [counted(88, 12, 0, 0, 0), counted(96, 4, 0, 0, 35)],
+            [counted(98, 2, 0, 0, 0), counted(100, 0, 0, 1, 2)],
+        ],
+    );
+}
+
+#[test]
+fn two_groups_of_60_that_cross_without_and_with_new_routes() {
+    groups_both(
+        &[60, 60],
+        [
+            [counted(85, 35, 0, 0, 0), counted(120, 0, 0, 2, 62)],
+            [counted(114, 6, 0, 0, 0), counted(120, 0, 0, 2, 10)],
+        ],
+    );
+}
+
+// --------------------------------------------------- units to one point
+//
+// As for the groups, the run with the units sent once first. The units are in
+// no group, so no group is done.
+
+#[test]
+fn ten_units_sent_to_one_point_once_and_again() {
+    point_both(
+        10,
+        [
+            [counted(8, 2, 0, 0, 0), counted(10, 0, 0, 0, 5)],
+            [counted(8, 2, 0, 0, 0), counted(10, 0, 0, 0, 6)],
+        ],
+    );
+}
+
+#[test]
+fn twenty_five_units_sent_to_one_point_once_and_again() {
+    point_both(
+        25,
+        [
+            [counted(8, 17, 0, 0, 0), counted(13, 12, 0, 0, 69)],
+            [counted(13, 12, 0, 0, 0), counted(21, 4, 0, 0, 43)],
+        ],
+    );
+}
+
+#[test]
+fn sixty_units_sent_to_one_point_once_and_again() {
+    point_both(
+        60,
+        [
+            [counted(17, 43, 0, 0, 0), counted(25, 35, 0, 0, 211)],
+            [counted(22, 38, 0, 0, 0), counted(46, 14, 0, 0, 129)],
+        ],
+    );
+}

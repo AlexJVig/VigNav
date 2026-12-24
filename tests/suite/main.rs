@@ -13,6 +13,10 @@
 //!
 //! `overlap` counts how far units stood inside each other over a run, for the
 //! tests that hold driving units beside slowing ones.
+//!
+//! `orders` counts who arrives after an order on open ground, given to one big
+//! group, to two that cross, or to many units one by one, with the default
+//! settings and with the two switches that are off by default turned on.
 
 mod avoidance;
 mod build;
@@ -31,6 +35,7 @@ mod levels;
 mod lookup;
 mod motion;
 mod obstacles;
+mod orders;
 mod overlap;
 mod paths;
 mod random;
