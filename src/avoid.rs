@@ -42,10 +42,11 @@
 //! at `k = 4`. A neighbour that is `standing` takes `k = 8`: it will not move
 //! out of the way. It is for a caller of [`choose`] that has a unit that
 //! cannot, or will not, move. [`Crowd`](crate::crowd::Crowd) sets it for a
-//! unit that [stands firm](crate::crowd#standing-firm), and, for a unit that
-//! is going home, for the units at rest in their places; its other idle units
-//! give way too, in proportion to their weight. At `k = 0` the neighbour is
-//! much lighter and is not avoided at all.
+//! unit that [stands firm](crate::crowd#standing-firm), for a unit at rest of
+//! another [side](crate::crowd#sides), and, for a unit that is going home, for
+//! the units at rest in their places; its other idle units give way too, in
+//! proportion to their weight. At `k = 0` the neighbour is much lighter and
+//! is not avoided at all.
 //!
 //! This weighted form is derived here, not quoted: the RVO paper's own text
 //! could not be read, and the HRVO paper restates RVO with equal shares only.
@@ -159,9 +160,10 @@ pub struct Neighbour {
     /// It will not move out of the way, so the unit choosing takes the whole
     /// of the avoidance, as it does against a neighbour that weighs a good
     /// deal more. A [`Crowd`](crate::crowd::Crowd) sets it for a unit that
-    /// [stands firm](crate::crowd#standing-firm), and, for a unit that is
-    /// going home, for the units at rest in their places. Its other units,
-    /// those at rest too, give way by weight.
+    /// [stands firm](crate::crowd#standing-firm), for a unit at rest of
+    /// another [side](crate::crowd#sides), and, for a unit that is going home,
+    /// for the units at rest in their places. Its other units, those at rest
+    /// of the same side too, give way by weight.
     pub standing: bool,
 }
 

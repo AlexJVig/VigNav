@@ -34,6 +34,7 @@ mod obstacles;
 mod overlap;
 mod paths;
 mod random;
+mod sides;
 mod sight;
 mod support;
 mod town;

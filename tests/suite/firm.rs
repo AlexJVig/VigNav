@@ -9,6 +9,7 @@
 //! Each of those 138 cases is run a second time, tick for tick beside the
 //! first, with the units that stand not told but of weight 100, to the
 //! walkers' 1: every unit is in the same place at every tick of the two.
+//! `sides` runs these scenes too, with the two kinds of unit on two sides.
 //!
 //! A swap of homes cannot be brought about from here, since a game cannot move
 //! a unit without giving it a new home: that a unit that stands firm is not
@@ -17,28 +18,28 @@
 use super::support::*;
 
 /// The corner of the ground, but where a test moves it.
-const ORIGIN: Point = Point::new(0, 0);
+pub(super) const ORIGIN: Point = Point::new(0, 0);
 
 // ------------------------------------------------------------ the scenes
 
 /// A kind of unit and a way of turning.
 #[derive(Clone, Copy)]
-struct Sort {
+pub(super) struct Sort {
     kind: &'static str,
     turning: &'static str,
-    limits: Kinematics,
+    pub(super) limits: Kinematics,
 }
 
 impl Sort {
     /// What an assertion calls a case of this sort.
-    fn name(self, case: Case) -> String {
+    pub(super) fn name(self, case: Case) -> String {
         format!("{}, {}, {case:?}", self.kind, self.turning)
     }
 }
 
 /// The three kinds of `turning_kinds`, each slowing for its turns and driving
 /// with a pivot of a half turn.
-fn sorts() -> Vec<Sort> {
+pub(super) fn sorts() -> Vec<Sort> {
     turning_kinds()
         .into_iter()
         .flat_map(|(kind, limits)| {
@@ -56,7 +57,7 @@ fn sorts() -> Vec<Sort> {
 }
 
 /// Every sort with every one of `cases`.
-fn every_sort<C: Copy>(cases: &[C]) -> Vec<(Sort, C)> {
+pub(super) fn every_sort<C: Copy>(cases: &[C]) -> Vec<(Sort, C)> {
     sorts()
         .into_iter()
         .flat_map(|sort| cases.iter().map(move |&case| (sort, case)))
@@ -64,19 +65,21 @@ fn every_sort<C: Copy>(cases: &[C]) -> Vec<(Sort, C)> {
 }
 
 /// What the units that stand are.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Stand {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stand {
     /// Units like any other.
     Plain,
     /// Units of weight 100, to the walkers' 1.
     Heavy,
     /// Units like any other, told to stand firm.
     Firm,
+    /// Units like any other, on the first side, among walkers on the second.
+    Sides(u16, u16),
 }
 
 /// Which units stand, and which walk where. Lengths are in radii.
 #[derive(Clone, Copy, Debug)]
-enum Case {
+pub(super) enum Case {
     /// One unit stands, and a walker is sent past it, `k` north of its centre.
     /// It is sent again up to `replans` times when it reports `Stalled` or
     /// `NeedsRoute`.
@@ -94,7 +97,7 @@ enum Case {
 }
 
 impl Case {
-    fn ticks(self) -> u64 {
+    pub(super) fn ticks(self) -> u64 {
         match self {
             Case::Pass { .. } => 2000,
             Case::GoalTaken { .. } => 1200,
@@ -160,8 +163,8 @@ impl Case {
     }
 }
 
-struct Walker {
-    id: AgentId,
+pub(super) struct Walker {
+    pub(super) id: AgentId,
     goal: Point,
     /// Its first `Arrived`, `Stalled` or `NeedsRoute`.
     first: Option<Event>,
@@ -171,20 +174,20 @@ struct Walker {
 }
 
 /// A case being run.
-struct World {
+pub(super) struct World {
     case: Case,
     mesh: NavMesh,
-    crowd: Crowd,
+    pub(super) crowd: Crowd,
     /// Every unit, in the order added: those that stand first.
     ids: Vec<AgentId>,
     /// Where each unit that stands was added.
-    posts: Vec<Point>,
-    walkers: Vec<Walker>,
+    pub(super) posts: Vec<Point>,
+    pub(super) walkers: Vec<Walker>,
     events: Vec<Event>,
     ticks: u64,
     /// The most that a unit that stands has been from where it was added, at
     /// the end of any tick.
-    off: i64,
+    pub(super) off: i64,
     /// The most that a walker has been inside a unit that stands, at the end
     /// of any tick, and at the end of the last.
     deepest: i64,
@@ -196,7 +199,7 @@ struct World {
 impl World {
     /// The case on ground whose corner is at `origin`, with every walker sent
     /// and no tick run.
-    fn new(sort: Sort, case: Case, stand: Stand, origin: Point) -> Self {
+    pub(super) fn new(sort: Sort, case: Case, stand: Stand, origin: Point) -> Self {
         let r = sort.limits.radius;
         let (width, height) = (200 * r, 160 * r);
         let from_corner = |q: Point| p(origin.x + q.x, origin.y + q.y);
@@ -239,9 +242,15 @@ impl World {
             if stand == Stand::Firm {
                 assert!(world.crowd.set_firm(id, true));
             }
+            if let Stand::Sides(side, _) = stand {
+                assert!(world.crowd.set_side(id, side));
+            }
         }
         for (start, goal) in case.walkers(r) {
             let id = world.add(sort.limits, from_middle(start), 1);
+            if let Stand::Sides(_, side) = stand {
+                assert!(world.crowd.set_side(id, side));
+            }
             let goal = from_middle(goal);
             world.send(id, goal);
             world.walkers.push(Walker {
@@ -282,11 +291,11 @@ impl World {
         self.crowd.agent(id).unwrap().at.point
     }
 
-    fn places(&self) -> Vec<Point> {
+    pub(super) fn places(&self) -> Vec<Point> {
         self.ids.iter().map(|&id| self.place(id)).collect()
     }
 
-    fn step(&mut self) {
+    pub(super) fn step(&mut self) {
         let mut events = std::mem::take(&mut self.events);
         self.crowd.tick(&[&self.mesh], &mut events);
         for &event in &events {
@@ -327,7 +336,7 @@ impl World {
         self.deepest = self.deepest.max(self.inside);
     }
 
-    fn run(&mut self) {
+    pub(super) fn run(&mut self) {
         for _ in 0..self.case.ticks() {
             self.step();
         }
@@ -498,14 +507,14 @@ fn units_get_through_a_line_and_a_block_of_firm_ones_which_do_not_move() {
 // ------------------------------------------------------ hold and release
 
 /// Open ground 40 by 20 m for units 1 m across.
-fn ground() -> NavMesh {
+pub(super) fn ground() -> NavMesh {
     Map::open(40, 20)
         .terrain()
         .generate(&Layer::new(500, 250))
         .unwrap()
 }
 
-fn add(crowd: &mut Crowd, mesh: &NavMesh, at: Point, weight: u16) -> AgentId {
+pub(super) fn add(crowd: &mut Crowd, mesh: &NavMesh, at: Point, weight: u16) -> AgentId {
     let spec = AgentSpec {
         layer: 0,
         limits: typical_limits(),
@@ -515,14 +524,14 @@ fn add(crowd: &mut Crowd, mesh: &NavMesh, at: Point, weight: u16) -> AgentId {
 }
 
 /// Sends `unit` to `goal` by a route from where it is.
-fn send(crowd: &mut Crowd, mesh: &NavMesh, unit: AgentId, goal: Point) {
+pub(super) fn send(crowd: &mut Crowd, mesh: &NavMesh, unit: AgentId, goal: Point) {
     let from = crowd.agent(unit).unwrap().at.point;
     let path = mesh.find_path_toward(from, goal, 3000).unwrap();
     check_path(mesh, &path, from, goal);
     assert!(crowd.set_route(unit, Follow::new(path)));
 }
 
-fn place(crowd: &Crowd, unit: AgentId) -> Point {
+pub(super) fn place(crowd: &Crowd, unit: AgentId) -> Point {
     crowd.agent(unit).unwrap().at.point
 }
 
@@ -538,11 +547,11 @@ fn trace(crowd: &mut Crowd, mesh: &NavMesh, unit: AgentId, ticks: usize) -> Vec<
 }
 
 /// Where the unit that is passed stands, and has its home.
-const HOME: Point = Point::new(20_000, 10_000);
+pub(super) const HOME: Point = Point::new(20_000, 10_000);
 
 /// A unit at rest at `HOME`, and a walker sent through it from the left, as in
 /// `homing`.
-fn passed(mesh: &NavMesh) -> (Crowd, AgentId) {
+pub(super) fn passed(mesh: &NavMesh) -> (Crowd, AgentId) {
     let mut crowd = Crowd::new(CrowdSettings::default());
     let unit = add(&mut crowd, mesh, HOME, 1);
     let walker = add(&mut crowd, mesh, p(6000, 10_000), 1);
