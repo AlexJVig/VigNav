@@ -2265,13 +2265,18 @@ enum End {
 
 /// What came of `open_group`.
 struct Open {
-    /// In how many ticks each unit moved, in all and in the last 1000.
+    /// In how many ticks each unit moved, in all and in the last 1000, and the
+    /// last tick in which it did.
     moved: Vec<u64>,
     moved_late: Vec<u64>,
+    last_move: Vec<u64>,
     /// How far each ends from the spot that it was given.
     off_spot: Vec<i64>,
     /// How far each that has a home ends from it.
     off_home: Vec<Option<i64>>,
+    /// The home and the spot of each at the end, as the crowd gives them.
+    home: Vec<Option<Point>>,
+    spot: Vec<Option<Point>>,
     status: Vec<Option<Status>>,
     /// When each `Stalled` was said, and when `GroupArrived`.
     stalled: Vec<(u64, usize)>,
@@ -2318,8 +2323,11 @@ fn open_group(end: End, ticks: u64) -> Open {
     let mut open = Open {
         moved: vec![0; ids.len()],
         moved_late: vec![0; ids.len()],
+        last_move: vec![0; ids.len()],
         off_spot: Vec::new(),
         off_home: Vec::new(),
+        home: Vec::new(),
+        spot: Vec::new(),
         status: Vec::new(),
         stalled: Vec::new(),
         group_arrived: None,
@@ -2368,6 +2376,7 @@ fn open_group(end: End, ticks: u64) -> Open {
             if place(&crowd, id) != before[k] {
                 open.moved[k] += 1;
                 open.moved_late[k] += u64::from(tick + 1000 >= ticks);
+                open.last_move[k] = tick;
             }
         }
     }
@@ -2376,6 +2385,8 @@ fn open_group(end: End, ticks: u64) -> Open {
         open.off_spot.push(dist(at, mine[k].point));
         open.off_home
             .push(crowd.home(id).map(|home| dist(at, home)));
+        open.home.push(crowd.home(id));
+        open.spot.push(crowd.spot(id).map(|spot| spot.point));
         open.status.push(crowd.agent(id).unwrap().status);
     }
     open.open = crowd.members(group).is_some();
@@ -2383,15 +2394,15 @@ fn open_group(end: End, ticks: u64) -> Open {
 }
 
 #[test]
-fn a_member_that_has_arrived_keeps_going_back_to_its_spot_while_its_group_is_open() {
-    // The limit that the README states under "A group that is not done keeps
-    // units walking". The first unit arrives on its spot, the middle one, and
-    // is pushed off it to where the second unit's spot is. The second cannot
-    // get to its spot, reports `Stalled` six times, and after its five new
-    // routes stays so, 10.7 m from the spot: the group is not done. The first
-    // does not get back between its mates to the middle, and a member of a
-    // group that is not done does not give up: for the 1000 seconds of this run
-    // it walks and rests in turn, some 4 m from its spot.
+fn a_member_that_has_arrived_comes_to_rest_when_no_mate_of_its_group_is_on_its_way() {
+    // What the README states under "A member of a group that is not done can
+    // rest off its spot". The first unit arrives on its spot, the middle one,
+    // and is pushed off it to where the second unit's spot is. The second
+    // cannot get to its spot, reports `Stalled` six times, and after its five
+    // new routes stays so, 10.7 m from the spot: the group is not done. The
+    // first does not get back between its mates to the middle. It tries again
+    // while the second is on its way; after the sixth report no mate is, and
+    // when its patience next runs out it stops trying.
     let [nothing, disband, stop, swap] = <[Open; 4]>::try_from(on_threads(
         [
             (End::Nothing, 20_000),
@@ -2415,25 +2426,31 @@ fn a_member_that_has_arrived_keeps_going_back_to_its_spot_while_its_group_is_ope
         [(202, 1), (335, 1), (516, 1), (617, 1), (718, 1), (842, 1)]
     );
     assert_eq!((nothing.group_arrived, nothing.open), (None, true));
-    // Measured: it moves in 16,863 of the 20,000 ticks, and in 863 of the last
-    // 1000, and ends 4172 mm from its spot.
-    assert!(nothing.moved[0] >= 16_000, "{:?}", nothing.moved);
-    assert!(nothing.moved_late[0] >= 800, "{:?}", nothing.moved_late);
-    assert!(nothing.off_spot[0] >= 3000, "{:?}", nothing.off_spot);
-    // The others are at rest.
-    assert_eq!(nothing.moved_late[1..], [0, 0, 0, 0]);
+    // Measured: the first moves in 696 of the 20,000 ticks, last in tick 987,
+    // and ends 4396 mm from its spot, which is still its home. Every unit is at
+    // rest.
+    assert_eq!((nothing.moved[0], nothing.last_move[0]), (696, 987));
+    assert_eq!(nothing.moved_late, [0; 5]);
+    assert_eq!(nothing.spot[0], Some(p(190_000, 157_600)));
+    assert_eq!(nothing.home[0], nothing.spot[0]);
+    assert!(nothing.off_spot[0] >= 4000, "{:?}", nothing.off_spot);
 
     // A game ends such a group. `disband` ends it and says nothing; `stop` on
     // the member that stays `Stalled` takes that member out, and the group,
     // whose other members have all arrived, says `GroupArrived` in that tick.
-    // Either way the first unit gives up, takes the place it is at for its
-    // home (it ends 22 mm from it, and 4572 mm from the spot), and every unit
-    // is at rest: none moves in the last 1000 ticks.
+    // Either way the first unit tries again, cannot get in, and gives up as a
+    // unit of no group does: it takes the place it is at for its home (it ends
+    // 45 mm from it, and 3446 mm from the spot). It last moves in tick 6323
+    // after `disband`, and a tick later after `stop`, since the group is ended
+    // only at the end of the tick in which the member leaves it.
     assert_eq!((disband.group_arrived, disband.open), (None, false));
     assert_eq!((stop.group_arrived, stop.open), (Some(6000), false));
     assert_eq!(stop.status, [arrived, None, arrived, arrived, arrived]);
+    assert_eq!((disband.moved[0], disband.last_move[0]), (989, 6323));
+    assert_eq!((stop.moved[0], stop.last_move[0]), (989, 6324));
     for ended in [&disband, &stop] {
         assert_eq!(ended.moved_late, [0; 5]);
+        assert_eq!(ended.home[0], Some(p(193_366, 158_385)));
         assert!(
             ended.off_home[0].is_some_and(|off| off <= 100),
             "{:?}",

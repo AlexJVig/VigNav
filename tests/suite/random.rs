@@ -957,8 +957,8 @@ fn groups_cross_open_ground_and_arrive_as_well_as_the_same_units_sent_one_by_one
         groups.lost
     );
     assert!(groups.groups_arrived >= 5, "{}", groups.groups_arrived);
-    // Members steer round each other and round the rest: measured 1 mm for
-    // two of a group and 2 for two of different groups.
+    // Members steer round each other and round the rest: measured 4 mm for
+    // two of a group and 6 for two of different groups.
     kept_apart(&groups, 100.0);
     // 100 ticks after a group arrived, 41 of the 50 members of the 5 groups
     // that arrive whole (82 per cent) are within 200 mm of the nearest spot
@@ -1033,7 +1033,7 @@ fn groups_given_new_routes_to_their_spots_arrive_as_well_as_the_same_units_sent_
     // arrive whole (55.6 per cent) are within 200 mm of the nearest spot of
     // their group, the median being 93 mm, and 81 (32 per cent) are more than
     // a metre away; 300 ticks after, 72.8 per cent are within 200 mm, the
-    // median is 3 mm, and 45 are more than a metre away. Before units went
+    // median is 3 mm, and 46 are more than a metre away. Before units went
     // home, 13.4 per cent were within 200 mm of their own spots at 100 ticks
     // and the median was 2055 mm. Many of these groups are still being given
     // routes when the time is up, and a member goes back only when no unit on

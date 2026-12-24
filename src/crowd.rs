@@ -259,7 +259,8 @@
 //! `follow.arrive_reach` of home. If its distance has not fallen by that much
 //! in `home_patience` ticks (200, ten seconds) it gives up, and takes the
 //! place it is at for its home; if home goes out of sight it waits again.
-//! Members of a band may swap homes before they give up: see below.
+//! Members of a band may swap homes before they give up, and a member of a
+//! group that is not done keeps its home: see below.
 //!
 //! Other units treat a unit that is going home as one that is on its way: they
 //! steer round it, and units at rest of its side give way to it, but for those
@@ -267,9 +268,10 @@
 //! in their places (within `home_reach` of their own homes) to give way: it
 //! goes round them, as they count as standing to it. They gave way to the
 //! others and went back, and a unit that moved them would send each of them
-//! on its way back in turn. It does not count as traffic for another unit
-//! that waits to go home, so that units that are going home do not keep each
-//! other waiting.
+//! on its way back in turn. A member that has stopped trying to get home
+//! (below) counts as one in its place. It does not count as traffic for
+//! another unit that waits to go home, so that units that are going home do
+//! not keep each other waiting.
 //!
 //! **Swapping homes.** A spot of a group is a hole in a formation that
 //! the members that are in place can close round: a member that arrived,
@@ -304,8 +306,12 @@
 //! in a group, once the group has arrived: while it walks, swaps took
 //! mates out of spots that others had yet to reach, and fewer units arrived
 //! (433 of 480 in the groups with new routes, against 437), so a member whose
-//! group has not arrived tries again later instead of giving up, for as long
-//! as the group is not done: a game ends a group that stays so. (A member that
+//! group has not arrived does not take the place it is at for its home either:
+//! it keeps its spot. It rests and tries again while a mate of its group is on
+//! its way. When its patience runs out and no mate of its group is on a route
+//! that is [`Moving`](Status::Moving), it stops trying, and is at rest where it
+//! stands. It tries again when its group is done or ended, when it leaves the
+//! group, or when it gets a new route or spot. (A member that
 //! is on its way can swap *spots* with a mate that has arrived: see [Swapping
 //! spots](#groups).) Swapping
 //! is the one step in a tick that depends on the order of the units: units
@@ -718,7 +724,8 @@ pub struct CrowdSettings {
     /// How far, in millimetres, a unit at rest may be from its home before it
     /// goes back: more than this, and it waits for it to be quiet. It goes
     /// until it is within `follow.arrive_reach`. A unit that [stands
-    /// firm](crate::crowd#standing-firm) does not go back while it does. See
+    /// firm](crate::crowd#standing-firm) does not go back while it does, nor
+    /// does a member that has stopped trying (see `home_patience`). See
     /// [`Crowd::home`] and [Going home](crate::crowd#going-home).
     /// `Coord::MAX` turns going home off.
     pub home_reach: Coord,
@@ -734,9 +741,11 @@ pub struct CrowdSettings {
     /// How many ticks a unit that is going home may go without getting nearer
     /// home by `follow.arrive_reach` before it gives up and takes the place
     /// it is at for its home. A member of a band first tries to swap homes
-    /// with a mate (see `home_swaps`), and, if its group has not arrived,
-    /// tries again later instead of giving up, for as long as the group is not
-    /// done.
+    /// with a mate (see `home_swaps`). A member of a group that is not done
+    /// keeps its home instead: it tries again while a mate of its group is on
+    /// its way, and stops trying when none is, until its group is done or
+    /// ended, it leaves the group, or it gets a new route or spot (see [Going
+    /// home](crate::crowd#going-home)).
     pub home_patience: u32,
     /// How many ticks a unit of a band that is going home may go without
     /// getting nearer home by `follow.arrive_reach` before it tries to swap
@@ -1011,6 +1020,13 @@ struct Agent {
     swaps: u8,
     /// Whether its home changed by a swap in this tick's swapping.
     swapped: bool,
+    /// It is a member of a group that is not done and has stopped trying to go
+    /// home: its patience ran out with no mate of its group on its way (see
+    /// [`swap_homes`]). It keeps its home, and neither waits nor goes, until it
+    /// is in no group, is given a route or put in a group, or its home is set
+    /// again. `Agent::decide_home` clears it for a unit in no group, so nothing
+    /// that ends a group or takes a unit out of one has to.
+    stopped: bool,
     /// What it asks for this tick, going home and getting nowhere.
     stuck: Stuck,
     /// The side it is on (see [`Crowd::set_side`]). At rest it makes room
@@ -1137,12 +1153,18 @@ impl Agent {
     /// A unit under its home, say, is away from home, and has no sight of it.
     ///
     /// A unit that stands firm neither waits nor goes: one that was walking
-    /// home stops, and keeps its home.
+    /// home stops, and keeps its home. Nor does a member that has stopped
+    /// trying (see [`swap_homes`] and `Agent::stopped`).
     fn decide_home(&mut self, settings: &CrowdSettings, mesh: &NavMesh) {
         self.waiting = false;
         self.swapped = false;
         self.stuck = Stuck::No;
-        if self.stands_firm() {
+        // Only a member of a group stays stopped: once its group is done or
+        // ended, or it has left it, it tries again.
+        if self.group.is_none() {
+            self.stopped = false;
+        }
+        if self.stands_firm() || self.stopped {
             self.homing = false;
             self.quiet = 0;
             return;
@@ -1276,7 +1298,9 @@ struct Body {
     /// It is going home, so it is not traffic to a unit that waits to go.
     homing: bool,
     /// It is at rest in its place: it has a home, and is within reach of it.
-    /// A unit going home goes round it, and does not push it off.
+    /// A unit going home goes round it, and does not push it off. A member
+    /// that has stopped trying to get home (see `Agent::stopped`) counts as
+    /// in its place too.
     settled: bool,
     /// The height of the ground under it, in millimetres, if its mesh has
     /// heights; `None` on a mesh with none, and then it is on the same level as
@@ -1495,6 +1519,7 @@ impl Crowd {
             band: None,
             swaps: 0,
             swapped: false,
+            stopped: false,
             stuck: Stuck::No,
             side: 0,
             firm: false,
@@ -1650,6 +1675,7 @@ impl Crowd {
         agent.home = Some(at.point);
         agent.home_ground = HomeGround::Of(at.poly);
         agent.swaps = 0;
+        agent.stopped = false;
         agent.rested = 0;
         true
     }
@@ -1743,7 +1769,8 @@ impl Crowd {
     /// when it is quiet, with its status still [`Arrived`](Status::Arrived)
     /// and no event, also after the group is dissolved; see [Going
     /// home](crate::crowd#going-home) in the module docs for what that gets
-    /// and what it does not. A member keeps the group as its *band* until it
+    /// and what it does not, and for when a member of a group that is not done
+    /// stops trying. A member keeps the group as its *band* until it
     /// is given a route, stopped, or sent with another group, also after the
     /// group is dissolved, and when the group is gone a member that cannot
     /// get back to its spot, which a mate has closed in, may swap homes with
@@ -1929,6 +1956,7 @@ impl Crowd {
             let route = member_route(mesh, agent.mover.at, route, spot, gap);
             agent.follow = Some(route.with_stagger(agent.id.0));
             agent.home = None;
+            agent.stopped = false;
             agent.group = Some(id);
             agent.band = Some(id);
             agent.spot = Some(spot);
@@ -1983,6 +2011,7 @@ impl Crowd {
         }
         agent.follow = Some(Follow::new(route).with_stagger(id.0));
         agent.home = None;
+        agent.stopped = false;
         true
     }
 
@@ -1998,7 +2027,9 @@ impl Crowd {
     /// crowd. See [`CrowdSettings::home_reach`].
     ///
     /// A unit that [stands firm](crate::crowd#standing-firm) keeps its home,
-    /// and does not go back to it until it is released.
+    /// and does not go back to it until it is released. A member of a group
+    /// that has stopped trying to get back (see [Going
+    /// home](crate::crowd#going-home)) keeps its home too.
     ///
     /// It is a point. On a mesh with heights the unit's home is also on a level,
     /// the ground it was set on, and a unit is at home only there (see
@@ -2158,6 +2189,11 @@ fn apart_from(at: (i64, i64), point: Point) -> i128 {
 /// getting nowhere ask to swap homes with a mate of their band. This is the
 /// one step in which the order of the units counts: they are taken in
 /// ascending id order, and one that swapped is taken by no other that tick.
+///
+/// One that has run out of patience and swaps with no mate gives up: it takes
+/// the place it is at for its home. A member of a group that is not done keeps
+/// its home. If a mate of its group is on its way it rests and tries again;
+/// otherwise it stops trying (see `Agent::stopped`).
 fn swap_homes(settings: &CrowdSettings, agents: &mut [Agent]) {
     for i in 0..agents.len() {
         if agents[i].stuck == Stuck::No {
@@ -2165,12 +2201,20 @@ fn swap_homes(settings: &CrowdSettings, agents: &mut [Agent]) {
         }
         let swapped = swap_with_mate(settings, agents, i);
         if !swapped && agents[i].stuck == Stuck::GiveUp {
+            // A member whose group has not arrived keeps its home, for no mate
+            // swaps while the group walks. It tries again while a mate of its
+            // group is on its way, and with none it stops trying.
+            let unit = &agents[i];
+            let member = unit.band.is_some() && unit.group.is_some();
+            let stops = member
+                && !agents.iter().any(|mate| {
+                    mate.id != unit.id && mate.group == unit.group && mate.on_its_way()
+                });
             let agent = &mut agents[i];
             agent.homing = false;
             agent.quiet = 0;
-            // A member whose group has not arrived keeps its home and tries
-            // again, for no mate swaps while the group walks.
-            if agent.band.is_none() || agent.group.is_none() {
+            agent.stopped = stops;
+            if !member {
                 agent.home = Some(agent.mover.at.point);
                 agent.home_ground = HomeGround::Of(agent.mover.at.poly);
                 agent.swaps = 0;
@@ -2252,6 +2296,7 @@ fn swap_with_mate(settings: &CrowdSettings, agents: &mut [Agent], slot: usize) -
         agent.quiet = 0;
         agent.home_best = 0;
         agent.home_idle = 0;
+        agent.stopped = false;
     }
     true
 }
@@ -2830,6 +2875,7 @@ fn update_routes(
                     None => HomeGround::Of(agent.mover.at.poly),
                 };
                 agent.swaps = 0;
+                agent.stopped = false;
             }
             Some(Status::Stalled) => {
                 events.push(Event::Stalled(agent.id));
@@ -2929,6 +2975,7 @@ fn swap_spots(agents: &mut [Agent], meshes: &[&NavMesh], gap: Coord, slot: usize
         mate.quiet = 0;
         mate.home_idle = 0;
         mate.swaps = 0;
+        mate.stopped = false;
         // On a mesh with heights, the mate keeps the level of the spot: it
         // sees the spot only on that level.
         let level = height_of(mesh, own).map(|height| (height, gap));
@@ -3385,6 +3432,258 @@ mod tests {
         assert!(scene.crowd.members(group).is_none());
         assert_eq!(scene.on_spots(), [1; 9]);
         assert!(homes_are_the_spots(&scene));
+    }
+
+    // ------------------------------------- a member that stops trying to go home
+    //
+    // A member of a group that is not done, whose patience runs out with no
+    // mate of its group on its way, stops trying (see `Agent::stopped`).
+
+    /// The lattice of 3 across, sent as a group with a tenth member whose spot
+    /// a unit that stands firm is on. The nine arrive at once, and the tenth
+    /// walks 38 m and reports `Stalled` beside the unit that stands, so the
+    /// group is not done and no mate is on its way. Returns the scene, the
+    /// group, the tenth member and the unit that stands.
+    fn held_open() -> (Scene, GroupId, AgentId, AgentId) {
+        let settings = CrowdSettings {
+            home_patience: 60,
+            ..CrowdSettings::default()
+        };
+        let mut scene = Scene::new(1, settings, false);
+        let spec = AgentSpec {
+            layer: 0,
+            limits: crate::Kinematics::per_second(500, 5_000, 5_000, 10_000, 6_000, 20),
+            weight: 1,
+        };
+        let start = scene.mesh.nearest(p(39_000, 3000), 0).unwrap();
+        let far = scene.crowd.add(spec, start, Angle::ZERO);
+        let spot = scene.mesh.nearest(p(1000, 3000), 0).unwrap();
+        let stands = scene.crowd.add(spec, spot, Angle::ZERO);
+        scene.crowd.set_firm(stands, true);
+        let mut members = scene.units.clone();
+        members.push(far);
+        let mut places: Vec<Location> = scene
+            .spots
+            .iter()
+            .map(|&spot| scene.mesh.nearest(spot, 0).unwrap())
+            .collect();
+        places.push(spot);
+        let route = scene.mesh.find_path_toward(CENTRE, CENTRE, 500).unwrap();
+        let group = scene
+            .crowd
+            .move_group(&[&scene.mesh], &members, route, &places)
+            .unwrap();
+        let mut ticks = 0;
+        while !scene.events.contains(&Event::Stalled(far)) {
+            assert!(ticks < 600, "the tenth member did not report");
+            scene.run(1);
+            ticks += 1;
+        }
+        scene.events.clear();
+        (scene, group, far, stands)
+    }
+
+    /// Unit 0 of the scene is pushed out of its spot, and the scene is run
+    /// until it has stopped trying to get back.
+    fn push_out_until_it_stops(scene: &mut Scene) {
+        scene.push_out(0, 1);
+        let mut ticks = 0;
+        while !scene.crowd.agents[0].stopped {
+            assert!(ticks < 600, "the member did not stop trying");
+            scene.run(1);
+            ticks += 1;
+        }
+    }
+
+    /// `held_open`, with unit 0 pushed out and stopped.
+    fn stopped_in_an_open_group() -> (Scene, GroupId, AgentId, AgentId) {
+        let (mut scene, group, far, stands) = held_open();
+        push_out_until_it_stops(&mut scene);
+        (scene, group, far, stands)
+    }
+
+    /// Unit 0 of the scene sets out for its home again, after the quiet ticks
+    /// that any unit waits for, and then every spot is filled, by the swaps of
+    /// homes that are made where no group is walking.
+    fn tries_again_and_fills_the_hole(scene: &mut Scene) {
+        let mut ticks = 0;
+        while !scene.crowd.agents[0].homing {
+            assert!(ticks <= 21, "it did not set out again");
+            scene.run(1);
+            ticks += 1;
+        }
+        watch(scene, 600, 8);
+        assert_eq!(scene.on_spots(), [1; 9]);
+        assert!(homes_are_the_spots(scene));
+    }
+
+    #[test]
+    fn a_member_stops_trying_when_no_mate_of_its_group_is_on_its_way() {
+        let (mut scene, group, far, _) = held_open();
+        let unit = scene.units[0];
+        assert_eq!(
+            scene.crowd.agent(far).unwrap().status,
+            Some(Status::Stalled)
+        );
+        // A unit of another group is on its way all along, well clear of the
+        // lattice: it is no mate, and it keeps nobody trying.
+        let start = scene.mesh.nearest(p(39_000, 17_000), 0).unwrap();
+        let goal = scene.mesh.nearest(p(1000, 17_000), 0).unwrap();
+        let spec = scene.crowd.agents[0].spec;
+        let other = scene.crowd.add(spec, start, Angle::ZERO);
+        let route = scene.mesh.find_path_between(start, goal).unwrap();
+        scene
+            .crowd
+            .move_group(&[&scene.mesh], &[other], route, &[goal])
+            .unwrap();
+        push_out_until_it_stops(&mut scene);
+        assert_eq!(
+            scene.crowd.agent(other).unwrap().status,
+            Some(Status::Moving)
+        );
+        scene.crowd.remove(other);
+        assert_eq!(scene.crowd.home(unit), Some(CENTRE));
+        assert_eq!(scene.crowd.spot(unit).map(|spot| spot.point), Some(CENTRE));
+        // It stopped in the tick in which its patience ran out, and brakes to
+        // a halt in the next; then it does not set out again, nor move.
+        assert_eq!(scene.crowd.agents[0].home_idle, 60);
+        scene.run(1);
+        let at = scene.places()[0];
+        for _ in 0..1000 {
+            scene.run(1);
+            assert!(!scene.crowd.agents[0].homing);
+            assert_eq!(scene.places()[0], at);
+        }
+        assert!(scene.crowd.members(group).is_some(), "the group was done");
+        assert_eq!(scene.crowd.home(unit), Some(CENTRE));
+        assert!(scene.events.is_empty(), "{:?}", scene.events);
+    }
+
+    #[test]
+    fn a_member_that_stopped_stays_stopped_while_a_mate_walks_and_tries_when_the_group_is_done() {
+        let (mut scene, group, far, stands) = stopped_in_an_open_group();
+        // The unit that stands goes, and the game puts the tenth member back
+        // where it started and gives it a new route to its spot.
+        scene.crowd.remove(stands);
+        let start = scene.mesh.nearest(p(39_000, 3000), 0).unwrap();
+        let spot = scene.crowd.spot(far).unwrap();
+        scene.crowd.place(far, start);
+        let route = scene.mesh.find_path_between(start, spot).unwrap();
+        assert!(scene.crowd.set_member_route(far, route));
+        let mut ticks = 0;
+        while scene.crowd.members(group).is_some() {
+            assert!(ticks < 600, "the group was not done");
+            assert!(scene.crowd.agents[0].stopped && !scene.crowd.agents[0].homing);
+            assert_eq!(scene.crowd.home(scene.units[0]), Some(CENTRE));
+            scene.run(1);
+            ticks += 1;
+        }
+        assert!(scene.events.contains(&Event::GroupArrived(group)));
+        tries_again_and_fills_the_hole(&mut scene);
+    }
+
+    #[test]
+    fn a_member_that_stopped_tries_again_when_its_group_is_ended_or_it_leaves_it() {
+        // The group is ended by `disband`.
+        let (mut scene, group, _, _) = stopped_in_an_open_group();
+        assert!(scene.crowd.disband(group));
+        scene.run(1);
+        assert!(!scene.crowd.agents[0].stopped);
+        tries_again_and_fills_the_hole(&mut scene);
+
+        // The group is ended by `stop` of the one member that has not arrived:
+        // the others have, so it is done in that tick.
+        let (mut scene, group, far, _) = stopped_in_an_open_group();
+        assert!(scene.crowd.stop(far));
+        scene.run(1);
+        assert_eq!(scene.events, [Event::GroupArrived(group)]);
+        scene.run(1);
+        assert!(!scene.crowd.agents[0].stopped);
+        tries_again_and_fills_the_hole(&mut scene);
+
+        // The unit leaves its group, with a route of its own to open ground
+        // beyond the lattice. It is then a unit of no group and no band: it
+        // arrives, is at home there, and goes back there when it is pushed off.
+        let (mut scene, group, _, _) = stopped_in_an_open_group();
+        let unit = scene.units[0];
+        let from = scene.crowd.agent(unit).unwrap().at;
+        let goal = scene.mesh.nearest(p(20_000, 17_000), 0).unwrap();
+        let route = scene.mesh.find_path_between(from, goal).unwrap();
+        assert!(scene.crowd.set_route(unit, Follow::new(route)));
+        scene.run(1);
+        assert!(!scene.crowd.agents[0].stopped);
+        assert_eq!(scene.crowd.group_of(unit), None);
+        scene.run(100);
+        assert_eq!(scene.crowd.home(unit), Some(goal.point));
+        let pushed = scene.mesh.nearest(p(20_000, 15_000), 0).unwrap();
+        scene.crowd.agents[0].mover.place(pushed);
+        scene.run(100);
+        assert!(
+            dist(scene.places()[0], goal.point) <= 100,
+            "{:?}",
+            scene.places()[0]
+        );
+        assert_eq!(scene.crowd.agents[0].swaps, 0);
+        assert!(scene.crowd.members(group).is_some());
+    }
+
+    #[test]
+    fn a_member_that_stopped_tries_again_when_the_game_places_it() {
+        let (mut scene, group, _, _) = stopped_in_an_open_group();
+        let unit = scene.units[0];
+        let at = scene.crowd.agent(unit).unwrap().at;
+        assert!(scene.crowd.place(unit, at));
+        assert!(!scene.crowd.agents[0].stopped);
+        // Where it is placed is its home. Pushed off it, it goes back.
+        assert_eq!(scene.crowd.home(unit), Some(at.point));
+        let pushed = scene
+            .mesh
+            .nearest(p(at.point.x, at.point.y + 3000), 0)
+            .unwrap();
+        scene.crowd.agents[0].mover.place(pushed);
+        scene.run(100);
+        assert!(
+            dist(scene.places()[0], at.point) <= 100,
+            "{:?}",
+            scene.places()[0]
+        );
+        assert!(scene.crowd.members(group).is_some(), "the group was done");
+    }
+
+    #[test]
+    fn a_member_that_stopped_tries_again_when_it_is_given_a_route_or_a_spot() {
+        // A new route to its spot, which keeps it in its group.
+        let (mut scene, group, _, _) = stopped_in_an_open_group();
+        let unit = scene.units[0];
+        let from = scene.crowd.agent(unit).unwrap().at;
+        let spot = scene.crowd.spot(unit).unwrap();
+        let route = scene.mesh.find_path_between(from, spot).unwrap();
+        assert!(scene.crowd.set_member_route(unit, route));
+        assert!(!scene.crowd.agents[0].stopped);
+        assert_eq!(scene.crowd.group_of(unit), Some(group));
+
+        // A swap of spots takes it as the mate. The tenth member is put 10 m
+        // to the right of the centre with a new route to its spot, at the far
+        // left, and the other eight stand firm, so that no other mate is
+        // taken. The stopped member gets the spot at the far left, sets out for
+        // it at once, and goes on doing so.
+        let (mut scene, _, far, _) = stopped_in_an_open_group();
+        for &id in &scene.units[1..] {
+            scene.crowd.set_firm(id, true);
+        }
+        let place = scene.mesh.nearest(p(30_000, 10_000), 0).unwrap();
+        let there = scene.crowd.spot(far).unwrap();
+        scene.crowd.place(far, place);
+        let route = scene.mesh.find_path_between(place, there).unwrap();
+        assert!(scene.crowd.set_member_route(far, route));
+        let slot = scene.crowd.slot(far).unwrap();
+        assert!(ask(&mut scene, slot, true));
+        assert_eq!(spot_of(&scene, 0), Some(there.point));
+        assert!(!scene.crowd.agents[0].stopped && scene.crowd.agents[0].homing);
+        let before = scene.places()[0];
+        scene.run(5);
+        assert!(scene.crowd.agents[0].homing);
+        assert!(dist(scene.places()[0], there.point) < dist(before, there.point));
     }
 
     #[test]

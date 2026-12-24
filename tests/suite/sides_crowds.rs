@@ -533,7 +533,7 @@ fn a_group_sent_onto_units_that_stand_moves_none_and_gets_no_spot_that_one_holds
     });
     let sent = total(&sent);
     // Measured: 86 of the 196 spots are on a unit that stands. Of those
-    // members 2 say `Arrived` (and end 2.6 and 3.7 m from their spots); the
+    // members 2 say `Arrived` (and end 4.3 and 3.3 m from their spots); the
     // other 84 end `Stalled`, at rest, after their 5 new routes.
     assert_eq!((sent.on_a_unit, sent.members), (86, 196));
     assert!(sent.on_a_unit_arrived <= 2, "{sent:?}");

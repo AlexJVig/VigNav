@@ -178,7 +178,7 @@ fn kept_apart_and_arriving(number: usize) {
 fn driving_units_in_groups_on_open_ground_keep_apart_and_arrive_about_as_well_as_one_by_one() {
     // Of 480 units, in groups and one by one: 360 and 354 slowing, 382 and
     // 371 with a pivot of a half turn, 373 and 364 with a quarter turn. The
-    // most that two units stayed overlapped, of one group and of two: 1 and 2
+    // most that two units stayed overlapped, of one group and of two: 4 and 6
     // mm slowing, 28 and 20 with a half turn, 6 and 2 with a quarter turn.
     kept_apart_and_arriving(0);
 }
