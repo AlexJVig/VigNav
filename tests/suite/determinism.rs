@@ -3452,7 +3452,7 @@ fn sides_answers(origin: Point) -> (Answers, SidesCounts) {
 /// others, it must come out the same on every platform, and changes only when
 /// what a crowd does with units that stand firm or are on sides is meant to
 /// change.
-const RECORDED_SIDES: u64 = 0x1f64_6ea6_0987_3c9a;
+const RECORDED_SIDES: u64 = 0xe615_acb0_d4b6_d9e1;
 
 #[test]
 fn units_that_stand_and_units_on_sides_match_the_recorded_fingerprint() {

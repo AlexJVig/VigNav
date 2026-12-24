@@ -618,6 +618,7 @@ the units are visited, 1 and 7:
     is the newcomer there;
   - it does not walk home, and one that was walking home stops. It keeps its
     home, and once it is released it goes there, if it is away;
+  - no unit sets out for a home that it is on (see Going home under Groups);
   - it is not taken as a mate for a swap of homes or of spots.
 
   The flag has no effect on the way: a unit that is sent goes as any unit does,
@@ -626,7 +627,9 @@ the units are visited, 1 and 7:
   scenes of the `firm` tests, walkers of weight 1 and the units in their way
   take the same places at every tick whether those are of weight 1 and told to
   stand firm or of weight 100. The flag says it outright, holds against a unit
-  of any weight, and is set and cleared without changing the unit's weight. With
+  of any weight, and is set and cleared without changing the unit's weight. One
+  thing a weight does not do: a unit waits for a home that a firm unit is on,
+  and sets out for one that a heavy unit of its own side is on. With
   no unit told to stand firm and every unit on one side, a crowd runs bit for
   bit as it did before there were the two calls. A unit that stands firm is not
   a wall, and routes know nothing of it: see Standing firm in Limits.
@@ -640,7 +643,9 @@ the units are visited, 1 and 7:
   firm is:
   - it does not make room for it, and the other takes the whole of the
     avoidance against it, and goes round;
-  - it takes none of a push from it, and the other takes all of it.
+  - it takes none of a push from it, and the other takes all of it;
+  - the other, pushed off its home, does not set out for it while this one is
+    on it and stays there (see Going home under Groups).
 
   A unit stands to another when it will not make room for it: it stands firm,
   or it is at rest and the other is of another side. Of two units that stand to
@@ -1033,7 +1038,15 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   arrives. A unit at rest more than `home_reach` (300 mm) from its home, and
   not standing firm, waits until no unit on its way has been within
   `home_quiet_reach` (4 m) of it for `home_quiet` (20) ticks, units going home
-  themselves not counting. Then, if home is in line of sight, it goes there in
+  themselves not counting. Nor does it count a quiet tick while its home is
+  *covered*: while a unit that stands to it (see Sides under Crowds) is on the
+  home, on the home's level and nearer to it than the two radii together less
+  `follow.arrive_reach`, and stays there, which is to say that it does not
+  itself wait to go home, or that its own home is covered too. So it waits,
+  keeps its home, and goes when the home is free, and units that rest on each
+  other's homes all set out. Without the rule it could get within reach of the
+  home, be pushed off, and set out again, for ever (see A home that a unit
+  stands on under Limits). Then, if home is in line of sight, it goes there in
   a straight line, choosing among the others and the walls as any unit does,
   and stops within 100 mm (`follow.arrive_reach`). It has no route and
   allocates nothing, keeps its status, and says nothing when it goes or
@@ -1556,14 +1569,14 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   | No sides / two sides | Units that arrive | New routes | Worst overlap that lasts |
   |---|---|---|---|
   | Open ground | 458 / 434 | 0 / 0 | 10 / 61 mm |
-  | Open ground, new routes | 474 / 456 | 36 / 122 | 7 / 116 mm |
+  | Open ground, new routes | 474 / 456 | 36 / 120 | 7 / 116 mm |
   | Mazes | 177 / 156 | 0 / 0 | 60 / 715 mm |
   | Mazes, new routes | 279 / 239 | 441 / 599 | 60 / 258 mm |
   | Narrow mazes, new routes | 372 / 362 | 65 / 118 | 73 / 75 mm |
-  | All 2400 units | 1760 / 1647 | 542 / 839 | 73 / 715 mm |
+  | All 2400 units | 1760 / 1647 | 542 / 837 | 73 / 715 mm |
 
   With no sides no two units stay 100 mm deep, and 4 pairs stay 50 mm deep;
-  with two sides 19 pairs and 32. One pair decides the worst overlap. The
+  with two sides 19 pairs and 33. One pair decides the worst overlap. The
   `sides_crowds` test holds bars on the two sides (at least 1600 arrive, at
   most 40 pairs are 100 mm deep, the worst overlap is at most 750 mm) and the
   figures of one side exactly.
@@ -1581,9 +1594,9 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   | Spots on a unit that stands | 282 | 0 | 0 | 0 |
   | Members that arrive | 392 | 646 | 633 | 683 |
   | Groups that report `GroupArrived`, of 30 | 0 | 6 | 7 | 10 |
-  | Worst overlap with a unit that stands | 2049 mm | 1070 mm | 1938 mm | 896 mm |
+  | Worst overlap with a unit that stands | 2753 mm | 1070 mm | 1938 mm | 896 mm |
   | The same at the end | 1465 mm | 5 mm | 1 mm | 1 mm |
-  | Worst overlap of two members | 2599 mm | 1985 mm | 2577 mm | 2230 mm |
+  | Worst overlap of two members | 2921 mm | 1985 mm | 2577 mm | 2230 mm |
   | The same at the end | 1994 mm | 1975 mm | 1909 mm | 187 mm |
 
   - *A spot on a unit that stands stays taken.* Of the 282 members with such a
@@ -1591,10 +1604,22 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
     done, and 16 say `Arrived`; 2 of the 282 end within 200 mm of the spot.
   - *A unit that stands is not a wall.* Members pressed against it overlap it,
     and members pressed among such units overlap each other and can stay so:
-    the worst figures are of units 7 m across in the tightest blocks. It is so
-    without `set_firm` and `set_side` as well: units of weight 100 in the place
-    of the units that stand give the same figures in all 30 scenes, onto and
-    through.
+    the worst figures are of units 7 m across. It is so without `set_firm` and
+    `set_side` as well: units of weight 100 in the place of the units that
+    stand give the same figures in all 30 scenes through and in 28 onto. In the
+    other 2 a member waits for its spot among units of another side or firm
+    ones, where it sets out among heavy ones of its own side (see A home that a
+    unit stands on). The worst figures of the column Onto are those of one of
+    the 2, where, with one member waiting, another goes through the line on its
+    way to its spot, 2753 mm into a unit that stands and 2921 mm into a mate;
+    at the end of that scene no member is more than 6 mm inside a unit that
+    stands, or 66 mm inside a mate. With heavy units in their place the worst
+    of that column are 2049 mm and 2599 mm.
+  - *They come to rest.* Each of the 32 runs of the `sides_crowds` test (8 of
+    the scenes, onto and through, with and without the areas) is carried on for
+    4,000 ticks with no new route given, and in the last 500 no unit changes
+    place. Measured once, the same holds in all 120 runs of the 30 scenes. With
+    0.10.0 a unit still moved in 20 of the 32 and in 78 of the 120.
   - *An `Avoid` area under each unit that stands* keeps the spots off the
     units, and still not every member gets in.
   - *The route to such a group can end far from the goal.* The centre of the
@@ -1606,6 +1631,31 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
     100_000)`, which is the route to that centre; or find the centre with
     `nearest_reachable(first, goal, 100_000)`, route to it with
     `find_path_between` and make the spots with `spots_round_at`.
+- **A home that a unit stands on.** A unit does not set out for a home that is
+  covered (see Going home), and waits for as long as it is: it keeps its home,
+  does not try to swap homes with a mate, as it is not going home, and keeps
+  the crowd building its grid of units each tick.
+  - *Who stays.* A unit that stands to the one that waits covers its home only
+    if it stays there: if it does not wait to go home (a firm unit, a unit at
+    home or with no home, a member that has stopped trying), or if it waits and
+    its own home is covered.
+  - *One that waits and cannot go does not stay.* A unit that waits to go home,
+    and whose own home is not covered, covers no other home, whether it can set
+    out or not: it may have no sight of its home, or traffic may keep it
+    waiting. A unit whose home it is on sets out as it would without the rule.
+  - *A small overlap is not seen.* A unit that would overlap one on its home by
+    `follow.arrive_reach` or less sets out: beside one such unit there is room
+    within reach of the home.
+  - *A walk already begun goes on.* A unit that is going home when another
+    comes to stand on its home goes on with that try, and the rule holds it
+    from then on. A mate in a swap of spots sets out at once, covered or not.
+  - *A heavy unit of its own side* that is not firm takes only a small share of
+    a push, and yet covers no home.
+  - *Far off is not seen.* The unit on the home is looked for in the cells
+    round it, which are at least `reach` (8 m) wide: one further from the home
+    than that can be missed. Only units so wide that two radii less
+    `follow.arrive_reach` are more than `reach` can be on a home from so far.
+  - *`home_quiet` 0* turns the rule off: such a unit sets out without counting.
 - **The overlap bars are noisy.** The tests of `random` hold their bars on
   overlaps over 12 maps a run, and one pair can decide a run. Measured once on
   36 maps, slowing units break some of those bars of 100 mm: 145 mm in the
@@ -1679,7 +1729,9 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   it is not done, a member that has arrived, is off its spot and does not stand
   firm keeps its spot for its home. It tries to get back while a mate of its
   group is on its way, and stops trying when its patience runs out with none
-  (see Going home). In the `groups` test five units 4 m across are sent to a
+  (see Going home). A member also waits off a spot that a unit which stands to
+  it is on and stays on (see A home that a unit stands on).
+  In the `groups` test five units 4 m across are sent to a
   goal on open ground, with `for_radius` and up to five new routes a member.
   The first is pushed off the spot in the middle onto the spot of the second,
   which stays `Stalled`. The first moves in 696 of 20,000 ticks, last in tick
@@ -2041,7 +2093,7 @@ Rust 1.98 or newer, edition 2024; the toolchain is pinned in
 
     Crowds, the five crowd runs of the `random` tests on 12 maps each, with
     every second unit on a second side and nothing laid under any unit: 1647
-    units arrive where 1760 did, with 839 new routes where there were 542, and
+    units arrive where 1760 did, with 837 new routes where there were 542, and
     19 pairs are 100 mm deep where none was. See Crowds of two sides get no
     help under Limits.
 
@@ -2122,48 +2174,57 @@ The suite lives in `tests/suite/`, one module per flow:
 | `homing` | A unit going home: its home from where it starts, from a route's end, from `place` and with none while it is on a route; a unit pushed aside that waits for quiet and goes back; one that never gets quiet; no event while it goes; no sight of home; a crowd passing; members after their group is gone; giving up and taking its place; and two runs the same |
 | `firm` | Units that stand firm (`set_firm`). On open ground, for the three kinds of unit of `turning`, each slowing for its turns and driving with a pivot of a half turn: a walker sent past one, dead centre and 1 to 3 radii to the side, which is not moved, and the walker gets past with at most one new route, and no more than 11 % later than with no unit told where it needs none; a walker sent to where one stands or near it, which arrives where there is room for it and otherwise reports `Stalled` beside it, overlapping nothing; and lines of 8 and blocks of 25 of them with 24 and 25 walkers sent through, on straight routes and on routes round `Avoid` areas, none of them moved, at least 427 of 432 walkers past the lines and 290 of 300 past the blocks on the routes round and 407 and 265 on the straight ones, no walker more than 768 mm inside one on the routes round and 1956 mm on the straight ones, and none more than 1 mm inside one at the end. Each of these 138 cases is also run with units of weight 100, not told, in their place, and every unit is in the same place at every tick. A unit told to stand firm off its place, which does not walk home until it is released and then goes as one never told; one told on its way home, which stops; a unit sent while firm, which goes as any unit does and stands firm again where it arrives; two firm units that overlap, at rest as long and one longer, and one that the game puts on the other; a firm mate that no swap of spots takes; units that are not in the crowd; and the same run twice, and on ground moved by an offset |
 | `sides` | Units on sides (`set_side`). The 138 cases of `firm` with the units that stand on side 1 and the walkers on side 2, tick for tick beside the same with the units that stand told to stand firm: every unit is in the same place at every tick. Every unit on side 7 beside nothing set, and sides 9 and 4 beside 1 and 2, tick for tick, on six of those cases and on a crowd of `random` in a maze. A unit at rest passed by a walker of its own side, which moves it as with no sides, and by one of another, which does not move it; two units of two sides that come to rest or are added against each other, of which the one that was there holds, and two added together, which share the push by weight; a unit that makes way for its own beside a third of another side, which it goes round without touching where the third has been at rest longer (by one tick) or stands firm, and steps into where the two have been at rest as long; where the third came to rest later, the third gets out of the unit's way; six units of another side round a unit, which use up none of its neighbours where it leaves them out, and all of them where they have been at rest longer or stand firm; a firm unit and a walker of one side; a side changed as a unit is about to make way, which then holds; units that are not in the crowd; the two armies of the timing example on two sides, which cross as they do on none, tick for tick, with 271 arrivals and 361 new routes; and the same run twice, and on ground moved by an offset |
-| `sides_crowds` | Units on sides in crowds, and groups among units that stand. The five crowd runs of `random`, 12 maps each, with every second unit on side 1 and the others on side 2 and no area under any: at least 1600 of 2400 units arrive, at most 40 pairs stay 100 mm deep, and the worst overlap that lasts is at most 750 mm. With every unit on side 7: 1760 arrive with 542 new routes, as with no sides, and every map runs tick for tick as `random` runs it. One map of two sides run twice. Groups of 24 or 25 sent onto and through lines and blocks of units at rest, in 8 scenes of `firm`: no unit that stands moves, and a group goes the same among units of another side as among firm units of its own; sent onto, 86 of 196 spots are on a unit that stands, no group is done, and every member that has not arrived ends `Stalled`; with an `Avoid` square under each unit that stands, no spot is on a unit or in a square, at least 165 of 196 members arrive, the route to the group ends up to 43.75 m from the goal, and a reach of 500 mm gives `GoalOffMesh` in 7 of the 8; and ceilings on the overlaps with units that stand and between members |
+| `sides_crowds` | Units on sides in crowds, and groups among units that stand. The five crowd runs of `random`, 12 maps each, with every second unit on side 1 and the others on side 2 and no area under any: at least 1600 of 2400 units arrive, at most 40 pairs stay 100 mm deep, and the worst overlap that lasts is at most 750 mm. With every unit on side 7: 1760 arrive with 542 new routes, as with no sides, and every map runs tick for tick as `random` runs it. One map of two sides run twice. Groups of 24 or 25 sent onto and through lines and blocks of units at rest, in 8 scenes of `firm`: no unit that stands moves, and a group goes the same among units of another side as among firm units of its own; sent onto, 86 of 196 spots are on a unit that stands, no group is done, and every member that has not arrived ends `Stalled`; with an `Avoid` square under each unit that stands, no spot is on a unit or in a square, at least 165 of 196 members arrive, the route to the group ends up to 43.75 m from the goal, and a reach of 500 mm gives `GoalOffMesh` in 7 of the 8; and ceilings on the overlaps with units that stand and between members. All 32 of these runs carried on 4,000 ticks with no new route, in which no unit changes place in the last 500; and one of them by itself, in which a member waits 4.6 m from its spot, on which two units that stand are |
 | `levels` | Routes that record heights and followers that keep their level. The platform, with a ramp 2 m wide in a gap of 4 m and a wall a metre thick at each side of it, as a mesh shrunk by the radius of its unit has: the route `[(35 m, 2 m), (10 m, 8 m), (10 m, 9 m), (30 m, 10 m)]` over polygons 1, 0, 4 and 5, heights 0, 0, 0 and 6 m; `Follow::new` of it, which comes within a metre of the foot of the ramp and arrives on the platform, with a level gap of 2 m, 0 and below 0; and the same points followed with `Follow::through`, which arrive on the platform too. The same platform with its ramp flush against the plaza, a wall of no thickness (the limit under One point, two polygons): `Follow::through` ends `Arrived` under the platform on tick 50; `Follow::new` does not say `Arrived` there and ends `Stalled`, because the mover reaches the end of the wall on polygon 1, which does not join the ramp; and the unit put on polygon 0 there climbs and arrives on the platform. On block maps of seeds 1 to 20 (30 routes a seed between cell centres, on the ground and on decks): all 600 routes followed with `Follow::new` arrive on the level of their goal, where one of 600 followed with `Follow::through` arrives under its goal. Heights of every route on a flyover, a platform, the hand-made mesh of `heights` and block maps, with and without obstacles of all three kinds: one for each point, the first and last read at the start and goal, each point on a polygon of its corridor in order with its height to 1 mm, and a route that passes `check_path` (`check_route` with obstacles); none on a mesh with no heights. Routes that do not move: the same `points` and `corridor` on block maps built with and without heights, with the same obstacles. A goal on `Avoid` ground over a deck stays on the deck. `through_at` and `new` the same tick for tick, and the panics for the wrong number of heights; the gap (10 m takes the plaza for the platform's level, and the run is the plan-only run tick for tick; 0 and below 0 the same; on a flush ramp 10 m says `Arrived` under the goal and 5 m does not); `for_radius` and the default of 2 m; heights on a mesh with none ignored; and a route cut on a deck found as it is on one surface. Unit tests of the walk that arrives on a level are in `src/path.rs` and of the walks that test a cut route in `src/cut.rs`. |
 | `crowd_levels` | Crowds on two levels. On the flyover: a unit on the road and one on the deck that crosses over it, going as each goes with the other standing far off, tick for tick (place, velocity and heading) and arriving on the same ticks, where on a mesh built from the same polygons with no heights they go up to 4.3 m and 2.6 m off and arrive 17 and 10 ticks late; a unit parked on the deck that a unit drives under, which does not move, where on a mesh with no heights it is pushed 2.2 m; two streams of 20 units, one along the road and one along the deck, all 40 arriving and every unit as it is with its stream alone, tick for tick, where with no heights 14 and 10 arrive and none goes as it does alone; the same units added in another order of streams (ids that agree modulo 16, with stand-ins at rest between); a mesh whose heights are all 0, with the same two streams as a mesh with no heights; a unit pushed off its place under the deck that goes back on the tick it does alone though a unit crosses over it, where with no heights it is back 52 ticks later; and `place` of a unit on the road under its old home. On the platform: the lists `walls_near` gives, which judge by the plan (11 walls at (17 m, 10 m) with reach 8 m, both sides of the ramp among them); a unit on the platform and one that walks the other way under it, from 22 m to 36 m on one line, which go 0.62 and 0.63 m off the way they go alone and arrive 2 ticks late (0.27 and 0.28 m and 1 tick with `level_gap` 0), the limit under Height; and two units at rest, one over the other, which are not pushed. Groups: four units sent up a ramp to spots on a platform, and to spots on the other storey of six walks on block maps (seeds 2, 15, 16, 18 and 20), where every member arrives on the level of its spot and the group arrives. Measured once, with a loop that is not kept, before members were judged by the level: 689 of 7578 such walks (seeds 1 to 20, from each cell of ground with an even column plus row to each deck, four units standing 2.2 m apart round the middle of the cell) had a member that said `Arrived` on the ground under its spot or the deck over it, 2094 members in all, and none has now; the first of the six had 3 of 4 on the wrong level and a member that never arrived. |
 | `groups` | Spots round a goal on open ground, in corners, round walls, on islands, in blocked and avoided ground; `assign` against hand-worked answers and brute force, with no two walks crossing; eight units through a gap with one slower than the rest; two groups crossing; members leaving by `set_route`, `stop`, `remove` and a new group; `spot` and `set_member_route`; `disband`; calls that cannot be made; and the order of calls. A group of two classes on two meshes of one hall, where a fence blocks the small class only: with one route for both classes (`move_group`) the small members report and do not arrive, and with a route for each layer (`move_group_by_layer`) every member arrives and the group says so once, after the last of either class; the speed of the slowest member of either class; a member whose layer has no route, a layer named twice and a layer that no member walks on; one layer and one route run tick for tick as `move_group` runs them; and a member whose layer is not among the meshes. Swapping spots (`spot_swap_after`): a pocket of nine units 1 m across on open ground, on spots 1100 mm apart, where the member for the middle spot finds it closed in by the eight others, which have arrived: it swaps with the mate whose spot is nearest, at the tick worked out by hand from where the two stand, and the group arrives, once, after it, 129 ticks before it does with swaps off; a pocket where the mates are too heavy to push, where a member that cannot swap reports `Stalled` and one that swaps in the tick it would report does not; a mate of another layer, which is never the partner, with every layer holding its own spots on every tick; a unit of no group in the way, which is left as it is; units sent alone, which run tick for tick as with the setting off; the same pocket with the units added the other way round; and a lattice of 5 by 5 where a member swaps twice and each swap brings the two nearer. A group that is not done: five units 4 m across on open ground, of which one is pushed onto the spot of another, which then stays `Stalled` after its five new routes, while the first tries to get back only until no mate is on its way, and then rests off its spot, which stays its home (it moves in 696 of 20,000 ticks, last in tick 987); `disband`, and `stop` for the member that is `Stalled`, after which it tries once more, takes the place it is at and rests; and `spot_swap_after` 20, with which the group is done at tick 165 |
 | `town` | Towns generated from a seed (blocks and streets, open squares, lots joined across a street, dead ends, props on the small units' mesh only): the same town twice and different towns for different seeds, a way across for both classes of unit, and each town as generated. One order of 60 units of two classes across each town (one group of both classes with a route for each layer, 5000 ticks, the crowd with the settings of `CrowdSettings::for_radius(3500)`, waiting up to 300 ticks, `wait_ticks`, and swapping spots after 20 ticks, `spot_swap_after`), with no new routes and with a new route for each unit that reports `Stalled` or `NeedsRoute`: the units that arrive, the new routes given, the units that report in the first 300 ticks, the units still moving at the end, and the members that first head for the start of their layer's route; and no unit off its mesh. Each run carried on with no new route: every unit comes to rest |
-| `determinism` | Recorded fingerprints of routes, of routes over cost areas, of generated meshes, of movement, of followers and a crowd on cost areas, of steering, of groups, of a town order, of what a mesh with heights answers (on block maps of two storeys: heights, lookups by height, obstacles with a range of heights, routes, followers and a crowd), of what units that drive through their turns do (on yards, a maze and open ground with obstacles laid: movers stepped through wishes, followers on routes round walls, the answers of `avoid::choose`, and crowds that mix them with units that slow for their turns) and of what units that stand firm and units on sides do (on a hall, a room and two mazes, all with walls: walkers past units that stand and through a door they stand in, a crowd of two sides across the mazes, a firm unit held, released, sent and put on another, spots and homes swapped, and units at rest among walkers and units of their own side and of others), which must match on every platform. For the last two it is also checked that moving the maps moves every place by as much and changes nothing else, that the same things built twice answer the same, and, by counts read from outside, that the answers hold what they are for. For driving units: units that move while turned away and that stand for their pivot, the turn cap, the corner pace, the end of the way and the rule of avoidance at work, and units that slow for their turns arriving among them. For standing firm and sides: units that stand are touched and not moved by a millimetre, and walkers get past them; a firm unit holds off its home, keeps it, goes back when released, and no swap takes it; a unit at rest makes way for its own side and not for another, keeps clear of a unit of another side that will not move for it, and is not crowded out of view by units it leaves out; of two units that stand to each other only the newcomer moves; and units on their way go as they do with no sides |
+| `determinism` | Recorded fingerprints of routes, of routes over cost areas, of generated meshes, of movement, of followers and a crowd on cost areas, of steering, of groups, of a town order, of what a mesh with heights answers (on block maps of two storeys: heights, lookups by height, obstacles with a range of heights, routes, followers and a crowd), of what units that drive through their turns do (on yards, a maze and open ground with obstacles laid: movers stepped through wishes, followers on routes round walls, the answers of `avoid::choose`, and crowds that mix them with units that slow for their turns) and of what units that stand firm and units on sides do (on a hall, a room and two mazes, all with walls: walkers past units that stand and through a door they stand in, a crowd of two sides across the mazes, a firm unit held, released, sent and put on another, spots and homes swapped, and units at rest among walkers and units of their own side and of others; in the mazes, and among units put on each other, a unit waits for a home that another stands on), which must match on every platform. For the last two it is also checked that moving the maps moves every place by as much and changes nothing else, that the same things built twice answer the same, and, by counts read from outside, that the answers hold what they are for. For driving units: units that move while turned away and that stand for their pivot, the turn cap, the corner pace, the end of the way and the rule of avoidance at work, and units that slow for their turns arriving among them. For standing firm and sides: units that stand are touched and not moved by a millimetre, and walkers get past them; a firm unit holds off its home, keeps it, goes back when released, and no swap takes it; a unit at rest makes way for its own side and not for another, keeps clear of a unit of another side that will not move for it, and is not crowded out of view by units it leaves out; of two units that stand to each other only the newcomer moves; and units on their way go as they do with no sides |
 
-Swapping homes is tested in `src/crowd.rs`, on lattices of units built by
-hand, with one unit put outside the lattice: a game cannot do that without
-giving the unit a new home. So is the swap of spots, on the same lattice sent
-as a group, with the swap asked for by a call and no tick between: which mate
-it takes (by the tests, and by the layer, the group, the state of the mate and
-whether it has swapped), that the mate goes at once, that the pair do not swap
-back, and that a unit in no group or with no spot swaps with nobody. That no
-swap takes a mate that stands firm is tested beside these, and so is what the
-crowd keeps for a unit told to stand firm: when it stands, for how many ticks
-it has been at rest, as the others read it, and when a unit stands to another.
-So is a member that stops trying to go home (see Going home): in a group that a
-stalled member holds open, it stops when its patience runs out, though a unit of
-another group is walking, keeps its home, and does not set out again. It stays
-stopped while a mate walks, and it is stopped no longer when its group is done,
-disbanded or ended by `stop`, when it leaves the group, when the game places it
-or gives it a new route, or when a swap of spots takes it as the mate.
-The test for a unit held up (see Waiting) is tested there too, on bodies put
-where each case needs them: ahead, behind, head on, across, at rest, and each
-distance at its edge. The count of waiting ticks is
-tested in `src/follow.rs`. What a crowd does with levels is tested in the suite
-(`crowd_levels`) where it shows in a unit's place, and in the source where it
-does not: the walls of a level, on the platform and the flyover built by hand in
-`src/motion.rs` (neither side of a ramp for a unit under it, both for a unit on
-it, the walls of the platform for a unit on it, a wall judged at its nearest
-point, and the same list as `walls_near` on a mesh with no heights, for random
-places and reaches); in `src/crowd.rs`, the walls a unit is given, a home that
-holds on its level only (a unit moved under its home waits and does not go, and
-one moved 6 m off on the platform goes and is home), a unit that waits to go
-home that is not kept waiting by a unit over it, and a unit that is not held
-up by a unit ahead of it on another level; and in `src/group.rs`, the heights of
-a member's route. The test for a cut route has unit tests in
-`src/cut.rs` and `src/follow.rs` too, on rooms and a strip of 2500 squares
-built by hand: each way and each verdict, the first stretch of a route, a leg
-of more pieces than a walk follows, the anchor, and what is forgotten when the
-point changes.
+Swapping homes is tested in `src/crowd.rs`, on lattices of units built by hand,
+with one unit put outside the lattice: a game cannot do that without giving the
+unit a new home. So is the swap of spots, on the same lattice sent as a group,
+with the swap asked for by a call and no tick between: which mate it takes (by
+the tests, and by the layer, the group, the state of the mate and whether it
+has swapped), that the mate goes at once, that the pair do not swap back, and
+that a unit in no group or with no spot swaps with nobody. That no swap takes a
+mate that stands firm is tested beside these, and so is what the crowd keeps
+for a unit told to stand firm: when it stands, for how many ticks it has been
+at rest, as the others read it, and when a unit stands to another. So is a home
+that a unit stands on: a unit pushed off its home waits, counts no quiet tick
+and keeps the home while a firm unit of its own side or a unit of another side
+at rest is on it, sets out when that one is removed or sent away, and is not
+kept by one of its own side that is not firm, by one on its way over the home,
+or by a firm unit that it would overlap there by no more than
+`follow.arrive_reach`. Units that rest on each other's homes, two of two sides
+and three in a ring, all set out; a unit whose home is under one whose own home
+is covered waits until that one's is free; and the grid's look round any place
+is checked against brute force. So is a member that stops trying to go home
+(see Going home): in a group that a stalled member holds open, it stops when
+its patience runs out, though a unit of another group is walking, keeps its
+home, and does not set out again. It stays stopped while a mate walks, and it
+is stopped no longer when its group is done, disbanded or ended by `stop`, when
+it leaves the group, when the game places it or gives it a new route, or when a
+swap of spots takes it as the mate. The test for a unit held up (see Waiting)
+is tested there too, on bodies put where each case needs them: ahead, behind,
+head on, across, at rest, and each distance at its edge. The count of waiting
+ticks is tested in `src/follow.rs`. What a crowd does with levels is tested in
+the suite (`crowd_levels`) where it shows in a unit's place, and in the source
+where it does not: the walls of a level, on the platform and the flyover built
+by hand in `src/motion.rs` (neither side of a ramp for a unit under it, both
+for a unit on it, the walls of the platform for a unit on it, a wall judged at
+its nearest point, and the same list as `walls_near` on a mesh with no heights,
+for random places and reaches); in `src/crowd.rs`, the walls a unit is given, a
+firm unit on a deck over a home (which does not keep a unit on the road below
+waiting, 2 to 25 m from that home), a home that holds on its level only (a unit
+moved under its home waits and does not go, and one moved 6 m off on the
+platform goes and is home), a unit that waits to go home that is not kept
+waiting by a unit over it, and a unit that is not held up by a unit ahead of it
+on another level; and in `src/group.rs`, the heights of a member's route. The
+test for a cut route has unit tests in `src/cut.rs` and `src/follow.rs` too, on
+rooms and a strip of 2500 squares built by hand: each way and each verdict, the
+first stretch of a route, a leg of more pieces than a walk follows, the anchor,
+and what is forgotten when the point changes.
 
 To cover something new, add a test to the module it belongs to. A scenario is
 usually a small map drawn as text:

@@ -53,10 +53,11 @@
 //!    otherwise stands still. Before it picks its nearest, it leaves out every
 //!    unit of another [side](#sides) but one that [stands
 //!    firm](#standing-firm) and one that has been at rest longer than it. (A
-//!    unit that waits to go home counts the ticks that no unit on its way has
-//!    been near it, in the same grid.) A unit on another level is not a
-//!    neighbour, and a unit on its way on another level is not traffic for a
-//!    unit that waits to go home (see [Levels](#levels)).
+//!    unit that waits to go home counts the ticks in which no unit on its way
+//!    is near it and its home is not covered, in the same grid: see [Going
+//!    home](#going-home).) A unit on another level is not a neighbour, and a
+//!    unit on its way on another level is not traffic for a unit that waits to
+//!    go home (see [Levels](#levels)).
 //! 3. **Walls.** A unit's walls are fetched again if it has moved more than a
 //!    quarter of `wall_reach` since it last fetched them (a little more for
 //!    some units, by id, so that units that set out together do not all
@@ -262,6 +263,17 @@
 //! Members of a band may swap homes before they give up, and a member of a
 //! group that is not done keeps its home: see below.
 //!
+//! A unit does not set out for a home that a unit which [stands to](#sides) it
+//! is on and stays on. It counts no quiet tick while its home is *covered*:
+//! while such a unit, not on another level than the home, is nearer to the home
+//! than the two radii together less `follow.arrive_reach`. A unit that waits
+//! to go home itself is about to leave, and covers no home unless its own is
+//! covered. So a unit under a unit that stays waits, keeps its home, and goes
+//! when the home is free, and units that rest on each other's homes all set
+//! out. Without this rule a unit could walk home, get within reach, be pushed
+//! off by the unit that takes none of the push, and set out again, for ever, as
+//! every one of those tries succeeds.
+//!
 //! Other units treat a unit that is going home as one that is on its way: they
 //! steer round it, and units at rest of its side give way to it, but for those
 //! that stand firm. A unit going home does not ask the units at rest that are
@@ -372,6 +384,8 @@
 //! - it does not walk home, and one that was walking home stops. It keeps its
 //!   home, and once it is released it goes there, if it is away, as any unit
 //!   does;
+//! - no other unit sets out for a home that it is on (see [Going
+//!   home](#going-home));
 //! - it is not taken as a mate for a swap of homes or of spots.
 //!
 //! On its way, a unit that was told to stand firm is as any other unit, and it
@@ -401,7 +415,10 @@
 //! - it does not make room for it, and the other takes the whole of the
 //!   avoidance against it
 //!   ([`Neighbour::standing`](crate::Neighbour::standing));
-//! - it takes none of a push from it, and the other takes all of it.
+//! - it takes none of a push from it, and the other takes all of it;
+//! - the other, pushed off its home and waiting to go back, does not set out
+//!   while this one is on the home and stays there (see [Going
+//!   home](#going-home)).
 //!
 //! A unit *stands to* another when it will not make room for it: it stands
 //! firm, or it is at rest and the other is of another side. Of two units that
@@ -732,7 +749,10 @@ pub struct CrowdSettings {
     /// How many ticks in a row a unit that is away from home waits, with no
     /// unit on its way within `home_quiet_reach` of it, before it goes back.
     /// Units that are going home themselves do not count, so that two of them
-    /// do not keep each other waiting. `u32::MAX` makes it wait for ever.
+    /// do not keep each other waiting. Nor does it count a tick in which a
+    /// unit that [stands to](crate::crowd#sides) it is on its home and stays
+    /// there (see [Going home](crate::crowd#going-home)). `u32::MAX` makes it
+    /// wait for ever, and with 0 it waits for neither.
     pub home_quiet: u32,
     /// How near, in millimetres between centres, a unit on its way must be to
     /// a unit that waits to go home to keep it waiting. No more than `reach`,
@@ -1396,9 +1416,23 @@ impl Grid {
 
     /// Calls `visit` with every point in the nine cells round point `i`'s,
     /// that one included, cell by cell.
-    fn around(&self, i: usize, mut visit: impl FnMut(usize)) {
+    fn around(&self, i: usize, visit: impl FnMut(usize)) {
         let cell = i64::from(self.cell[i]);
-        let (column, row) = (cell % self.columns, cell / self.columns);
+        self.block(cell % self.columns, cell / self.columns, visit);
+    }
+
+    /// The same round the cell that `at` is in. `at` need not be one of the
+    /// points, and its cell need not be one of the grid's: those of the nine
+    /// that are, are visited.
+    fn around_point(&self, at: (i64, i64), visit: impl FnMut(usize)) {
+        let column = (at.0 - self.origin.0).div_euclid(self.side);
+        let row = (at.1 - self.origin.1).div_euclid(self.side);
+        self.block(column, row, visit);
+    }
+
+    /// Calls `visit` with every point in those cells of the grid that are in
+    /// the block of three by three round (`column`, `row`).
+    fn block(&self, column: i64, row: i64, mut visit: impl FnMut(usize)) {
         for y in (row - 1).max(0)..=(row + 1).min(self.rows - 1) {
             for x in (column - 1).max(0)..=(column + 1).min(self.columns - 1) {
                 let at = (y * self.columns + x) as usize;
@@ -1424,6 +1458,9 @@ struct Scratch {
     chosen: Vec<Velocity>,
     /// Which units that are not active have an active one within reach.
     disturbed: Vec<bool>,
+    /// Which units that wait to go home have their home covered, so that they
+    /// do not set out: see [`neighbours_and_quiet`].
+    covered: Vec<bool>,
     pushes: Vec<(i64, i64)>,
 }
 
@@ -1445,6 +1482,7 @@ impl Scratch {
         room(&mut self.near, units);
         room(&mut self.chosen, units);
         room(&mut self.disturbed, units);
+        room(&mut self.covered, units);
         room(&mut self.pushes, units);
         room(&mut self.neighbours, usize::from(settings.max_neighbours));
         room(&mut self.walls, usize::from(settings.max_walls));
@@ -1590,9 +1628,9 @@ impl Crowd {
     /// [`NeedsRoute`](Event::NeedsRoute). Then it makes room for nobody, takes
     /// none of a push from another unit and does not walk home (of two units
     /// that [stand to](crate::crowd#sides) each other, such as two firm ones,
-    /// the one longer at rest takes none). Others go round it. It keeps its
-    /// [home](Crowd::home), and goes back to it, as any unit does, once it is
-    /// released.
+    /// the one longer at rest takes none). Others go round it, and none sets
+    /// out for a home that it is on. It keeps its [home](Crowd::home), and
+    /// goes back to it, as any unit does, once it is released.
     ///
     /// It can be set at any time, and stays set until it is cleared:
     /// [`set_route`](Crowd::set_route), [`stop`](Crowd::stop),
@@ -1631,10 +1669,12 @@ impl Crowd {
     /// mean nothing else. A unit at rest, neither on a route that is still
     /// [`Moving`](Status::Moving) nor walking home, makes room for units of
     /// its own side only: a unit of another side that is on its way has to go
-    /// round it, and does not push it. Of two units of two sides at rest, the
-    /// one that has been at rest longer holds its place against the other. On
-    /// their way, units of two sides avoid and push each other by weight, as
-    /// units of one side do.
+    /// round it, and does not push it, and one of another side that waits to go
+    /// home does not set out while this unit is on its home and stays there
+    /// (see [Going home](crate::crowd#going-home)). Of two units of two sides
+    /// at rest, the one that has been at rest longer holds its place against
+    /// the other. On their way, units of two sides avoid and push each other by
+    /// weight, as units of one side do.
     ///
     /// It can be set at any time, and stays set until it is set again. With
     /// every unit on one side, whatever its number, a crowd runs as it does
@@ -2027,9 +2067,10 @@ impl Crowd {
     /// crowd. See [`CrowdSettings::home_reach`].
     ///
     /// A unit that [stands firm](crate::crowd#standing-firm) keeps its home,
-    /// and does not go back to it until it is released. A member of a group
-    /// that has stopped trying to get back (see [Going
-    /// home](crate::crowd#going-home)) keeps its home too.
+    /// and does not go back to it until it is released. A unit whose home is
+    /// covered, by a unit that stands to it and stays there, keeps it too, and
+    /// waits, and so does a member of a group that has stopped trying to get
+    /// back (see [Going home](crate::crowd#going-home)).
     ///
     /// It is a point. On a mesh with heights the unit's home is also on a level,
     /// the ground it was set on, and a unit is at home only there (see
@@ -2347,12 +2388,22 @@ fn snapshot(
 /// Step 2, before the units look: the units are put in the grid, if any is on
 /// its way, or going home, or waiting to go, and each unit that waits counts
 /// a quiet tick if no unit that is on its way, and not going home, is within
-/// reach of it, and none otherwise.
+/// reach of it, and its home is not covered, and none otherwise.
+///
+/// The home of a unit that waits is *covered* if a unit is on it that stays
+/// there (see [`home_covered`]). A unit stays where it is if it does not itself
+/// wait to go home, or if its own home is covered. So the covered homes are
+/// found from none up: a pass goes over the waiting units whose homes are not
+/// marked, and another pass follows one that marked any. Marks are only ever
+/// added, so this ends, and which homes it marks does not depend on the order
+/// of the units. Units that wait on each other's homes, with none that stays
+/// among them, are not marked.
 fn neighbours_and_quiet(settings: &CrowdSettings, agents: &mut [Agent], scratch: &mut Scratch) {
     let Scratch {
         bodies,
         points,
         grid,
+        covered,
         ..
     } = scratch;
     let any_waiting = agents.iter().any(|agent| agent.waiting);
@@ -2368,12 +2419,38 @@ fn neighbours_and_quiet(settings: &CrowdSettings, agents: &mut [Agent], scratch:
     if !any_waiting {
         return;
     }
+    covered.clear();
+    covered.resize(agents.len(), false);
+    let mut marked = true;
+    while marked {
+        marked = false;
+        for (i, agent) in agents.iter().enumerate() {
+            let (true, Some(home)) = (agent.waiting && !covered[i], agent.home) else {
+                continue;
+            };
+            // A unit that waits has had the height of its home read by
+            // `decide_home` this tick (see `Agent::home_height`), so on a mesh
+            // with heights it is `Height` here. It is `Of` on a mesh with none,
+            // and for a home on a polygon that the mesh does not have: such a
+            // home counts as on the level of every unit.
+            let level = match agent.home_ground {
+                HomeGround::Height(height) => Some(height),
+                HomeGround::Of(_) => None,
+            };
+            let stays = |j: usize| !agents[j].waiting || covered[j];
+            if home_covered(settings, bodies, grid, i, (home, level), stays) {
+                covered[i] = true;
+                marked = true;
+            }
+        }
+    }
     for (i, agent) in agents.iter_mut().enumerate() {
         if !agent.waiting {
             continue;
         }
         let here = bodies[i].at;
-        let mut busy = false;
+        // It does not set out for a home that it could not stop on.
+        let mut busy = covered[i];
         grid.around(i, |j| {
             let body = &bodies[j];
             if j != i && body.active && !body.homing {
@@ -2391,6 +2468,45 @@ fn neighbours_and_quiet(settings: &CrowdSettings, agents: &mut [Agent], scratch:
             agent.quiet.saturating_add(1)
         };
     }
+}
+
+/// Whether the home of unit `i` is covered: a unit that stands to unit `i` is
+/// on it, and stays there, as `stays` says of it. The home is `home.0`, on the
+/// level of the height `home.1`. A unit is on it if it is not on another level
+/// than the home and its centre is nearer to the home than the two radii
+/// together less `follow.arrive_reach`, so that unit `i` could not come to
+/// stop on the home without overlapping it. It is looked for in the nine cells
+/// of `grid` round the home, so one that is further from the home than a cell
+/// is wide, which is at least the reach for neighbours, can be missed.
+fn home_covered(
+    settings: &CrowdSettings,
+    bodies: &[Body],
+    grid: &Grid,
+    i: usize,
+    home: (Point, Option<Coord>),
+    stays: impl Fn(usize) -> bool,
+) -> bool {
+    let (home, level) = home;
+    let unit = &bodies[i];
+    let at = (i64::from(home.x) * 1000, i64::from(home.y) * 1000);
+    let mut covered = false;
+    grid.around_point(at, |j| {
+        let other = &bodies[j];
+        // What `Agent::stands_to` says, from what the others see of a unit: one
+        // that is on its way or going home is `active`.
+        let stands = other.firm || (!other.active && other.side != unit.side);
+        if j == i || !stands || !stays(j) {
+            return;
+        }
+        let near = i64::from(unit.radius) + i64::from(other.radius)
+            - i64::from(settings.follow.arrive_reach);
+        let apart = apart_from(other.at, home);
+        if near <= 0 || apart >= (i128::from(near) * 1000).pow(2) {
+            return;
+        }
+        covered |= !other_level(level, other.height, settings.follow.level_gap, apart);
+    });
+    covered
 }
 
 /// What a tick's choosing shares between units.
@@ -4227,6 +4343,332 @@ mod tests {
         assert_eq!(bodies.collect::<Vec<_>>(), [7, 2]);
     }
 
+    // ------------------------------------------------------------ covered homes
+    //
+    // A unit does not set out for a home that a unit which stands to it is on,
+    // and stays on (see `home_covered` and `neighbours_and_quiet`). Unit 0 of a scene of one unit is pushed 2200 mm
+    // below its home, the centre. All units are 1 m across and arrive within
+    // 100 mm, so one whose centre is less than 900 mm from the home covers it.
+
+    /// That scene, with a second unit at rest `off` mm east of the home, on
+    /// the same side and not told to stand firm. Returns the scene and it.
+    fn pushed_from_a_home_with_a_unit_by_it(
+        settings: CrowdSettings,
+        off: Coord,
+    ) -> (Scene, AgentId) {
+        let mut scene = Scene::new(0, settings, false);
+        scene.push_out(0, 0);
+        let spec = scene.crowd.agents[0].spec;
+        let at = scene.mesh.nearest(p(CENTRE.x + off, CENTRE.y), 0).unwrap();
+        let other = scene.crowd.add(spec, at, Angle::ZERO);
+        (scene, other)
+    }
+
+    /// Runs the scene for `ticks` ticks, and checks on every one that unit 0
+    /// waits, counts no quiet tick, does not set out, stays where it is, keeps
+    /// the centre for its home and goes on counting the ticks it has been at
+    /// rest.
+    fn waits(scene: &mut Scene, ticks: u32) {
+        let at = scene.places()[0];
+        let rested = scene.crowd.agents[0].rested;
+        for tick in 1..=ticks {
+            scene.run(1);
+            let unit = &scene.crowd.agents[0];
+            assert!(unit.waiting && !unit.homing, "tick {tick}");
+            assert_eq!(unit.quiet, 0, "tick {tick}");
+            assert_eq!(unit.rested, rested + tick);
+            assert_eq!(scene.crowd.home(scene.units[0]), Some(CENTRE));
+            assert_eq!(scene.places()[0], at, "tick {tick}");
+        }
+    }
+
+    /// The number of ticks, this one counted, until unit 0 is on its way home.
+    fn sets_out(scene: &mut Scene) -> u32 {
+        (1..=1000)
+            .find(|_| {
+                scene.run(1);
+                scene.crowd.agents[0].homing
+            })
+            .expect("the unit does not set out")
+    }
+
+    #[test]
+    fn a_unit_waits_while_a_firm_unit_of_its_side_is_on_its_home() {
+        let (mut scene, other) = pushed_from_a_home_with_a_unit_by_it(CrowdSettings::default(), 0);
+        assert!(scene.crowd.set_firm(other, true));
+        waits(&mut scene, 1000);
+    }
+
+    #[test]
+    fn a_unit_waits_while_a_unit_of_another_side_is_at_rest_on_its_home() {
+        let (mut scene, other) = pushed_from_a_home_with_a_unit_by_it(CrowdSettings::default(), 0);
+        assert!(scene.crowd.set_side(other, 1));
+        waits(&mut scene, 1000);
+    }
+
+    #[test]
+    fn a_unit_goes_home_when_its_home_is_free_again() {
+        // A firm unit is on the home for 1000 ticks, and then is removed, or
+        // is sent 19 m east. With it removed, the unit sets out after its 20
+        // quiet ticks, on the 21st; sent away, the other keeps it waiting as
+        // traffic while it is within 4 m, and it sets out on the 44th. Either
+        // way it walks for 20 ticks and ends 32 mm from home. 0.10.0 in this
+        // scene set out at once, gave up in tick 243 and took for its home the
+        // place it was then at, 1.1 m from the old one, and stayed there.
+        for (sent_away, expected) in [(false, 21), (true, 44)] {
+            let (mut scene, other) =
+                pushed_from_a_home_with_a_unit_by_it(CrowdSettings::default(), 0);
+            assert!(scene.crowd.set_firm(other, true));
+            waits(&mut scene, 1000);
+            if sent_away {
+                let goal = p(39_000, CENTRE.y);
+                let route = scene.mesh.find_path_toward(CENTRE, goal, 500).unwrap();
+                assert!(scene.crowd.set_route(other, Follow::new(route)));
+            } else {
+                assert!(scene.crowd.remove(other));
+            }
+            let set_out = sets_out(&mut scene);
+            let mut walked = 0;
+            while scene.crowd.agents[0].homing {
+                assert!(walked < 300, "the unit does not get home");
+                scene.run(1);
+                walked += 1;
+            }
+            let left = dist(scene.places()[0], CENTRE);
+            assert_eq!(
+                (set_out, walked, left),
+                (expected, 20, 32),
+                "sent away: {sent_away}"
+            );
+            assert!(left <= i64::from(scene.crowd.settings.home_reach));
+        }
+    }
+
+    #[test]
+    fn a_unit_at_rest_of_its_own_side_that_is_not_firm_covers_no_home() {
+        // It gives way to the unit that comes home, which sets out with no
+        // more than its 20 quiet ticks.
+        let (mut scene, _) = pushed_from_a_home_with_a_unit_by_it(CrowdSettings::default(), 0);
+        assert_eq!(sets_out(&mut scene), 21);
+    }
+
+    #[test]
+    fn a_unit_on_its_way_over_a_home_does_not_cover_it() {
+        // With `home_quiet_reach` 0 the unit that passes is no traffic, so
+        // that only cover could keep the other waiting. It walks 25 mm a tick
+        // and is on the home, firm when it stops and of another side, on the
+        // tick on which the other sets out.
+        let settings = CrowdSettings {
+            home_quiet_reach: 0,
+            ..CrowdSettings::default()
+        };
+        let mut scene = Scene::new(0, settings, false);
+        scene.push_out(0, 0);
+        let spec = AgentSpec {
+            layer: 0,
+            limits: crate::Kinematics::per_second(500, 500, 5_000, 10_000, 6_000, 20),
+            weight: 1,
+        };
+        let start = p(CENTRE.x - 500, CENTRE.y);
+        let goal = p(39_000, CENTRE.y);
+        let other = scene
+            .crowd
+            .add(spec, scene.mesh.nearest(start, 0).unwrap(), Angle::ZERO);
+        assert!(scene.crowd.set_side(other, 1));
+        assert!(scene.crowd.set_firm(other, true));
+        let route = scene.mesh.find_path_toward(start, goal, 500).unwrap();
+        assert!(scene.crowd.set_route(other, Follow::new(route)));
+        assert_eq!(sets_out(&mut scene), 21);
+        // 13 mm from the home, as measured.
+        let over = dist(scene.crowd.agent(other).unwrap().at.point, CENTRE);
+        assert!(over < 900, "{over} mm");
+    }
+
+    #[test]
+    fn a_firm_unit_covers_a_home_only_by_more_than_arrive_reach() {
+        // 900 mm from the home it overlaps a unit on the home by 100 mm, which
+        // is `arrive_reach`: that unit can get within reach beside it, and
+        // sets out. One millimetre nearer and it waits.
+        let (mut scene, other) =
+            pushed_from_a_home_with_a_unit_by_it(CrowdSettings::default(), 900);
+        assert!(scene.crowd.set_firm(other, true));
+        assert_eq!(sets_out(&mut scene), 21);
+        let (mut scene, other) =
+            pushed_from_a_home_with_a_unit_by_it(CrowdSettings::default(), 899);
+        assert!(scene.crowd.set_firm(other, true));
+        waits(&mut scene, 1000);
+    }
+
+    /// A unit at rest at each of `homes`, the first of which is the centre, on
+    /// sides 0, 1 and so on, and then unit `k` put where unit `on[k]` is.
+    fn units_put_on(homes: &[Point], on: &[usize]) -> Scene {
+        let mut scene = Scene::new(0, CrowdSettings::default(), false);
+        let spec = scene.crowd.agents[0].spec;
+        for (side, &home) in (1..).zip(&homes[1..]) {
+            let at = scene.mesh.nearest(home, 0).unwrap();
+            let id = scene.crowd.add(spec, at, Angle::ZERO);
+            assert!(scene.crowd.set_side(id, side));
+        }
+        scene.run(5);
+        let places: Vec<Location> = scene.crowd.agents.iter().map(|a| a.mover.at).collect();
+        for (agent, &k) in scene.crowd.agents.iter_mut().zip(on) {
+            agent.mover.place(places[k]);
+            agent.walls_valid = false;
+        }
+        scene
+    }
+
+    /// Runs the scene for 500 ticks. For each of its first `homes.len()` units,
+    /// the first tick on which it was going home, 0 if it never was, and how
+    /// far from that home it ends.
+    fn go_home(scene: &mut Scene, homes: &[Point]) -> Vec<(u32, i64)> {
+        let mut set_out = vec![0; homes.len()];
+        for tick in 1..=500 {
+            scene.run(1);
+            for (first, agent) in set_out.iter_mut().zip(&scene.crowd.agents) {
+                if agent.homing && *first == 0 {
+                    *first = tick;
+                }
+            }
+        }
+        set_out
+            .into_iter()
+            .zip(scene.crowd.agents().zip(homes))
+            .map(|(tick, ((_, unit), &home))| (tick, dist(unit.at.point, home)))
+            .collect()
+    }
+
+    #[test]
+    fn units_that_rest_on_each_others_homes_all_go_home() {
+        // Units of two sides, 3 m apart, each on the other's home: each stands
+        // to the other, and neither stays, as both wait to go. So neither home
+        // is covered, and both set out after their 20 quiet ticks. Then three
+        // units of three sides in a ring, each on the home of the next. The
+        // ticks and the places are those of a crowd with no rule for covered
+        // homes.
+        let east = p(CENTRE.x + 3000, CENTRE.y);
+        let north = p(CENTRE.x + 1500, CENTRE.y + 2600);
+        let two = (vec![CENTRE, east], vec![1, 0], vec![(21, 3), (21, 0)]);
+        let three = (
+            vec![CENTRE, east, north],
+            vec![1, 2, 0],
+            vec![(21, 1), (21, 3), (21, 0)],
+        );
+        for (homes, on, expected) in [two, three] {
+            let mut scene = units_put_on(&homes, &on);
+            let home = go_home(&mut scene, &homes);
+            assert_eq!(home, expected);
+            let reach = i64::from(scene.crowd.settings.home_reach);
+            assert!(home.iter().all(|&(_, left)| left <= reach));
+        }
+    }
+
+    #[test]
+    fn a_unit_under_one_whose_own_home_is_covered_waits_until_that_is_free() {
+        // Unit 1, of another side, waits 3 m from its home on the home of unit
+        // 0, and a firm unit is on the home of unit 1. So the home of unit 1 is
+        // covered, unit 1 stays where it is, and the home of unit 0 is covered
+        // too. With the firm unit gone neither home is, and both units set out
+        // on the same tick.
+        let homes = [CENTRE, p(CENTRE.x + 3000, CENTRE.y)];
+        let mut scene = units_put_on(&homes, &[0, 0]);
+        scene.push_out(0, 0);
+        let spec = scene.crowd.agents[0].spec;
+        let at = scene.mesh.nearest(homes[1], 0).unwrap();
+        let firm = scene.crowd.add(spec, at, Angle::ZERO);
+        assert!(scene.crowd.set_firm(firm, true));
+        let places = |scene: &Scene| -> Vec<Point> {
+            let units = scene.crowd.agents();
+            units.map(|(_, unit)| unit.at.point).collect()
+        };
+        let before = places(&scene);
+        for tick in 1..=1000 {
+            scene.run(1);
+            for (k, unit) in scene.crowd.agents.iter().enumerate().take(2) {
+                assert!(unit.waiting && !unit.homing, "unit {k}, tick {tick}");
+                assert_eq!(unit.quiet, 0, "unit {k}, tick {tick}");
+            }
+            assert_eq!(places(&scene), before, "tick {tick}");
+        }
+        assert!(scene.crowd.remove(firm));
+        assert_eq!(go_home(&mut scene, &homes), [(21, 2), (21, 2)]);
+    }
+
+    #[test]
+    fn the_grid_finds_the_points_round_any_place() {
+        // 200 points scattered over 40 by 20 m, on both sides of the origin,
+        // in cells of 3 m, and places over them, beyond them on every side and
+        // far off.
+        let mut seed = 1_u64;
+        let mut next = |span: i64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            ((seed >> 33) % span as u64) as i64
+        };
+        let points: Vec<(i64, i64)> = (0..200)
+            .map(|_| {
+                let x = next(40_000_000) - 15_000_000;
+                (x, next(20_000_000) - 5_000_000)
+            })
+            .collect();
+        let side = 3_000_000;
+        let mut grid = Grid::default();
+        grid.build(&points, side);
+        assert_eq!(grid.side, side);
+        let low = (
+            points.iter().map(|q| q.0).min().unwrap(),
+            points.iter().map(|q| q.1).min().unwrap(),
+        );
+        let cell = |q: (i64, i64)| {
+            (
+                (q.1 - low.1).div_euclid(side),
+                (q.0 - low.0).div_euclid(side),
+            )
+        };
+        let mut places: Vec<(i64, i64)> = (0..60)
+            .flat_map(|i| (0..40).map(move |j| (i, j)))
+            .map(|(i, j)| (i * 1_300_000 - 35_000_000, j * 1_300_000 - 20_000_000))
+            .collect();
+        places.extend([(-1 << 40, 0), (1 << 40, 1 << 40), (0, -1 << 40), low]);
+        places.extend(&points);
+        let (mut outside, mut found) = (0, 0);
+        for at in places {
+            let mut visited = Vec::new();
+            grid.around_point(at, |j| visited.push(j));
+            // By brute force: the points whose cell is next to the place's,
+            // row by row, and in ascending order in each cell.
+            let (row, column) = cell(at);
+            let mut expected: Vec<usize> = (0..points.len())
+                .filter(|&j| {
+                    let (r, c) = cell(points[j]);
+                    (r - row).abs() <= 1 && (c - column).abs() <= 1
+                })
+                .collect();
+            expected.sort_by_key(|&j| (cell(points[j]), j));
+            assert_eq!(visited, expected, "round {at:?}");
+            // So every point within a cell's width of the place is among them.
+            for (j, q) in points.iter().enumerate() {
+                if (q.0 - at.0).abs() <= side && (q.1 - at.1).abs() <= side {
+                    assert!(visited.contains(&j), "round {at:?}: {q:?}");
+                }
+            }
+            let inside = column >= 0 && column < grid.columns && row >= 0 && row < grid.rows;
+            outside += usize::from(!inside);
+            found += usize::from(!inside && !visited.is_empty());
+        }
+        // Places outside the grid's cells, some next to them.
+        assert!(outside > 100 && found > 100, "{outside} {found}");
+        // Round a point of the grid it is what `around` gives, and with no
+        // points there is nothing round anywhere.
+        for (i, &at) in points.iter().enumerate() {
+            let (mut by_index, mut by_place) = (Vec::new(), Vec::new());
+            grid.around(i, |j| by_index.push(j));
+            grid.around_point(at, |j| by_place.push(j));
+            assert_eq!(by_index, by_place);
+        }
+        grid.build(&[], side);
+        grid.around_point((0, 0), |j| panic!("point {j} of none"));
+    }
+
     // ------------------------------------------------------------ waiting
 
     /// A unit of radius 500 mm at (`x`, `y`) mm that steers for the point
@@ -4571,6 +5013,29 @@ mod levels_tests {
         let flat = flyover(false);
         let kept = tick_it_goes(&mut start(&flat, true), &flat, 200);
         assert!(kept.is_some_and(|tick| tick > 40), "{kept:?}");
+    }
+
+    #[test]
+    fn a_firm_unit_on_a_deck_over_a_home_does_not_cover_it() {
+        // Unit 0 is on the road under the deck, 2 m, 18 m or 25 m from its home,
+        // and a unit that stands firm is on the deck, 20 m over the home. With
+        // heights it is on another level than the home, however far off unit 0
+        // is: unit 0 sets out after its 20 quiet ticks. With none the two places
+        // are one, and unit 0 waits.
+        let settings = CrowdSettings::default();
+        for with_heights in [true, false] {
+            for (poly, x) in [(1, 32_000), (0, 12_000), (0, 5_000)] {
+                let mesh = flyover(with_heights);
+                let mut crowd = Crowd::new(settings);
+                let id = add(&mut crowd, on(1, 30_000, 3_000));
+                move_to(&mut crowd, id, on(poly, x, 3_000));
+                let above = add(&mut crowd, on(8, 30_000, 3_000));
+                assert!(crowd.set_firm(above, true));
+                let goes = tick_it_goes(&mut crowd, &mesh, 500);
+                let expected = with_heights.then_some(settings.home_quiet as usize);
+                assert_eq!(goes, expected, "heights: {with_heights}, from {x}");
+            }
+        }
     }
 
     #[test]

@@ -14,7 +14,8 @@
 //! mm apart round the goal, shared out by `assign`, and `move_group`, with a new
 //! route to its spot for a member that reports, up to 5 times. No setting but
 //! those of `CrowdSettings::for_radius`, so that `wait_ticks` and
-//! `spot_swap_after` are 0.
+//! `spot_swap_after` are 0. Each of those runs is then carried on with no new
+//! route, to see that it comes to rest.
 
 use super::firm::{Case, ORIGIN, Sort, Stand, World, sorts};
 use super::overlap::{Overlaps, Tally};
@@ -206,8 +207,8 @@ fn differs(a: &Scenario, b: &Scenario) -> Option<u64> {
 fn crowds_of_two_sides_cross_open_ground_and_mazes_with_no_help() {
     // 2400 units, with a unit at rest of the other side in the way of each
     // other one as a matter of course, and nothing laid under it. Measured:
-    // 1647 arrive (1760 with every unit on one side), on 839 new routes (542),
-    // 32 pairs are 50 mm deep and 19 are 100 mm deep (4 and 0), and the most
+    // 1647 arrive (1760 with every unit on one side), on 837 new routes (542),
+    // 33 pairs are 50 mm deep and 19 are 100 mm deep (4 and 0), and the most
     // that any two stayed overlapped for half a second is 715 mm (73 mm).
     let sum = Figures::sum(on_threads(maps(), |(run, seed)| cross(run, seed, [1, 2]).0));
     assert!(sum.arrived >= 1600, "{} of 2400 arrived", sum.arrived);
@@ -348,6 +349,11 @@ fn deepest(a: &[Point], b: impl Fn(usize) -> Vec<Point>, together: i64) -> i64 {
 /// Sends the walkers of a case of `firm` as one group to `to`, among the units
 /// that stand as `stand` says, and runs it for the case's time.
 fn send_group(sort: Sort, case: Case, stand: Stand, to: To) -> Sent {
+    send_group_in(sort, case, stand, to).0
+}
+
+/// `send_group`, and also the world as it is when the case's time is up.
+fn send_group_in(sort: Sort, case: Case, stand: Stand, to: To) -> (Sent, World) {
     let r = sort.limits.radius;
     // The ground of the case: open, 200 r by 160 r, and where the case's routes
     // go round, with a square of half a side of 2.5 r to be avoided under each
@@ -468,7 +474,34 @@ fn send_group(sort: Sort, case: Case, stand: Stand, to: To) -> Sent {
             );
         }
     }
-    sent
+    (sent, world)
+}
+
+/// How many ticks a crowd is run on for after a group's time is up, with no new
+/// route, and how many of the last of them no unit should change place in.
+const ON: u32 = 4000;
+const LAST: u32 = 500;
+
+/// Runs the crowd of `world` on for `ON` ticks with no new route. Returns the
+/// units that changed place, in millimetres, in any of the last `LAST` of them,
+/// by the order in which they were added, those that stand first.
+///
+/// The three tests of groups below run each of their 32 runs on so (the eight
+/// scenes, onto the units that stand and through them, on straight routes and
+/// on routes round the squares), and none has such a unit. With 0.10.0 a unit
+/// still changed place in 20 of the 32, 80 units in all; and in 1 of them, 7
+/// units, with no rule for a home that is covered (see
+/// `a_member_pushed_off_its_spot_by_units_of_another_side_comes_to_rest`).
+fn run_on(world: &mut World) -> Vec<usize> {
+    let places =
+        |crowd: &Crowd| -> Vec<Point> { crowd.agents().map(|(_, unit)| unit.at.point).collect() };
+    let mut watch = Watch::new(places(&world.crowd));
+    let mut events = Vec::new();
+    for _ in 0..ON {
+        world.crowd.tick(&[&world.mesh], &mut events);
+        watch.tick(places(&world.crowd));
+    }
+    watch.moving(LAST)
 }
 
 /// Eight of the 30 scenes of `firm` that are a line or a block (5 of them for
@@ -519,7 +552,7 @@ const SIDES: Stand = Stand::Sides(1, 2);
 #[test]
 fn a_group_sent_onto_units_that_stand_moves_none_and_gets_no_spot_that_one_holds() {
     let sent = in_every_scene(false, |sort, case| {
-        let of_another_side = send_group(sort, case, SIDES, To::Onto);
+        let (of_another_side, mut world) = send_group_in(sort, case, SIDES, To::Onto);
         let of_its_own_side = send_group(sort, case, Stand::Firm, To::Onto);
         let name = sort.name(case);
         // To the group, units at rest of another side are what firm units are.
@@ -529,11 +562,12 @@ fn a_group_sent_onto_units_that_stand_moves_none_and_gets_no_spot_that_one_holds
         // no group is done.
         assert!(of_another_side.on_a_unit > 0, "{name}");
         assert_eq!(of_another_side.groups_arrived, 0, "{name}");
+        assert_eq!(run_on(&mut world), [], "{name}: not at rest");
         of_another_side
     });
     let sent = total(&sent);
     // Measured: 86 of the 196 spots are on a unit that stands. Of those
-    // members 2 say `Arrived` (and end 4.3 and 3.3 m from their spots); the
+    // members 2 say `Arrived` (and end 4.3 and 4.6 m from their spots); the
     // other 84 end `Stalled`, at rest, after their 5 new routes.
     assert_eq!((sent.on_a_unit, sent.members), (86, 196));
     assert!(sent.on_a_unit_arrived <= 2, "{sent:?}");
@@ -548,10 +582,11 @@ fn a_group_sent_onto_units_that_stand_moves_none_and_gets_no_spot_that_one_holds
 #[test]
 fn a_group_sent_onto_avoided_ground_under_units_that_stand_gets_spots_clear_of_them() {
     let sent = in_every_scene(true, |sort, case| {
-        let sent = send_group(sort, case, SIDES, To::Onto);
+        let (sent, mut world) = send_group_in(sort, case, SIDES, To::Onto);
         let name = sort.name(case);
         assert_eq!(sent.moved, 0, "{name}: a unit that stands moved");
         assert_eq!((sent.on_a_unit, sent.in_a_square), (0, 0), "{name}");
+        assert_eq!(run_on(&mut world), [], "{name}: not at rest");
         sent
     });
     let sent = total(&sent);
@@ -572,19 +607,21 @@ fn a_group_sent_onto_avoided_ground_under_units_that_stand_gets_spots_clear_of_t
 #[test]
 fn a_group_sent_through_units_that_stand_moves_none_of_them() {
     let straight = in_every_scene(false, |sort, case| {
-        let of_another_side = send_group(sort, case, SIDES, To::Through);
+        let (of_another_side, mut world) = send_group_in(sort, case, SIDES, To::Through);
         let of_its_own_side = send_group(sort, case, Stand::Firm, To::Through);
         let name = sort.name(case);
         assert_eq!(of_another_side, of_its_own_side, "{name}");
         assert_eq!(of_another_side.moved, 0, "{name}: a unit that stands moved");
         assert_eq!(of_another_side.on_a_unit, 0, "{name}");
+        assert_eq!(run_on(&mut world), [], "{name}: not at rest");
         of_another_side
     });
     let round = in_every_scene(true, |sort, case| {
-        let sent = send_group(sort, case, SIDES, To::Through);
+        let (sent, mut world) = send_group_in(sort, case, SIDES, To::Through);
         let name = sort.name(case);
         assert_eq!(sent.moved, 0, "{name}: a unit that stands moved");
         assert_eq!((sent.on_a_unit, sent.in_a_square), (0, 0), "{name}");
+        assert_eq!(run_on(&mut world), [], "{name}: not at rest");
         sent
     });
     // On straight routes and on routes round the squares: measured, 161 and 183
@@ -605,4 +642,31 @@ fn a_group_sent_through_units_that_stand_moves_none_of_them() {
     assert!(round.deepest_mates <= 2230, "{round:?}");
     assert!(straight.inside_mates <= 1909, "{straight:?}");
     assert!(round.inside_mates <= 1, "{round:?}");
+}
+
+#[test]
+fn a_member_pushed_off_its_spot_by_units_of_another_side_comes_to_rest() {
+    // Units 3.5 m in radius. A member's spot lies 5.25 m from each of two
+    // units of another side at rest, so a member on it overlaps each by
+    // 1.75 m. It can get within `arrive_reach` of the spot, and is then pushed
+    // off by the two, which take none of the push: a try that succeeds, so its
+    // patience never runs out. It waits while they are on its spot, and in the
+    // end no unit moves. With a member of an open group stopping when its
+    // patience runs out, but no rule for a home that is covered, 7 units
+    // changed place in the last 500 ticks: the member and two more in 395 to
+    // 499 of them, and four in 1 to 19. With 0.10.0 they were 7 too: three in
+    // 417 to 498 ticks, and four in 2 to 5.
+    let (sort, case) = (
+        sorts()[4],
+        Case::Line {
+            gap: 1,
+            round: false,
+        },
+    );
+    let (_, mut world) = send_group_in(sort, case, SIDES, To::Onto);
+    assert_eq!(run_on(&mut world), [], "{}", sort.name(case));
+    // The member, which was added after the 8 that stand, waits 4630 mm from
+    // its spot, which stays its home.
+    let (id, unit) = world.crowd.agents().nth(13).unwrap();
+    assert_eq!(dist(unit.at.point, world.crowd.home(id).unwrap()), 4630);
 }
