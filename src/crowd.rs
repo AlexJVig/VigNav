@@ -164,10 +164,10 @@
 //! arrive 415 of 480 against 359 with full avoidance, and eight units file
 //! through a gap one unit wide by tick 100 against 149; but two members of a
 //! group stayed overlapped by 559 mm of 1000 for half a second, and two units
-//! of different groups by 355 mm, where steering round each other it is 0 and
-//! 2 mm, and the members of two groups of six crossing head on overlapped by
-//! 205 mm against 0. Sent one by one to the same spots, the same units arrive
-//! 348 of 480.
+//! of different groups by 355 mm, where steering round each other it was 0 and
+//! 2 mm (it is 4 and 6 mm today), and the members of two groups of six crossing
+//! head on overlapped by 205 mm against 0. Sent one by one to the same spots,
+//! the same units arrived 348 of 480.
 //!
 //! The price is that a member in place gives way, as a unit at rest does, to
 //! the members that come after it. When a group arrives its members are near

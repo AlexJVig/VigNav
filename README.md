@@ -997,8 +997,8 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   gap scene (eight units through a gap one unit wide, one of them slower) is
   done by tick 100 against 149; but two members stayed overlapped by 559 mm
   of 1000 for half a second, and two units of different groups by 355 mm,
-  where with avoidance it is 0 and 2 mm. The units sent one by one to the
-  same spots arrive 348 of 480.
+  where with avoidance it was 0 and 2 mm (it is 4 and 6 mm today). The units
+  sent one by one to the same spots arrived 348 of 480.
 - **Holding a spot, and going back to it.** A member that has arrived does not
   give way to a member of its group that has not in separation: the one still
   walking, or going back to its spot, takes the whole push. This holds between
@@ -2118,6 +2118,31 @@ Rust 1.98 or newer, edition 2024; the toolchain is pinned in
     and crowds of two sides get no help. See What stays the game's under
     Crowds, and Standing firm, Sides, Crowds of two sides get no help and
     Groups among units that stand under Limits.
+
+    0.10.1 put right two ways in which a unit walked home for ever. A member
+    of a group that is not done, off its spot, set out for it again and again.
+    Now it tries again only while a mate of its group is on its way: with none
+    it stops trying, keeps its spot for its home and rests where it stands,
+    until its group is done or ended. And a unit pushed off a home by units
+    that take none of the push got within reach of it, was pushed off and set
+    out again. Now it does not set out for a home that a unit which stays is
+    on: it waits, keeps its home, and goes when the home is free. See Going
+    home and Leaving under Groups. There is no new call, setting or event.
+    `RECORDED_SIDES` changed with the second rule, and no other fingerprint.
+
+    Carried on with no new route, every group run of the `random`, `town` and
+    `sides_crowds` tests comes to rest; with 0.10.0 a unit still moved in 31
+    of 48, 5 of 6 and 20 of 32 of them. What it costs: a member that stopped
+    rests off its spot; when a game sends the waiting members again later,
+    0.66 per cent fewer arrive, over seven waits; and in one scene of 30 the
+    worst overlap during the run is deeper. See A member of a group that is
+    not done can rest off its spot, A home that a unit stands on and Groups
+    among units that stand under Limits.
+
+    Speed: the timing example prints the same arrivals, new routes and
+    allocations as with 0.10.0, and each of its lines of units on their way
+    runs within 2 per cent of the instructions that 0.10.0 ran. It was not
+    timed by the clock on a quiet machine.
 11. **Later.** Heights for generated meshes; slopes that slow a unit or lengthen
     a route; a fixed least turning radius and a reverse gear; an approach to a
     spot that brakes for the turn ahead, so that a driving unit does not pass
