@@ -2141,8 +2141,11 @@ Rust 1.98 or newer, edition 2024; the toolchain is pinned in
 
     Speed: the timing example prints the same arrivals, new routes and
     allocations as with 0.10.0, and each of its lines of units on their way
-    runs within 2 per cent of the instructions that 0.10.0 ran. It was not
-    timed by the clock on a quiet machine.
+    runs within 2 per cent of the instructions that 0.10.0 ran. By the clock,
+    at a load of 2.7 to 6.0, each line that moves units is within 2.5 per cent
+    of 0.10.0's. One line that 0.10.1 did not touch, who takes which spot for
+    50 units, reads 5.3 per cent longer, for where its code lies and not for
+    what it does (see Tests).
 11. **Later.** Heights for generated meshes; slopes that slow a unit or lengthen
     a route; a fixed least turning radius and a reverse gear; an approach to a
     spot that brakes for the turn ahead, so that a driving unit does not pass
@@ -2327,6 +2330,22 @@ turn. In those runs the median tick of every crowd line that both builds have
 is within 2 per cent of 0.9.0's, taking the middle run of the five: the two
 armies take 0.94 ms in both, the 2000 units 4.96 ms against 4.90 ms, and the
 ten groups of 50 1.20 ms against 1.18 ms.
+
+0.10.1 was timed against 0.10.0 in seven runs of each build in turn, at a load
+of 2.7 to 6.0. Each figure is the least of the seven: at that load the middle
+runs of the two builds differ on a line from 9 per cent shorter to 6 per cent
+longer, and the least runs agree. Every line that moves units is between 2.5
+per cent shorter and 1.0 per cent longer than 0.10.0's: the two armies take
+0.96 ms against 0.98 ms, the 2000 units 5.03 ms against 5.05 ms, and the ten
+groups of 50 1.22 ms in both. The other lines, whose code 0.10.1 did not
+touch, are within 4 per cent, but for the two lines with who takes which spot
+for 50 units: 0.169 ms against 0.160 ms, 5.3 per cent longer. That function
+has the same instructions in both builds and starts at another address. With
+every function of both builds started on a 64-byte boundary
+(`-C llvm-args=-align-all-functions=6`) it takes 0.160 ms against 0.161 ms,
+and no line is more than 3.3 per cent longer (seven runs of each, at a load of
+3.6 to 6.1). So the difference is where the code lies, not what it does, and
+another change can move it back.
 
 ## License
 
