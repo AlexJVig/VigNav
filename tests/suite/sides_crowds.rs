@@ -17,7 +17,8 @@
 //! `spot_swap_after` are 0. The group is also sent onto them with spots that
 //! keep off them, from `spots_round_where` with `Crowd::taken`, and no ground
 //! to be avoided. Each of those runs is then carried on with no new route, to
-//! see that it comes to rest.
+//! see that it comes to rest. The last test sends the groups onto the units in
+//! a crowd of `CrowdSettings::for_groups`.
 
 use super::firm::{Case, ORIGIN, Sort, Stand, World, sorts};
 use super::overlap::{Overlaps, Tally};
@@ -764,21 +765,25 @@ fn a_member_pushed_off_its_spot_by_units_of_another_side_comes_to_rest() {
     assert_eq!(dist(unit.at.point, world.crowd.home(id).unwrap()), 4630);
 }
 
-// ------------------------------------------------- groups that arrive beside
+// --------------------------------------------------- groups with `for_groups`
 //
 // The groups above that are sent onto the units that stand, on straight routes
 // and on routes round the squares, in a crowd of `CrowdSettings::for_groups` for
 // the radius of its units (the units of a crowd being all of one size here):
-// `beside_reach` at 16 radii (8, 32 and 56 m for the three sizes),
-// `spot_swap_after` at 20 and `wait_ticks` at 300. A member that would stall in
-// sight of its spot and within the reach of it, held off it by units at rest,
-// arrives where it stands (see the crate's `Arriving beside`).
+// `wait_ticks` at 300, `spot_swap_after` at 20, `beside_reach` at 16 radii (8,
+// 32 and 56 m for the three sizes), `retries` at 8 and `retry_cap` at 4,
+// arriving beside early after 20 ticks within 8 radii, and closing up every 100
+// ticks, 24 times. A member that would stall, or has got no nearer for 20
+// ticks, in sight of its spot and within the reach of it, held off it by units
+// at rest, arrives where it stands (see the crate's `Arriving beside`).
 //
 // The groups sent through the units that stand are left out for what their 16
-// runs cost. Measured once with them, with the same settings and a harness that
-// is not in the repository: on straight routes 170 of 196 members arrive (169
-// with no reach) and 5 of the 8 groups are done (4), and round the squares 195
-// arrive (195) and 7 groups are done (7).
+// runs cost. Measured once with them, with these settings and a harness that is
+// not in the repository, with new routes from the game as here: on straight
+// routes 172 of 196 members arrive and 5 of the 8 groups are done, with 49 new
+// routes (170, 5 and 160 with the three settings that `for_groups` had in
+// 0.11.0), and round the squares 195 arrive and 7 groups are done, with 2 (195,
+// 7 and 14).
 
 /// What came of a group that arrives beside its spots, or of several added up.
 #[derive(Debug, Default, PartialEq)]
@@ -800,7 +805,7 @@ struct BesideSent {
 }
 
 impl BesideSent {
-    fn add(mut self, other: BesideSent) -> BesideSent {
+    fn add(mut self, other: &BesideSent) -> BesideSent {
         self.members += other.members;
         self.arrived += other.arrived;
         self.groups_arrived += other.groups_arrived;
@@ -812,24 +817,20 @@ impl BesideSent {
     }
 }
 
-/// [`send_group_beside_with`] in a crowd of `for_groups`.
-fn send_group_beside(sort: Sort, case: Case) -> BesideSent {
-    let settings = CrowdSettings::for_groups(sort.limits.radius);
-    send_group_beside_with(sort, case, settings).0
-}
-
 /// Sends the walkers of a case of `firm` as one group onto the units that
 /// stand, as `send_group_in` does, but in a crowd of `settings`, and
 /// runs it until it is at rest: until no unit has changed place, and nothing
 /// has been said, for `LAST` ticks in a row. A new route is given only in the
 /// case's time, and the run must be at rest within `ON` ticks after it.
 ///
-/// Nothing can happen after that, as every wait of a unit that stands still is
-/// shorter: a unit on its way reports within `wait_ticks` and `stall_ticks`,
-/// 400 ticks, and one going home gives up within `home_patience`, 200. So the
-/// run is not carried on further: the case's time and then `ON` ticks for
-/// each of the 16 runs would add about 9 thousand million instructions to the
-/// suite.
+/// Every wait of a unit that stands still is shorter: a unit on its way reports
+/// within `wait_ticks` and `stall_ticks`, 400 ticks, and one going home gives
+/// up within `home_patience`, 200; and a pairing of closing up comes every 100
+/// ticks. With `retries` a report becomes a route up to 8 times, so a unit that
+/// cannot move could be waiting yet when the run is called at rest: the test
+/// below asks that every member has arrived. The run is not carried on further:
+/// the case's time and then `ON` ticks for each of the 16 runs would add about
+/// 9 thousand million instructions to the suite.
 ///
 /// It checks at each `Arrived` that the unit is no further from its home than
 /// `beside_reach` or `follow.arrive_reach`. A member that arrives may, later in
@@ -940,16 +941,28 @@ fn send_group_beside_with(
 }
 
 #[test]
-fn groups_sent_onto_units_that_stand_arrive_beside_their_spots() {
+fn groups_sent_onto_units_that_stand_are_done_with_for_groups() {
     // The 16 runs: the 8 scenes, on straight routes and on routes round the
     // squares. Measured: all 392 members arrive and all 16 groups are done,
-    // with 10 new routes; 147 members arrive beside their spots, the furthest
-    // 24.2 m off. With the two switches and no reach, 309 arrive and 6 groups
-    // are done; with none of the three, 253 arrive and 1 group is done.
-    let totals = [false, true].map(|round| {
-        let sent = in_every_scene(round, send_group_beside);
-        sent.into_iter()
-            .fold(BesideSent::default(), BesideSent::add)
+    // with no report, so that no route comes from the game; 202 of them arrive
+    // beside their spots, the furthest 27.7 m off. With the three settings that
+    // `for_groups` had in 0.11.0, `wait_ticks`, `spot_swap_after` and
+    // `beside_reach`, they arrive on 10 new routes from the game, 147 beside,
+    // the furthest 24.2 m off. With the two switches and no reach, 309 arrive
+    // and 6 groups are done; with none of the three, 253 arrive and 1 group is
+    // done. (The figures of other settings were measured once.)
+    let sorts = sorts();
+    let runs = [false, true].map(|round| {
+        in_every_scene(round, |sort, case| {
+            let settings = CrowdSettings::for_groups(sort.limits.radius);
+            let (sent, reports, done_at) = send_group_beside_with(sort, case, settings);
+            assert_eq!(reports, 0, "{}: a report", sort.name(case));
+            (sort.name(case), sent, done_at)
+        })
+    });
+    let totals = runs.each_ref().map(|runs| {
+        runs.iter()
+            .fold(BesideSent::default(), |total, (_, sent, _)| total.add(sent))
     });
     let expected = |arrived, groups_arrived, new_routes, beside, furthest, swapped| BesideSent {
         members: 196,
@@ -964,8 +977,8 @@ fn groups_sent_onto_units_that_stand_arrive_beside_their_spots() {
     assert_eq!(
         totals,
         [
-            expected(196, 8, 2, 116, 24_205, 1),
-            expected(196, 8, 8, 31, 22_323, 1),
+            expected(196, 8, 0, 132, 27_722, 5),
+            expected(196, 8, 0, 70, 23_085, 7),
         ]
     );
     // The floors, a little under what was measured, for a change that moves
@@ -974,87 +987,54 @@ fn groups_sent_onto_units_that_stand_arrive_beside_their_spots() {
     let arrived: usize = totals.iter().map(|sent| sent.arrived).sum();
     let groups: usize = totals.iter().map(|sent| sent.groups_arrived).sum();
     assert!(arrived >= 385 && groups >= 15, "{arrived} {groups}");
-}
 
-// ------------------------------------------------- arriving beside early
-
-#[test]
-fn groups_sent_onto_units_that_stand_are_done_when_units_arrive_beside_early() {
-    // Three of the runs of the test above, with what a crowd can do by itself
-    // for a big group on top of `for_groups`: 8 retries, closing up every 100
-    // ticks 24 times, and arriving beside early, after 20 ticks, within 8
-    // radii. All 16 runs were measured once: every member arrives and every
-    // group is done, with no report, sooner in each than without the early
-    // test (in tick 630 in the mean, not 905), and no member arrives further
-    // than 27.7 m from its spot.
-    let sorts = sorts();
-    let cases = [
-        // Without the early test the group is done in tick 844, 13 members
-        // arrive beside their spots and the furthest 14.4 m off: the most that
-        // the early test adds to the furthest arrival of any of the 16.
-        (
-            4,
-            Case::Block {
-                gap: 3,
-                round: false,
-            },
-        ),
-        // Without it the group is done in tick 440, and no member arrives
-        // beside its spot.
-        (
-            1,
-            Case::Line {
-                gap: 6,
-                round: false,
-            },
-        ),
-        // Round the squares. Without it: tick 1,442, and 5 beside, the
-        // furthest 6.9 m off.
-        (
-            5,
-            Case::Line {
-                gap: 3,
-                round: true,
-            },
-        ),
-    ];
-    let sent = on_threads(cases, |(sort, case)| {
-        let sort = sorts[sort];
-        let r = sort.limits.radius;
-        let settings = CrowdSettings {
-            retries: 8,
-            close_up_every: 100,
-            close_up_times: 24,
-            beside_after: 20,
-            beside_early_reach: 8 * r,
-            ..CrowdSettings::for_groups(r)
+    // Three of the runs: the members, those that arrive beside their spots, the
+    // furthest of them in millimetres, the swaps of spots in the ticks in which
+    // members arrive, and the tick in which the group is done. In them no member
+    // arrives further off than the early test reaches, 8 radii. Without
+    // the early test, with all else as `for_groups` has it but `retry_cap`, they
+    // were done in ticks 844, 440 and 1,442 (measured once).
+    let run_of = |round: bool, sort: usize, gap: i32, block: bool| {
+        let case = if block {
+            Case::Block { gap, round }
+        } else {
+            Case::Line { gap, round }
         };
-        let (sent, reports, done_at) = send_group_beside_with(sort, case, settings);
-        assert_eq!(reports, 0, "{}: a report", sort.name(case));
-        // No further than the early test reaches, and than 28 m.
+        let name = sorts[sort].name(case);
+        let found = runs[usize::from(round)]
+            .iter()
+            .find(|(run, ..)| *run == name);
+        let &(_, ref sent, done_at) = found.expect("one of the 16");
+        let figures = (
+            sent.members,
+            sent.beside,
+            sent.furthest,
+            sent.swapped_as_they_arrived,
+            done_at,
+        );
+        let settings = CrowdSettings::for_groups(sorts[sort].limits.radius);
         assert!(
-            sent.furthest <= i64::from(settings.beside_early_reach).min(28_000),
-            "{}: {} mm off",
-            sort.name(case),
+            sent.furthest <= i64::from(settings.beside_early_reach),
+            "{name}: {} mm off",
             sent.furthest
         );
-        (sent, done_at)
-    });
-    let expected = |members, beside, furthest, swapped| BesideSent {
-        members,
-        arrived: members,
-        groups_arrived: 1,
-        new_routes: 0,
-        beside,
-        furthest,
-        swapped_as_they_arrived: swapped,
+        figures
     };
     assert_eq!(
-        sent,
         [
-            (expected(25, 15, 27_722, 0), 602),
-            (expected(24, 9, 2_862, 1), 339),
-            (expected(24, 12, 12_488, 1), 1_055),
+            // Without it, 13 members arrive beside their spots and the
+            // furthest 14.4 m off: the most that the early test adds to the
+            // furthest arrival of any of the 16.
+            run_of(false, 4, 3, true),
+            // Without it no member arrives beside its spot.
+            run_of(false, 1, 6, false),
+            // Round the squares. Without it: 5 beside, the furthest 6.9 m off.
+            run_of(true, 5, 3, false),
+        ],
+        [
+            (25, 15, 27_722, 0, 602),
+            (24, 9, 2_862, 1, 339),
+            (24, 12, 12_488, 1, 1_055),
         ]
     );
 }

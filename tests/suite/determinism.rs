@@ -3609,14 +3609,17 @@ struct OrderCounts {
     /// Units that arrive beside: in the group on open ground, among the units
     /// sent one by one, and in the group sent onto units that stand.
     beside: [usize; 3],
-    /// Units that have arrived at the end, in each of the three.
-    arrived: [usize; 3],
-    /// Groups that are done, of the two.
+    /// Units that have arrived at the end, in each of the three, and in the
+    /// group whose way a wall cuts.
+    arrived: [usize; 4],
+    /// Groups that are done, of the three.
     done: usize,
-    /// Changes of a member's spot, in each of the two groups.
+    /// Changes of a member's spot, in the group on open ground and in the one
+    /// sent onto units that stand.
     swaps: [usize; 2],
     /// Members of the group on open ground that report `Stalled` in a crowd
-    /// with `wait_ticks` 0, and do not with it.
+    /// with `wait_ticks` 0, and do not with it, both with no retries and no
+    /// arriving beside early, either of which can take the place of a report.
     waited: usize,
     /// Spots on a unit that stands, and the places that were refused as taken.
     spots_on_a_unit: usize,
@@ -3625,6 +3628,15 @@ struct OrderCounts {
     stood_moved: i64,
     /// Places asked of `taken`: those taken, and those not.
     taken: [usize; 2],
+    /// In the group whose way a wall cuts: the members that report
+    /// `NeedsRoute` or `Stalled` just after it in a crowd with `retries` 0,
+    /// and the reports of the crowd with `for_groups`, to the end.
+    lost: usize,
+    reports: usize,
+    /// The most of its members without a route after one of those ticks, with
+    /// `retry_cap` as `for_groups` has it and with 0. Where they have reported
+    /// nothing, they wait for their turn.
+    queued: [usize; 2],
 }
 
 /// Ground of one rectangle, its corners in metres from `origin`.
@@ -3780,39 +3792,48 @@ fn arrived(stage: &Stage, units: &[AgentId]) -> usize {
 
 /// A group of 20 units 1 m across, 50 mm apart, sent to spots 50 mm apart, 8 m
 /// east and 8 m north of it: its members swap spots, wait for one another and
-/// arrive beside their spots. The first 250 ticks are run again with
-/// `wait_ticks` 0, which is not put in the answers, to see who waited.
+/// arrive beside their spots. The first 250 ticks are run twice more with no
+/// retries and no arriving beside early, with `wait_ticks` as it is and at 0,
+/// neither put in the answers, to see who waited.
 fn group_sent_aside(origin: Point, answers: &mut Answers, counts: &mut OrderCounts) {
     let mesh = open_ground(origin, -10, -10, 20, 20);
     let goal = p(origin.x + 8_000, origin.y + 8_000);
-    let set_up = |wait_ticks: u32, answers: &mut Answers| {
-        let settings = CrowdSettings {
-            wait_ticks,
-            ..CrowdSettings::for_groups(500)
-        };
+    let set_up = |settings: CrowdSettings, answers: &mut Answers| {
         let mut stage = Stage::new(&mesh, settings);
         let units = block_of(&mut stage, typical_limits(), 20, 2, origin, 1_050, 0);
         send_as_group(&mut stage, &units, goal, 1_050, answers, |_, _| true);
         (stage, units)
     };
-    let (mut stage, units) = set_up(300, answers);
-    let reach = CrowdSettings::for_groups(500).follow.arrive_reach;
+    let settings = CrowdSettings::for_groups(500);
+    let (mut stage, units) = set_up(settings, answers);
+    let reach = settings.follow.arrive_reach;
     let with = run_to_rest(&mut stage, &units, reach, answers);
     counts.beside[0] = with.beside;
     counts.arrived[0] = arrived(&stage, &units);
     counts.done += with.done;
     counts.swaps[0] = with.swaps;
 
-    let (mut stage, _) = set_up(0, &mut Answers::default());
-    let mut without = Vec::new();
-    for _ in 0..250 {
-        stage.step(&mut Answers::default());
-        without.extend(stage.events.iter().filter_map(|&event| match event {
-            Event::Stalled(id) if !with.stalled.contains(&id) => Some(id),
-            _ => None,
-        }));
-    }
-    counts.waited = without.len();
+    let stalled = |wait_ticks: u32| {
+        let settings = CrowdSettings {
+            wait_ticks,
+            retries: 0,
+            beside_after: 0,
+            ..settings
+        };
+        let (mut stage, _) = set_up(settings, &mut Answers::default());
+        let mut stalled = Vec::new();
+        for _ in 0..250 {
+            stage.step(&mut Answers::default());
+            stalled.extend(stage.events.iter().filter_map(|&event| match event {
+                Event::Stalled(id) => Some(id),
+                _ => None,
+            }));
+        }
+        stalled
+    };
+    let waiting = stalled(settings.wait_ticks);
+    let without = stalled(0);
+    counts.waited = without.iter().filter(|&id| !waiting.contains(id)).count();
 }
 
 /// 10 units 1 m across in no group, 2 m apart, sent one by one to one point 15
@@ -3918,24 +3939,88 @@ fn group_onto_units_that_stand(origin: Point, answers: &mut Answers, counts: &mu
     counts.swaps[1] = rested.swaps;
 }
 
+/// 20 units 1 m across, 50 mm apart, sent as a group 12 m east over open ground,
+/// and 8 ticks later a wall 8 m long laid across their way, half way, with room
+/// to get round either end. It cuts every member's way. With `retries` above 0
+/// a member does not say so: the crowd finds it a route, no more than
+/// `retry_cap` of them in a tick, so that some wait for a later one. The run to
+/// a few ticks after the wall is made twice more, with `retries` 0 and with
+/// `retry_cap` 0, neither put in the answers, to see who reports and who waits.
+fn group_cut_off_by_a_wall(origin: Point, answers: &mut Answers, counts: &mut OrderCounts) {
+    let mesh = open_ground(origin, -10, -10, 20, 10);
+    let mut walled = mesh.clone();
+    let wall = rect(6, -4, 7, 4).map(|q| p(origin.x + q.x, origin.y + q.y));
+    walled.add_obstacle(&wall, ObstacleKind::Blocked).unwrap();
+    let goal = p(origin.x + 12_000, origin.y);
+    // Gives the stage a few ticks after the wall is laid, the units, the
+    // members that have reported since it was, and the most that were without a
+    // route after one of those ticks.
+    let set_up = |settings: CrowdSettings, answers: &mut Answers| {
+        let mut stage = Stage::new(&mesh, settings);
+        let units = block_of(&mut stage, typical_limits(), 20, 5, origin, 1_050, 0);
+        send_as_group(&mut stage, &units, goal, 1_050, answers, |_, _| true);
+        for _ in 0..8 {
+            stage.step(answers);
+        }
+        stage.mesh = &walled;
+        stage.crowd.obstacles_changed();
+        let (mut reported, mut queued) = (Vec::new(), 0);
+        // A member looks at its route once in 4 ticks.
+        for _ in 0..8 {
+            stage.step(answers);
+            for &event in &stage.events {
+                if let Event::Stalled(id) | Event::NeedsRoute(id) = event {
+                    reported.push(id);
+                }
+            }
+            let lost = |&&id: &&AgentId| {
+                matches!(stage.status(id), Some(Status::Stalled | Status::NeedsRoute))
+            };
+            queued = queued.max(units.iter().filter(lost).count());
+        }
+        (stage, units, reported, queued)
+    };
+    let settings = CrowdSettings::for_groups(500);
+    let (mut stage, units, reported, queued) = set_up(settings, answers);
+    let rested = run_to_rest(&mut stage, &units, settings.follow.arrive_reach, answers);
+    counts.arrived[3] = arrived(&stage, &units);
+    counts.done += rested.done;
+    counts.reports = reported.len() + rested.stalled.len();
+    counts.queued[0] = queued;
+
+    let unseen = &mut Answers::default();
+    let no_retries = CrowdSettings {
+        retries: 0,
+        ..settings
+    };
+    counts.lost = set_up(no_retries, unseen).2.len();
+    let no_cap = CrowdSettings {
+        retry_cap: 0,
+        ..settings
+    };
+    counts.queued[1] = set_up(no_cap, unseen).3;
+}
+
 /// What a crowd of `CrowdSettings::for_groups` does, on open ground, with the
 /// corner of each map at its place from `origin`: a group sent aside, units sent
-/// one by one to one point, and a group sent onto units that stand with spots
-/// that keep off them. What is asked and what is answered does not depend
-/// on `origin`, except by being moved by it.
+/// one by one to one point, a group sent onto units that stand with spots that
+/// keep off them, and a group whose way a wall cuts after it has set out. What
+/// is asked and what is answered does not depend on `origin`, except by being
+/// moved by it.
 fn orders_answers(origin: Point) -> (Answers, OrderCounts) {
     let mut answers = Answers::default();
     let mut counts = OrderCounts::default();
     group_sent_aside(origin, &mut answers, &mut counts);
     units_sent_to_one_point(origin, &mut answers, &mut counts);
     group_onto_units_that_stand(origin, &mut answers, &mut counts);
+    group_cut_off_by_a_wall(origin, &mut answers, &mut counts);
     (answers, counts)
 }
 
 /// The fingerprint of the answers above, with the maps at the origin. Like the
 /// others, it must come out the same on every platform, and changes only when
 /// what a crowd does with the settings of `for_groups` is meant to change.
-const RECORDED_ORDERS: u64 = 0x0bb7_6ca8_9873_6451;
+const RECORDED_ORDERS: u64 = 0x8371_1fc3_6826_2b75;
 
 #[test]
 fn orders_with_for_groups_match_the_recorded_fingerprint() {
@@ -3956,20 +4041,20 @@ fn orders_with_for_groups_match_the_recorded_fingerprint() {
     // is exact; elsewhere the bound leaves room round what was measured, which
     // is in the comment.
     assert!(answers.plain.len() > 10_000, "{}", answers.plain.len());
-    // Units arrive beside: 1 of the group of 20, 6 of the 10 sent one by one,
-    // which is most of them, and 3 of the 12 sent onto units that stand.
+    // Units arrive beside: 4 of the group of 20, 5 of the 10 sent one by one,
+    // which is half of them, and 5 of the 12 sent onto units that stand.
     assert!(
-        counts.beside[0] > 0 && counts.beside[1] > 5 && counts.beside[2] > 0,
+        counts.beside[0] > 0 && counts.beside[1] > 3 && counts.beside[2] > 0,
         "{counts:?}"
     );
-    // All arrive, and both groups are done.
+    // All arrive, and all three groups are done.
     assert!(
-        counts.arrived == [20, 10, 12] && counts.done == 2,
+        counts.arrived == [20, 10, 12, 20] && counts.done == 3,
         "{counts:?}"
     );
-    // Members swap spots (18 changes of a spot in the group sent aside and 12
+    // Members swap spots (6 changes of a spot in the group sent aside and 10
     // in the other), and 3 of the group sent aside report `Stalled` with no
-    // wait, and do not with it.
+    // wait, and do not with it, where the crowd tries nothing for them.
     assert!(counts.swaps.iter().all(|&n| n > 0), "{counts:?}");
     assert!(counts.waited > 0, "{counts:?}");
     // Spots keep off the units that stand (21 places refused), and no unit that
@@ -3978,11 +4063,16 @@ fn orders_with_for_groups_match_the_recorded_fingerprint() {
         counts.spots_on_a_unit == 0 && counts.refused > 10 && counts.stood_moved == 0,
         "{counts:?}"
     );
-    // `taken` says yes 1914 times and no 1452 times.
+    // `taken` says yes 1904 times and no 1462 times.
     assert!(
         counts.taken[0] > 1_000 && counts.taken[1] > 1_000,
         "{counts:?}"
     );
+    // Where a wall cuts a group's way, the crowd finds the routes itself and
+    // says nothing, where with no retries all 20 members report `NeedsRoute`.
+    assert!(counts.lost > 10 && counts.reports == 0, "{counts:?}");
+    // Up to 4 of them wait for a later tick, and none does with no cap.
+    assert!(counts.queued[0] > 0 && counts.queued[1] == 0, "{counts:?}");
     assert_eq!(
         hash, RECORDED_ORDERS,
         "orders with for_groups changed; if that is intended, set RECORDED_ORDERS to {hash:#018x}"

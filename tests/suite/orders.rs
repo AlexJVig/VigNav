@@ -1,14 +1,14 @@
 //! Orders on open ground: one big group, or two that cross, and many units sent
-//! one by one to one point. Each scene runs with the default settings, with two
-//! of the switches that are off by default turned on (`spot_swap_after` 20 and
-//! `wait_ticks` 300), and with [`CrowdSettings::for_groups`], which also sets
-//! `beside_reach` to 8,000, with which a unit arrives beside its place. The two
-//! big orders, of 200 units a group, run with `for_groups` only. Two groups that
-//! go alone run from shifted starts as well, with no new route and with
-//! `for_groups`. The tests of closing up set
-//! [`CrowdSettings::close_up_every`] on top of that, and count who stands on a
-//! spot, and those of arriving beside early, at the end, set
-//! [`CrowdSettings::beside_after`] on top of closing up.
+//! one by one to one point. The groups of 25, 60 and 100 that go alone, the two
+//! of 60 that cross and the units sent one by one run with each of three
+//! settings: the default ones, two of the switches that are off by default
+//! turned on (`spot_swap_after` 20 and `wait_ticks` 300), and
+//! [`CrowdSettings::for_groups`], which turns on all that helps a big order:
+//! those two, arriving beside (early too), the crowd's own retries and closing
+//! up. The four orders of record, of 200 and 400 units a group, run with
+//! `for_groups` only, and so do two groups that go alone from shifted starts.
+//! The tests of trying again and of closing up hold one rule each, on top of the
+//! three settings that `for_groups` had in 0.11.0, spelled out.
 //!
 //! The units are those of [`typical_limits`], 1 m across and of weight 1, on
 //! one polygon of ground with nothing on it (270 m by 120 m for the groups,
@@ -19,12 +19,15 @@
 //! east as a game sends one: a route from its first member, spots 1.2 m apart
 //! round the goal ([`NavMesh::spots_round`]), shared out by [`assign`], and
 //! [`Crowd::move_group`]. A second group starts with its middle at (150 m, 0),
-//! heading west, and is sent to (0, 0), so that the two cross. Each of these
-//! scenes runs with no new route, where the events are only counted, and with
-//! new routes, where a member that reports `Stalled` or `NeedsRoute` is given a
-//! route from its own place to its spot ([`Crowd::set_member_route`]), up to 5
-//! times. The scene can also move every start place by up to 300 mm, a shifted
-//! start; only the test of shifted starts does that.
+//! heading west, and is sent to (0, 0), so that the two cross: each is sent to
+//! where the other started. In one order of record the second group starts
+//! instead with its middle at (75 m, -75 m), heading north, and is sent to (75 m,
+//! 75 m), so that the two cross at right angles. The groups that run with each of
+//! the three settings run with no new route, where the events are only counted,
+//! and with new routes, where a member that reports `Stalled` or `NeedsRoute` is
+//! given a route from its own place to its spot ([`Crowd::set_member_route`]),
+//! up to 5 times. A scene can also move every start place by up to 300 mm, a
+//! shifted start; only the test of shifted starts does that.
 //!
 //! The units sent to one point are in no group. Their block has its middle 40 m
 //! west of (0, 0), and each is sent to (0, 0) by itself. They are sent once, or
@@ -34,7 +37,8 @@
 //! A scene that runs both ways, with new routes and without, is one run up to
 //! the first tick in which a unit reports. So that much is run once: the crowd
 //! is cloned there, and each copy takes the events of that tick in its own way
-//! and carries on.
+//! and carries on. With `for_groups` no unit of the orders sent one by one
+//! reports, so that there is one run.
 //!
 //! A run ends when no unit has changed place for 300 ticks, or for 500 with the
 //! units sent one by one, and every run must end so, not at 12,000 ticks.
@@ -66,15 +70,16 @@ enum Settings {
     Default,
     /// The default with the two switches turned on.
     Switches,
+    /// `Switches` with `beside_reach` 8 m: the three settings that
+    /// `CrowdSettings::for_groups(500)` turned on in 0.11.0, spelled out, for
+    /// the tests that hold one rule on top of them.
+    Three,
     /// `CrowdSettings::for_groups(500)`, for units 1 m across.
     Groups,
-    /// `Groups` with `retries` at [`AGAIN`].
+    /// `Three` with `retries` at [`AGAIN`].
     TryingAgain,
-    /// `Groups` with `retries` at 8, and closing up every 100 ticks, 24 times.
+    /// `Three` with `retries` at 8, and closing up every 100 ticks, 24 times.
     ClosingUp,
-    /// `ClosingUp` with arriving beside early: after 20 ticks without progress,
-    /// within 4 m of its place, 8 radii.
-    Early,
 }
 
 /// The settings, in the order in which every test gives its counts.
@@ -90,21 +95,20 @@ impl Settings {
                 wait_ticks: 300,
                 ..default
             },
+            Settings::Three => CrowdSettings {
+                beside_reach: 8_000,
+                ..Settings::Switches.values()
+            },
             Settings::Groups => CrowdSettings::for_groups(500),
             Settings::TryingAgain => CrowdSettings {
                 retries: AGAIN,
-                ..CrowdSettings::for_groups(500)
+                ..Settings::Three.values()
             },
             Settings::ClosingUp => CrowdSettings {
                 retries: 8,
                 close_up_every: 100,
                 close_up_times: 24,
-                ..CrowdSettings::for_groups(500)
-            },
-            Settings::Early => CrowdSettings {
-                beside_after: 20,
-                beside_early_reach: 4_000,
-                ..Settings::ClosingUp.values()
+                ..Settings::Three.values()
             },
         }
     }
@@ -364,8 +368,12 @@ fn to_the_point(mesh: &NavMesh, crowd: &mut Crowd, id: AgentId) -> bool {
     crowd.set_route(id, Follow::new(route))
 }
 
-/// The scene of one group, or of two that cross, with `sizes` units in each,
-/// and the run of it with the orders given. A `shift` above 0 is a shifted
+/// Where a group starts (the middle of its block), how it faces and where it
+/// is sent.
+type Way = (Point, Angle, Point);
+
+/// The scene of one group, or of two that cross head on, with `sizes` units in
+/// each, and the run of it with the orders given. A `shift` above 0 is a shifted
 /// start, drawn from it.
 fn group_scene(sizes: &[usize], shift: u64, settings: Settings) -> (Scene, Run) {
     let corners = [
@@ -374,6 +382,39 @@ fn group_scene(sizes: &[usize], shift: u64, settings: Settings) -> (Scene, Run) 
         p(FAR + 60_000, 60_000),
         p(-60_000, 60_000),
     ];
+    let ways = [
+        (p(0, 0), Angle::ZERO, p(FAR, 0)),
+        (p(FAR, 0), Angle::HALF, p(0, 0)),
+    ];
+    scene_of(corners, ways, sizes, shift, settings)
+}
+
+/// The scene of two groups of `size` units that cross at right angles in the
+/// middle of both their ways, on ground that holds both, and the run of it with
+/// the orders given.
+fn right_angle_scene(size: usize, settings: Settings) -> (Scene, Run) {
+    let corners = [
+        p(-80_000, -130_000),
+        p(FAR + 80_000, -130_000),
+        p(FAR + 80_000, 130_000),
+        p(-80_000, 130_000),
+    ];
+    let ways = [
+        (p(0, 0), Angle::ZERO, p(FAR, 0)),
+        (p(FAR / 2, -FAR / 2), Angle::QUARTER, p(FAR / 2, FAR / 2)),
+    ];
+    scene_of(corners, ways, &[size, size], 0, settings)
+}
+
+/// The scene of the groups of `sizes` units, each sent its own of the two
+/// `ways`, on one rectangle of ground with these `corners`.
+fn scene_of(
+    corners: [Point; 4],
+    ways: [Way; 2],
+    sizes: &[usize],
+    shift: u64,
+    settings: Settings,
+) -> (Scene, Run) {
     let mesh = NavMesh::from_polygons(&corners, &[[0, 1, 2, 3]]).unwrap();
     let mut crowd = Crowd::new(settings.values());
 
@@ -391,11 +432,6 @@ fn group_scene(sizes: &[usize], shift: u64, settings: Settings) -> (Scene, Run) 
             }
         }
     };
-    // Where each group starts, how it faces and where it goes.
-    let ways = [
-        (p(0, 0), Angle::ZERO, p(FAR, 0)),
-        (p(FAR, 0), Angle::HALF, p(0, 0)),
-    ];
     let groups: Vec<(Vec<AgentId>, Point)> = sizes
         .iter()
         .zip(ways)
@@ -466,13 +502,37 @@ fn groups_both(sizes: &[usize], expected: [[Counts; 2]; SETTINGS.len()]) {
     }
 }
 
-/// Asserts, with each of [`SETTINGS`] in turn, what the two runs of `units`
-/// units sent to one point count: sent once, and sent again.
-fn point_both(units: usize, expected: [[Counts; 2]; SETTINGS.len()]) {
-    for (settings, expected) in SETTINGS.into_iter().zip(expected) {
+/// Asserts what `units` units sent to one point count. With the default
+/// settings and with the two switches, what the two runs count: sent once, and
+/// sent again. With `for_groups` no unit reports, so that there is one run:
+/// every unit arrives, with no new route, and the last says so in tick `last`.
+fn point_both(units: usize, expected: [[Counts; 2]; 2], last: u64) {
+    let both = [Settings::Default, Settings::Switches];
+    for (settings, expected) in both.into_iter().zip(expected) {
         let (scene, run) = point_scene(units, settings);
         assert_eq!(scene.both(run), expected, "{units} units, {settings:?}");
     }
+
+    let (scene, mut run) = point_scene(units, Settings::Groups);
+    let mut events = Vec::new();
+    let mut arrived = 0;
+    while run.still < scene.quiet {
+        scene.tick(&mut run, &mut events);
+        for event in &events {
+            match event {
+                Event::Arrived(_) => arrived = run.crowd.tick_count(),
+                Event::Stalled(_) | Event::NeedsRoute(_) => {
+                    panic!(
+                        "{units} units: {event:?} at tick {}",
+                        run.crowd.tick_count()
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(run.counts(), counted(units, 0, 0, 0, 0), "{units} units");
+    assert_eq!(arrived, last, "{units} units");
 }
 
 // -------------------------------------------------------------- groups
@@ -525,53 +585,127 @@ fn two_groups_of_60_that_cross_without_and_with_new_routes() {
         [
             [counted(85, 35, 0, 0, 0), counted(120, 0, 0, 2, 62)],
             [counted(114, 6, 0, 0, 0), counted(120, 0, 0, 2, 10)],
-            [counted(118, 2, 0, 1, 0), counted(120, 0, 0, 2, 5)],
+            [counted(120, 0, 0, 2, 0), counted(120, 0, 0, 2, 0)],
         ],
     );
 }
 
 // ---------------------------------------------------------- big orders
 //
-// Orders of 200 units a group, with `for_groups` only, because a run of this
-// size costs far more than the runs above: the run with no new route, then the
-// run with new routes, counted as above. Neither order is done with no new
-// route. Two groups of 200 that swap ground are the scene of the two groups of
-// 60 that cross, with 200 in each.
+// Four big orders with `for_groups`, as a game gives them, the orders of record:
+// no route comes from the game, and the crowd does the rest. Each holds that
+// every unit arrives, that every group is done and that no unit reports, with
+// the tick of the last `GroupArrived`, how many members stand on a spot of their
+// group, one to a spot, when the run is at rest, and the last tick in which a
+// unit changes place.
 
-#[test]
-fn a_group_of_200_without_and_with_new_routes() {
-    groups_both_with(
-        &[200],
-        Settings::Groups,
-        [counted(199, 1, 0, 0, 0), counted(200, 0, 0, 1, 1)],
-    );
+/// What came of an order of record.
+#[derive(Debug, PartialEq, Eq)]
+struct BigOrder {
+    /// Units whose status is `Arrived` at the end.
+    arrived: usize,
+    /// Groups for which `Event::GroupArrived` was reported.
+    groups_done: usize,
+    /// The tick of the last `GroupArrived`.
+    last_done: u64,
+    /// Members on a spot of their group, one to a spot, when at rest.
+    filled: usize,
+    /// The last tick in which a unit changes place.
+    at_rest: u64,
+}
+
+/// [`BigOrder`], in the order of its fields.
+const fn big(
+    arrived: usize,
+    groups_done: usize,
+    last_done: u64,
+    filled: usize,
+    at_rest: u64,
+) -> BigOrder {
+    BigOrder {
+        arrived,
+        groups_done,
+        last_done,
+        filled,
+        at_rest,
+    }
+}
+
+/// Carries `run`, of groups of `size` units each, to rest, and counts. Fails at
+/// a report.
+fn big_order(scene: &Scene, mut run: Run, size: usize) -> BigOrder {
+    let (units, spots) = (ids(&run.crowd), run.spots.clone());
+    let mut events = Vec::new();
+    let mut last_done = 0;
+    while run.still < scene.quiet {
+        scene.tick(&mut run, &mut events);
+        for event in &events {
+            match event {
+                Event::GroupArrived(_) => last_done = run.crowd.tick_count(),
+                Event::Stalled(_) | Event::NeedsRoute(_) => {
+                    panic!("{event:?} at tick {}", run.crowd.tick_count());
+                }
+                _ => {}
+            }
+        }
+        scene.take(&mut run, &events, false);
+    }
+    // Each group on its own spots.
+    let filled = units
+        .chunks(size)
+        .zip(spots.chunks(size))
+        .map(|(units, spots)| on_spots(&run.crowd, units, spots))
+        .sum();
+    BigOrder {
+        arrived: run.counts().arrived,
+        groups_done: run.groups_done,
+        last_done,
+        filled,
+        at_rest: run.crowd.tick_count() - u64::from(scene.quiet),
+    }
 }
 
 #[test]
-fn two_groups_of_200_that_swap_ground_without_and_with_new_routes() {
-    groups_both_with(
-        &[200, 200],
-        Settings::Groups,
-        [counted(324, 76, 0, 0, 0), counted(400, 0, 0, 2, 61)],
-    );
+fn a_group_of_200_is_done_and_fills_its_block() {
+    let (scene, run) = group_scene(&[200], 0, Settings::Groups);
+    assert_eq!(big_order(&scene, run, 200), big(200, 1, 892, 200, 1_317));
+}
+
+#[test]
+fn a_group_of_400_is_done_and_fills_its_block() {
+    let (scene, run) = group_scene(&[400], 0, Settings::Groups);
+    assert_eq!(big_order(&scene, run, 400), big(400, 1, 1_252, 400, 2_909));
+}
+
+#[test]
+fn two_groups_of_200_that_swap_ground_are_done_and_fill_their_blocks() {
+    let (scene, run) = group_scene(&[200, 200], 0, Settings::Groups);
+    assert_eq!(big_order(&scene, run, 200), big(400, 2, 1_526, 400, 2_452));
+}
+
+#[test]
+fn two_groups_of_200_that_cross_at_right_angles_are_done_and_fill_their_blocks() {
+    let (scene, run) = right_angle_scene(200, Settings::Groups);
+    assert_eq!(big_order(&scene, run, 200), big(400, 2, 1_423, 400, 2_071));
 }
 
 // ------------------------------------------------------ shifted starts
 //
 // The start in a block is kind to a group that goes alone and gets no new route
 // (see Big groups on open ground in the README), so these two start from a
-// shifted start: of the shifts 1 to 5, the one from which the fewest members get
-// in with `for_groups`, the first of those where two are the same. Measured once
-// for shifts 1 to 5: 60, 59, 58, 57 and 60 of the 60 get in, and 99, 99, 100, 99
-// and 100 of the 100.
+// shifted start: of the shifts 1 to 5, the one from which the fewest members got
+// in with the three settings that `for_groups` had in 0.11.0, the first of those
+// where two are the same: then 60, 59, 58, 57 and 60 of the 60 got in, and 99,
+// 99, 100, 99 and 100 of the 100. With `for_groups` every member gets in from
+// each of the five. (Measured once.)
 
 #[test]
 fn groups_of_60_and_100_from_shifted_starts_get_in_with_no_new_route() {
     // The size, the shift, what the run counts, and the floor: the fewest that
     // may arrive if a change moves the counts.
     for (size, shift, expected, floor) in [
-        (60, 4, counted(57, 3, 0, 0, 0), 55),
-        (100, 1, counted(99, 1, 0, 0, 0), 95),
+        (60, 4, counted(60, 0, 0, 1, 0), 55),
+        (100, 1, counted(100, 0, 0, 1, 0), 95),
     ] {
         let (scene, run) = group_scene(&[size], shift, Settings::Groups);
         let counts = scene.finish(run, Vec::new(), false);
@@ -592,8 +726,8 @@ fn ten_units_sent_to_one_point_once_and_again() {
         [
             [counted(8, 2, 0, 0, 0), counted(10, 0, 0, 0, 5)],
             [counted(8, 2, 0, 0, 0), counted(10, 0, 0, 0, 6)],
-            [counted(10, 0, 0, 0, 0), counted(10, 0, 0, 0, 0)],
         ],
+        236,
     );
 }
 
@@ -604,8 +738,8 @@ fn twenty_five_units_sent_to_one_point_once_and_again() {
         [
             [counted(8, 17, 0, 0, 0), counted(13, 12, 0, 0, 69)],
             [counted(13, 12, 0, 0, 0), counted(21, 4, 0, 0, 43)],
-            [counted(25, 0, 0, 0, 0), counted(25, 0, 0, 0, 0)],
         ],
+        335,
     );
 }
 
@@ -616,15 +750,16 @@ fn sixty_units_sent_to_one_point_once_and_again() {
         [
             [counted(17, 43, 0, 0, 0), counted(25, 35, 0, 0, 211)],
             [counted(22, 38, 0, 0, 0), counted(46, 14, 0, 0, 129)],
-            [counted(57, 3, 0, 0, 0), counted(60, 0, 0, 0, 10)],
         ],
+        629,
     );
 }
 
 // ------------------------------------------------------ trying again
 //
-// The settings of `for_groups` with `retries` at `AGAIN`: the crowd gives a unit
-// that would report a route itself, and none comes from the game.
+// The three settings that `for_groups` had in 0.11.0 with `retries` at `AGAIN`:
+// the crowd gives a unit that would report a route itself, and none comes from
+// the game.
 
 /// Carries `run` on until it is at rest, giving the units that report new routes
 /// only with `new_routes`, and gives it at its end, with how many reports there
@@ -649,9 +784,9 @@ fn two_groups_of_60_that_cross_get_in_with_no_new_route_from_the_game() {
     let (tried, reports) = to_rest(&scene, run, false);
     assert_eq!(reports, 0);
     assert_eq!(tried.counts(), counted(120, 0, 0, 2, 0));
-    // The run is the one in which the game gives the routes: every unit ends
-    // where it ends there.
-    let (scene, run) = group_scene(&[60, 60], 0, Settings::Groups);
+    // The run is the one in which the game gives the routes, with the same
+    // settings but no retries: every unit ends where it ends there.
+    let (scene, run) = group_scene(&[60, 60], 0, Settings::Three);
     let (given, _) = to_rest(&scene, run, true);
     assert_eq!(given.counts(), counted(120, 0, 0, 2, 5));
     assert_eq!(places(&tried.crowd), places(&given.crowd));
@@ -668,10 +803,10 @@ fn sixty_units_sent_to_one_point_get_there_with_no_new_route_from_the_game() {
 
 // -------------------------------------------------------- closing up
 //
-// The settings of `for_groups` with `retries` at 8 and closing up every 100
-// ticks, 24 times. No route comes from the game, and no unit reports. A unit
-// stands on a spot when it is within 200 mm of it, and the spots are 1.2 m
-// apart, so one spot has one unit.
+// The three settings that `for_groups` had in 0.11.0, with `retries` at 8 and
+// closing up every 100 ticks, 24 times. No route comes from the game, and no
+// unit reports. A unit stands on a spot when it is within 200 mm of it, and the
+// spots are 1.2 m apart, so one spot has one unit.
 
 /// How near a spot a unit stands on it.
 const ON: i64 = 200;
@@ -819,35 +954,5 @@ fn a_member_stopped_placed_removed_or_told_to_stand_firm_moves_no_other() {
                 assert_eq!(at, was[id.index() as usize], "{id:?}");
             }
         }
-    }
-}
-
-// ------------------------------------------------ arriving beside early
-//
-// The settings of the tests of closing up with `beside_after` 20 and
-// `beside_early_reach` 4 m. The units sent to one point are in no group, so
-// nothing is closed up for them. No route comes from the game.
-
-#[test]
-fn units_sent_to_one_point_all_arrive_beside_early_with_no_new_route() {
-    // The size, and the tick in which the last unit says `Arrived`. Without
-    // the early test, with `ClosingUp`, it is 319, 614 and 927: measured once.
-    for (units, last) in [(10, 236), (25, 335), (60, 629)] {
-        let (scene, mut run) = point_scene(units, Settings::Early);
-        let mut events = Vec::new();
-        let (mut arrived, mut reports) = (0, 0);
-        while run.still < scene.quiet {
-            scene.tick(&mut run, &mut events);
-            for event in &events {
-                match event {
-                    Event::Arrived(_) => arrived = run.crowd.tick_count(),
-                    Event::Stalled(_) | Event::NeedsRoute(_) => reports += 1,
-                    _ => {}
-                }
-            }
-        }
-        assert_eq!(reports, 0, "{units} units");
-        assert_eq!(run.counts(), counted(units, 0, 0, 0, 0), "{units} units");
-        assert_eq!(arrived, last, "{units} units");
     }
 }

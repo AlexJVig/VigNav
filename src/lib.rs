@@ -290,13 +290,17 @@
 //!
 //! A crowd of bigger units, or a bigger group, can be set up for it.
 //! [`CrowdSettings::for_radius`] makes four distances fit a bigger unit.
-//! [`CrowdSettings::for_groups`] does that too, and turns on three settings that
-//! are off by default: [`wait_ticks`](CrowdSettings::wait_ticks) leaves the
-//! ticks that a unit waits behind units on their way out of its stall count,
-//! [`spot_swap_after`](CrowdSettings::spot_swap_after) lets a member that mates
-//! keep out of its spot swap spots with one of them, and
-//! [`beside_reach`](CrowdSettings::beside_reach) lets a unit that units at rest
-//! keep off its place arrive beside it.
+//! [`CrowdSettings::for_groups`] does that too, and turns on the rules for a big
+//! order, which are off by default: [`wait_ticks`](CrowdSettings::wait_ticks)
+//! leaves the ticks that a unit waits behind units on their way out of its
+//! stall count, [`spot_swap_after`](CrowdSettings::spot_swap_after) lets a
+//! member that mates keep out of its spot swap spots with one of them,
+//! [`beside_reach`](CrowdSettings::beside_reach) and
+//! [`beside_after`](CrowdSettings::beside_after) let a unit that units at rest
+//! keep off its place arrive beside it, [`retries`](CrowdSettings::retries) has
+//! the crowd plan for a unit before it reports, and
+//! [`close_up_every`](CrowdSettings::close_up_every) has a group that is done
+//! fill its block.
 //!
 //! The README carries the limits and the roadmap.
 
