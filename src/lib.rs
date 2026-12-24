@@ -116,8 +116,8 @@
 //! assert_eq!(settings.stall_ticks, 75);
 //! ```
 //!
-//! A [`Crowd`] moves many units at once, each along its own route, and has
-//! each steer round the others and be pushed off any it still overlaps. Two
+//! A [`Crowd`] moves many units at once, each along its own route, has each
+//! steer round the others, and pushes apart those that still overlap. Two
 //! units meet head on in ground just two units wide, and pass on the right:
 //!
 //! ```
@@ -156,6 +156,15 @@
 //! assert!(closest >= 990);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
+//!
+//! A unit at rest makes way for those that come at it, and a game says for
+//! which. [`Crowd::set_firm`] tells a unit to stand firm, as one that fires or
+//! builds does: while it is at rest it makes room for nobody.
+//! [`Crowd::set_side`] puts a unit on a side, and a unit at rest makes room
+//! for units of its own side only: one of another side that is on its way goes
+//! round it and does not push it. See [Standing
+//! firm](crate::crowd#standing-firm) and [Sides](crate::crowd#sides) in the
+//! crowd docs.
 //!
 //! Units sent to one place together are a group. The mesh gives each a spot
 //! round the goal ([`NavMesh::spots_round`]), [`assign`] shares the spots out
@@ -210,7 +219,8 @@
 //! // that is in place gives way, as a unit at rest does, to those that come
 //! // after it, so when the last one arrives some are off their spots, here
 //! // by up to 3.3 m. A unit at rest more than 300 mm from where it belongs
-//! // goes back once it is quiet, round the others, and says nothing; and a
+//! // goes back once it is quiet (unless it stands firm), round the others,
+//! // and says nothing; and a
 //! // member that cannot get to its spot, which a mate has closed in, swaps
 //! // with a mate next to it. By 200 ticks later (10 s) every spot has a
 //! // member within 200 mm of it, though not always the one it was given.

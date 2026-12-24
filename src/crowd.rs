@@ -49,14 +49,14 @@
 //!    reach by counting sort. Each unit on its way looks in the nine cells
 //!    round it for units within `reach` of it, sorted by distance and then id,
 //!    and keeps the nearest `max_neighbours`. A unit that is not on its way
-//!    looks too if one that is came within reach of it, and otherwise stands
-//!    still. Before it picks its nearest, it leaves out every unit of another
-//!    [side](#sides) but one that [stands firm](#standing-firm) and one that
-//!    has been at rest longer than it. (A unit that waits to go home counts
-//!    the ticks that no unit on its way has been near it, in the same grid.) A
-//!    unit on another level is not a neighbour, and a unit on its way on
-//!    another level is not traffic for a unit that waits to go home (see
-//!    [Levels](#levels)).
+//!    looks too if a unit on its way has it among those it keeps, and
+//!    otherwise stands still. Before it picks its nearest, it leaves out every
+//!    unit of another [side](#sides) but one that [stands
+//!    firm](#standing-firm) and one that has been at rest longer than it. (A
+//!    unit that waits to go home counts the ticks that no unit on its way has
+//!    been near it, in the same grid.) A unit on another level is not a
+//!    neighbour, and a unit on its way on another level is not traffic for a
+//!    unit that waits to go home (see [Levels](#levels)).
 //! 3. **Walls.** A unit's walls are fetched again if it has moved more than a
 //!    quarter of `wall_reach` since it last fetched them (a little more for
 //!    some units, by id, so that units that set out together do not all
@@ -69,33 +69,36 @@
 //!    what it wants and how far it has to go (a unit going home, to be
 //!    stopped on its home in a straight line), and then
 //!    [`choose`](crate::avoid::choose)s a velocity among its neighbours and
-//!    its nearest `max_walls` walls. A unit that is not on its way, with one
-//!    that is near it, wants to stand still and chooses in the same way, so
-//!    it gives way to a unit of its own [side](#sides) that is going to run
-//!    into it. It takes the same share of the avoidance as any other unit
-//!    does, by weight; units that are on their way choose first, and what they
-//!    chose does not depend on what the units at rest choose. A unit that
-//!    [stands firm](#standing-firm) chooses nothing: its velocity is zero, and
-//!    a unit that chooses takes the whole of the avoidance against it. So does
-//!    a unit on its way against a unit at rest of another side, and a unit at
-//!    rest against one of another side that it keeps in view. A unit that has
-//!    been held up for a while pays more for standing still
-//!    ([`Weights::restless`](crate::Weights)), so that two units that each
-//!    wait for the other do not wait for ever. If `wait_ticks` is above 0, a
-//!    unit on its way also decides, from the snapshot and the neighbours it
-//!    has just looked at, whether a unit ahead that is on its way holds it up
-//!    (see [Waiting](#waiting)). A unit on another level holds no unit up, as
-//!    it is no neighbour.
+//!    its nearest `max_walls` walls. A unit that is not on its way, and that a
+//!    unit on its way has among its neighbours, wants to stand still and
+//!    chooses in the same way, so it gives way to a unit of its own
+//!    [side](#sides) that is going to run into it. It takes the same share of
+//!    the avoidance as any other unit does, by weight; units that are on their
+//!    way choose first, and what they chose does not depend on what the units
+//!    at rest choose. A unit that [stands firm](#standing-firm) chooses
+//!    nothing: its velocity is zero, and a unit that chooses takes the whole
+//!    of the avoidance against it. So does a unit on its way against a unit at
+//!    rest of another side, and a unit at rest against one of another side
+//!    that it keeps in view. A unit that has been held up for a while pays
+//!    more for standing still ([`Weights::restless`](crate::Weights)), so that
+//!    two units that each wait for the other do not wait for ever. If
+//!    `wait_ticks` is above 0, a unit on its way also decides, from the
+//!    snapshot and the neighbours it has just looked at, whether a unit ahead
+//!    that is on its way holds it up (see [Waiting](#waiting)). A unit on
+//!    another level holds no unit up, as it is no neighbour.
 //! 5. **Step.** Each unit takes a [`Mover::step`] toward the velocity it
 //!    chose.
 //! 6. **Separation.** Every pair of units whose centres are now closer than
 //!    their radii together are pushed apart, along the line between their
 //!    centres, by `stiffness` thousandths of the overlap, shared in eighths
 //!    by weight as in avoidance: the lighter unit moves more. A unit that
-//!    [stands firm](#standing-firm) takes none of the push, a unit at rest
-//!    takes none of the push of a unit of [another side](#sides), and a member
-//!    of a group that has arrived takes none of the push of a mate that has
-//!    not (see [Groups](#groups)). Pushes are summed in whole micrometres and
+//!    [stands to](#sides) the other (it [stands firm](#standing-firm), or it
+//!    is at rest and the other is of another side) takes none of the push, and
+//!    the other all of it; of two that stand to each other, the one that has
+//!    been at rest longer takes none, and two that have been at rest as long
+//!    share it. Where none of that settles it, a member of a group that has
+//!    arrived takes none of the push of a mate that has not (see
+//!    [Groups](#groups)). Pushes are summed in whole micrometres and
 //!    each unit is moved once, by [`Mover::push`], so the order of the pairs
 //!    does not matter. Centres that coincide are pushed along x, the lower id
 //!    toward -x. On a mesh with heights, units on different levels are not
@@ -171,10 +174,12 @@
 //! members of the 5 groups that arrive whole were more than 100 mm off their
 //! spots (against 27 of 120 with separation alone), and 2.8 m is the furthest
 //! in the gap. Making members that are in place stand firm against those still
-//! walking jammed the gap (seven of eight arrive), and sending a member that
-//! was pushed off its spot back to it at once kept the groups from ever being
-//! done: a member that went back no longer counted as arrived, and its going
-//! back set the others moving. So members go back as any unit does, when it
+//! walking jammed the gap (seven of eight arrive), so the crowd does not do
+//! that by itself: whether a member [stands firm](#standing-firm) is the
+//! game's to say. Sending a member that was pushed off its spot back to it at
+//! once kept the groups from ever being done: a member that went back no longer
+//! counted as arrived, and its going back set the others moving. So members go
+//! back as any unit does, when it
 //! is quiet, and stay arrived while they do: see [Going
 //! home](#going-home).
 //!
@@ -230,13 +235,15 @@
 //!
 //! # Going home
 //!
-//! A unit at rest gives way to the units of its [side](#sides) that come its
-//! way, and stays where it gave way to unless it goes back. Each unit has a
+//! A unit at rest that does not [stand firm](#standing-firm) gives way to the
+//! units of its [side](#sides) that come its way, and stays where it gave way
+//! to unless it goes back. Each unit has a
 //! *home* ([`Crowd::home`]): where it was added or
 //! [`place`](Crowd::place)d, where the last route that it
 //! [`Arrived`](Status::Arrived) at ended (its goal, or its spot, for a member
-//! of a group), or the place that it gave up trying to get back to. A unit that is given a route, is [`stop`](Crowd::stop)ped, or
-//! reports [`Stalled`](Event::Stalled) or [`NeedsRoute`](Event::NeedsRoute)
+//! of a group), or the place that it gave up trying to get back to. A unit that
+//! is given a route, is [`stop`](Crowd::stop)ped, or reports
+//! [`Stalled`](Event::Stalled) or [`NeedsRoute`](Event::NeedsRoute)
 //! has none, until it next comes to rest in one of those ways. The home is the
 //! unit's and not its group's, so a unit goes on going back after its group
 //! has arrived and gone.
@@ -256,12 +263,13 @@
 //!
 //! Other units treat a unit that is going home as one that is on its way: they
 //! steer round it, and units at rest of its side give way to it, but for those
-//! that stand firm. A unit going home does not push the units at rest that are
-//! in their places (within `home_reach` of their own homes), which it goes
-//! round, and which count as standing; they gave way to the others and went
-//! back, and a unit that pushed them would send each of them on its way back
-//! in turn. It does not count as traffic for another unit that waits to go
-//! home, so that units that are going home do not keep each other waiting.
+//! that stand firm. A unit going home does not ask the units at rest that are
+//! in their places (within `home_reach` of their own homes) to give way: it
+//! goes round them, as they count as standing to it. They gave way to the
+//! others and went back, and a unit that moved them would send each of them
+//! on its way back in turn. It does not count as traffic for another unit
+//! that waits to go home, so that units that are going home do not keep each
+//! other waiting.
 //!
 //! **Swapping homes.** A spot of a group is a hole in a formation that
 //! the members that are in place can close round: a member that arrived,
@@ -342,10 +350,9 @@
 //! A unit that fires, builds or is rooted should stay where it is. A game tells
 //! it to stand firm with [`Crowd::set_firm`], and releases it with the same
 //! call; [`Crowd::is_firm`] reads what was set. The unit *stands firm* while it
-//! was told to and is at rest, which is while it is not on a route that is
-//! still [`Moving`](Status::Moving): it has arrived, been stopped or never been
-//! sent, or it has reported [`Stalled`](Event::Stalled) or
-//! [`NeedsRoute`](Event::NeedsRoute). Then:
+//! was told to and is not on a route that is still [`Moving`](Status::Moving):
+//! it has arrived, been stopped or never been sent, or it has reported
+//! [`Stalled`](Event::Stalled) or [`NeedsRoute`](Event::NeedsRoute). Then:
 //!
 //! - it makes room for nobody: it takes a velocity of zero (one that still has
 //!   speed brakes to a halt), and a unit that chooses takes the whole of the
@@ -355,7 +362,7 @@
 //!   none, and two that have been at rest as long share the push as other units
 //!   do. The same goes for a firm unit and a unit of another side at rest,
 //!   which [stand to](#sides) each other. A unit that the game puts somewhere
-//!   with [`Crowd::place`] has been at rest from then;
+//!   with [`Crowd::place`] counts as at rest from then only;
 //! - it does not walk home, and one that was walking home stops. It keeps its
 //!   home, and once it is released it goes there, if it is away, as any unit
 //!   does;
@@ -407,11 +414,12 @@
 //!
 //! Sides change nothing else. Units on their way avoid each other and push
 //! each other by weight whatever their sides, and units of one side are to
-//! each other as all units are: at rest they give way to each other and push
-//! by weight, unless one stands firm. Nor is a unit firm for being at rest:
-//! it gives way to its own side, and goes home when it is quiet, and on its
-//! way there it stands to nobody. With every unit on one side, whatever its
-//! number, a crowd does what it does with none set, bit for bit.
+//! each other as units are with no sides set: at rest they give way to each
+//! other and push by weight, unless one stands firm. Nor is a unit firm for
+//! being at rest: it gives way to its own side, and goes home when it is
+//! quiet, and on its way there it stands to nobody. With every unit on one
+//! side, whatever its number, a crowd does what it does with none set, bit for
+//! bit.
 //!
 //! What it does not do. [Standing firm](#standing-firm)'s limits hold for a
 //! unit at rest too, as the units of other sides see it: it is not a wall,
@@ -562,7 +570,7 @@ pub struct AgentSpec {
     /// its line and a light one steps aside. Equal weights share equally. A
     /// unit that stands firm (see [`Crowd::set_firm`]) takes none of it,
     /// whatever the weights, and nor does a unit at rest against one of
-    /// another side (see [`Crowd::set_side`]).
+    /// another side that is on its way (see [`Crowd::set_side`]).
     pub weight: u16,
 }
 
@@ -1052,8 +1060,8 @@ impl Agent {
             && self.follow.as_ref().map(Follow::status) == Some(Status::Arrived)
     }
 
-    /// Whether it stands firm: it was told to, and it is at rest, which is to
-    /// say not on a route that is still [`Moving`](Status::Moving).
+    /// Whether it stands firm: it was told to, and it is not on a route that
+    /// is still [`Moving`](Status::Moving).
     fn stands_firm(&self) -> bool {
         self.firm && !self.on_its_way()
     }
@@ -1550,14 +1558,14 @@ impl Crowd {
     /// firm](crate::crowd#standing-firm). Returns whether the unit is in the
     /// crowd.
     ///
-    /// A unit that stands firm, while it is at rest, makes room for nobody,
-    /// takes none of a push from another unit and does not walk home (of two
-    /// units that [stand to](crate::crowd#sides) each other, such as two firm
-    /// ones, the one longer at rest takes none). It is at rest while it is not
-    /// on a route that is still [`Moving`](Status::Moving): when it has
-    /// arrived, been [`stop`](Crowd::stop)ped or never been sent, and also
-    /// when it has reported [`Stalled`](Event::Stalled) or
-    /// [`NeedsRoute`](Event::NeedsRoute). Others go round it. It keeps its
+    /// The unit stands firm while it is not on a route that is still
+    /// [`Moving`](Status::Moving): when it has arrived, been
+    /// [`stop`](Crowd::stop)ped or never been sent, and also when it has
+    /// reported [`Stalled`](Event::Stalled) or
+    /// [`NeedsRoute`](Event::NeedsRoute). Then it makes room for nobody, takes
+    /// none of a push from another unit and does not walk home (of two units
+    /// that [stand to](crate::crowd#sides) each other, such as two firm ones,
+    /// the one longer at rest takes none). Others go round it. It keeps its
     /// [home](Crowd::home), and goes back to it, as any unit does, once it is
     /// released.
     ///
@@ -1730,7 +1738,8 @@ impl Crowd {
     /// (unless it [stands firm](crate::crowd#standing-firm)), so that when the
     /// group has arrived its members can be a few metres from
     /// their spots. A member's spot is its [home](Crowd::home) once it has
-    /// arrived, and a member that is more than `home_reach` from it goes back
+    /// arrived, and a member that is more than `home_reach` from it, and does
+    /// not stand firm, goes back
     /// when it is quiet, with its status still [`Arrived`](Status::Arrived)
     /// and no event, also after the group is dissolved; see [Going
     /// home](crate::crowd#going-home) in the module docs for what that gets
@@ -1798,8 +1807,8 @@ impl Crowd {
     /// So a member that has arrived holds its spot against a mate of any
     /// class that has not (see [`move_group`](Crowd::move_group)): a light
     /// member in its spot is not pushed off it by a heavier mate that is still
-    /// walking, where a unit of another group, or of none, pushes it by
-    /// weight. A member swaps homes only with a mate of its own layer, once the
+    /// walking, where a unit of its own side from another group, or from none,
+    /// pushes it by weight. A member swaps homes only with a mate of its own layer, once the
     /// group is gone, and swaps spots (see
     /// [`spot_swap_after`](CrowdSettings::spot_swap_after)) only with a mate of
     /// its own layer, while the group walks, because a home and a spot are
@@ -2073,9 +2082,9 @@ impl Crowd {
         self.ticks
     }
 
-    /// One tick: every unit chooses a velocity, moves, is pushed off any
-    /// other it overlaps, and has its route look at where it got to. See the
-    /// [module](self) for the order. `events` is cleared and then holds what
+    /// One tick: units choose their velocities and move, units that overlap
+    /// are pushed apart, and each route looks at where its unit got to. See
+    /// the [module](self) for the order and for who gives way to whom. `events` is cleared and then holds what
     /// happened, in ascending id order.
     ///
     /// `meshes[spec.layer]` is the ground each unit walks on, and must have
