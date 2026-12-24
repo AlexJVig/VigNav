@@ -237,6 +237,11 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
+//! Those spots are made from the mesh, which knows nothing of units. A game
+//! keeps them off units that stand with [`NavMesh::spots_round_where`], which
+//! takes a test of its own for each place, and [`Crowd::taken`], which tells
+//! whether one is taken.
+//!
 //! Where one surface passes over another, such as a deck over a road, a mesh
 //! can carry a height for each vertex
 //! ([`NavMesh::from_polygons_with_heights`]), and what goes by height tells the

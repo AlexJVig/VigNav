@@ -14,8 +14,10 @@
 //! mm apart round the goal, shared out by `assign`, and `move_group`, with a new
 //! route to its spot for a member that reports, up to 5 times. No setting but
 //! those of `CrowdSettings::for_radius`, so that `wait_ticks` and
-//! `spot_swap_after` are 0. Each of those runs is then carried on with no new
-//! route, to see that it comes to rest.
+//! `spot_swap_after` are 0. The group is also sent onto them with spots that
+//! keep off them, from `spots_round_where` with `Crowd::taken`, and no ground
+//! to be avoided. Each of those runs is then carried on with no new route, to
+//! see that it comes to rest.
 
 use super::firm::{Case, ORIGIN, Sort, Stand, World, sorts};
 use super::overlap::{Overlaps, Tally};
@@ -295,6 +297,9 @@ struct Sent {
     on_a_unit_arrived: usize,
     /// Spots inside the square under a unit that stands.
     in_a_square: usize,
+    /// Places of the lattice refused because `Crowd::taken` says that they
+    /// are.
+    refused: usize,
     arrived: usize,
     /// How many groups reported `GroupArrived`.
     groups_arrived: usize,
@@ -319,6 +324,7 @@ impl Sent {
         self.on_a_unit += other.on_a_unit;
         self.on_a_unit_arrived += other.on_a_unit_arrived;
         self.in_a_square += other.in_a_square;
+        self.refused += other.refused;
         self.arrived += other.arrived;
         self.groups_arrived += other.groups_arrived;
         self.moved = self.moved.max(other.moved);
@@ -346,6 +352,42 @@ fn deepest(a: &[Point], b: impl Fn(usize) -> Vec<Point>, together: i64) -> i64 {
     worst
 }
 
+/// How the spots of a group are chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Spots {
+    /// With `spots_round`, from the mesh alone.
+    OfTheMesh,
+    /// With `spots_round_where`, leaving out each place that `Crowd::taken`
+    /// says is taken for a unit of the group's radius and side.
+    OffTheStanding,
+}
+
+/// Where a group of units of radius `r` is sent.
+fn goal_of(r: Coord, to: To) -> Point {
+    let middle = p(100 * r, 80 * r);
+    match to {
+        To::Onto => middle,
+        To::Through => p(middle.x + 60 * r, middle.y),
+    }
+}
+
+/// The spots for the walkers of `world`, `r` in radius and not yet ticked,
+/// round `goal`: one for each, 2 r + 100 mm apart. And how many places were
+/// refused.
+fn spots_of(world: &World, r: Coord, goal: Point, spots: Spots) -> (Vec<Location>, usize) {
+    let (mesh, crowd) = (&world.mesh, &world.crowd);
+    let first = world.walkers[0].id;
+    let from = crowd.agent(first).unwrap().at;
+    let side = crowd.side(first).unwrap();
+    let mut refused = 0;
+    let found = mesh.spots_round_where(from, goal, world.walkers.len(), 2 * r + 100, |place| {
+        let taken = spots == Spots::OffTheStanding && crowd.taken(&[mesh], 0, place, r, side);
+        refused += usize::from(taken);
+        !taken
+    });
+    (found, refused)
+}
+
 /// Sends the walkers of a case of `firm` as one group to `to`, among the units
 /// that stand as `stand` says, and runs it for the case's time.
 fn send_group(sort: Sort, case: Case, stand: Stand, to: To) -> Sent {
@@ -354,6 +396,11 @@ fn send_group(sort: Sort, case: Case, stand: Stand, to: To) -> Sent {
 
 /// `send_group`, and also the world as it is when the case's time is up.
 fn send_group_in(sort: Sort, case: Case, stand: Stand, to: To) -> (Sent, World) {
+    send_group_with(sort, case, stand, to, Spots::OfTheMesh)
+}
+
+/// `send_group_in`, with the spots chosen as `how` says.
+fn send_group_with(sort: Sort, case: Case, stand: Stand, to: To, how: Spots) -> (Sent, World) {
     let r = sort.limits.radius;
     // The ground of the case: open, 200 r by 160 r, and where the case's routes
     // go round, with a square of half a side of 2.5 r to be avoided under each
@@ -361,14 +408,11 @@ fn send_group_in(sort: Sort, case: Case, stand: Stand, to: To) -> (Sent, World) 
     let mut world = World::new(sort, case, stand, ORIGIN);
     let members: Vec<AgentId> = world.walkers.iter().map(|walker| walker.id).collect();
     let posts = world.posts.clone();
+    let goal = goal_of(r, to);
+    let (spots, refused) = spots_of(&world, r, goal, how);
     let mesh = &world.mesh;
     let crowd = &mut world.crowd;
     let place = |crowd: &Crowd, id: AgentId| crowd.agent(id).unwrap().at.point;
-    let middle = p(100 * r, 80 * r);
-    let goal = match to {
-        To::Onto => middle,
-        To::Through => p(middle.x + 60 * r, middle.y),
-    };
 
     // As a game sends a group: one route from the first member, spots 2 r +
     // 100 mm apart round the goal, and `assign`. The route reaches as far as
@@ -381,7 +425,6 @@ fn send_group_in(sort: Sort, case: Case, stand: Stand, to: To) -> (Sent, World) 
     let centre = mesh.nearest_reachable(from, goal, 100_000).unwrap();
     let to_centre = mesh.find_path_between(from, centre).unwrap();
     assert_eq!(route.points, to_centre.points);
-    let spots = mesh.spots_round(from, goal, members.len(), 2 * r + 100);
     assert_eq!(spots.len(), members.len(), "a spot for each");
     let starts: Vec<Point> = members.iter().map(|&id| place(crowd, id)).collect();
     let there: Vec<Point> = spots.iter().map(|spot| spot.point).collect();
@@ -410,6 +453,7 @@ fn send_group_in(sort: Sort, case: Case, stand: Stand, to: To) -> (Sent, World) 
         members: members.len(),
         on_a_unit: on_a_unit.iter().filter(|&&on| on).count(),
         in_a_square,
+        refused,
         off_goal: dist(centre.point, goal),
         off_mesh: usize::from(matches!(short, Err(PathError::GoalOffMesh))),
         ..Sent::default()
@@ -486,11 +530,12 @@ const LAST: u32 = 500;
 /// units that changed place, in millimetres, in any of the last `LAST` of them,
 /// by the order in which they were added, those that stand first.
 ///
-/// The three tests of groups below run each of their 32 runs on so (the eight
-/// scenes, onto the units that stand and through them, on straight routes and
-/// on routes round the squares), and none has such a unit. With 0.10.0 a unit
-/// still changed place in 20 of the 32, 80 units in all; and in 1 of them, 7
-/// units, with no rule for a home that is covered (see
+/// The tests of groups below run on so each of 40 runs: the eight scenes,
+/// onto the units that stand and through them, on straight routes and on
+/// routes round the squares, and onto them once more with spots that keep off
+/// them. None has such a unit. With 0.10.0 a unit still changed place in 20 of
+/// the first 32, 80 units in all; and in 1 of them, 7 units, with no rule for
+/// a home that is covered (see
 /// `a_member_pushed_off_its_spot_by_units_of_another_side_comes_to_rest`).
 fn run_on(world: &mut World) -> Vec<usize> {
     let places =
@@ -577,6 +622,54 @@ fn a_group_sent_onto_units_that_stand_moves_none_and_gets_no_spot_that_one_holds
     assert!(sent.inside <= 1465, "{sent:?}");
     assert!(sent.deepest_mates <= 2599, "{sent:?}");
     assert!(sent.inside_mates <= 1994, "{sent:?}");
+}
+
+#[test]
+fn a_group_sent_onto_units_that_stand_with_spots_off_them_mostly_gets_in() {
+    let sent = in_every_scene(false, |sort, case| {
+        let how = Spots::OffTheStanding;
+        let (sent, mut world) = send_group_with(sort, case, SIDES, To::Onto, how);
+        let (of_its_own_side, _) = send_group_with(sort, case, Stand::Firm, To::Onto, how);
+        let name = sort.name(case);
+        // The spots, and so the run, are the same among firm units.
+        assert_eq!(sent, of_its_own_side, "{name}");
+        assert_eq!(sent.moved, 0, "{name}: a unit that stands moved");
+        assert_eq!(sent.on_a_unit, 0, "{name}: a spot is on a unit that stands");
+        assert_eq!(run_on(&mut world), [], "{name}: not at rest");
+        sent
+    });
+    let sent = total(&sent);
+    // Measured: no spot is on a unit that stands, where 86 of the 196 are
+    // without the test, and 172 places are refused. 153 of the 196 arrive (88
+    // without), and 2 of the 8 groups are done (none without).
+    assert_eq!((sent.on_a_unit, sent.members, sent.refused), (0, 196, 172));
+    assert!(sent.arrived >= 148, "{sent:?}");
+    assert!(sent.groups_arrived >= 2, "{sent:?}");
+    // A unit that stands is not a wall. These are what was measured.
+    assert!(sent.deepest <= 2363, "{sent:?}");
+    assert!(sent.inside <= 1, "{sent:?}");
+    assert!(sent.deepest_mates <= 2314, "{sent:?}");
+    assert!(sent.inside_mates <= 1, "{sent:?}");
+}
+
+#[test]
+fn a_group_sent_through_units_that_stand_keeps_its_spots_with_the_test() {
+    // Far past the units that stand no place is taken: the spots are those of
+    // `spots_round`, so these runs are those of
+    // `a_group_sent_through_units_that_stand_moves_none_of_them`.
+    in_every_scene(false, |sort, case| {
+        let r = sort.limits.radius;
+        let world = World::new(sort, case, SIDES, ORIGIN);
+        let goal = goal_of(r, To::Through);
+        let (with_the_test, refused) = spots_of(&world, r, goal, Spots::OffTheStanding);
+        let (without, _) = spots_of(&world, r, goal, Spots::OfTheMesh);
+        assert_eq!(
+            (refused, with_the_test),
+            (0, without),
+            "{}",
+            sort.name(case)
+        );
+    });
 }
 
 #[test]

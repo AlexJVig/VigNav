@@ -432,6 +432,8 @@ fn main() {
         report(&format!("{count} units, both"), both);
     }
 
+    spots_past_standing_units();
+
     // A thousand units on routes between random places they can reach, for
     // 600 ticks (30 s at 20 ticks a second). Routes are found beforehand. The
     // second line has the same units on the same routes, driving.
@@ -676,6 +678,59 @@ fn main() {
         Turning::Slowing,
         Told::Firm(40),
         &mut row_rng,
+    );
+}
+
+/// Finds the spots of 25 units round a goal in the middle of 400 units that
+/// stand, with `spots_round_where` and `Crowd::taken`, and prints how long it
+/// took and how many places were asked about. The units that stand are a block
+/// of 20 by 20 at rest, of another side, 1.5 m centre to centre, on open ground
+/// of its own, and the 25 wait 60 m west of the goal. It draws no random
+/// number.
+fn spots_past_standing_units() {
+    let side = 400_000;
+    let corners = [
+        Point::new(0, 0),
+        Point::new(side, 0),
+        Point::new(side, side),
+        Point::new(0, side),
+    ];
+    let mesh = NavMesh::from_polygons(&corners, &[[0, 1, 2, 3]]).unwrap();
+    let goal = Point::new(side / 2, side / 2);
+    let spec = AgentSpec {
+        layer: 0,
+        limits: Kinematics::per_second(500, 5000, 5000, 10_000, 6000, 20),
+        weight: 1,
+    };
+    let block = (0..400).map(|k| {
+        let (column, row) = (k % 20, k / 20);
+        let off = |n: i32| (2 * n - 19) * 750;
+        (Point::new(goal.x + off(column), goal.y + off(row)), 1)
+    });
+    let waiting = (0..25).map(|k| {
+        let (column, row) = (k % 5, k / 5);
+        let at = Point::new(goal.x - 60_000 + column * 1500, goal.y - 3000 + row * 1500);
+        (at, 2)
+    });
+    let mut crowd = Crowd::new(CrowdSettings::default());
+    for (at, of) in block.chain(waiting) {
+        let there = mesh.nearest(at, 0).expect("open ground");
+        let id = crowd.add(spec, there, Angle::ZERO);
+        crowd.set_side(id, of);
+    }
+    let from = mesh
+        .nearest(Point::new(goal.x - 60_000, goal.y), 0)
+        .expect("open ground");
+    let ((spots, asked), millis) = best_of(20, || {
+        let mut asked = 0;
+        let spots = mesh.spots_round_where(from, goal, 25, 1100, |place| {
+            asked += 1;
+            !crowd.taken(&[&mesh], 0, place, 500, 2)
+        });
+        (spots.len(), asked)
+    });
+    println!(
+        "25 units, spots past 400 units that stand: {millis:.2} ms; {spots} spots, {asked} places asked"
     );
 }
 

@@ -13,7 +13,10 @@
 //!   goal, on ground the group can reach and can see from the goal. Where one
 //!   surface passes over another, find the centre by its height with
 //!   [`NavMesh::nearest_reachable_at`] and take the spots round it with
-//!   [`NavMesh::spots_round_at`].
+//!   [`NavMesh::spots_round_at`]. The spots are made from the mesh alone; to
+//!   keep them off units that stand, use
+//!   [`NavMesh::spots_round_where`] or [`NavMesh::spots_round_at_where`] with
+//!   [`Crowd::taken`](crate::Crowd::taken).
 //! - [`assign`] says which unit takes which spot, so that the units walk the
 //!   least in all and no two walks cross. It is the Hungarian method (Kuhn,
 //!   "The Hungarian Method for the Assignment Problem", Naval Research
@@ -101,13 +104,40 @@ impl NavMesh {
         count: usize,
         spacing: Coord,
     ) -> Vec<Location> {
+        self.spots_round_where(from, goal, count, spacing, |_| true)
+    }
+
+    /// [`spots_round`](NavMesh::spots_round), keeping a place only if `keep`
+    /// takes it too. It gives a group spots that keep off units that stand,
+    /// with [`Crowd::taken`](crate::Crowd::taken), or off whatever else the
+    /// game knows of.
+    ///
+    /// The centre, the lattice, its order, the sight from the centre and the
+    /// limit of 32 lattice steps are those of `spots_round`. The centre stays
+    /// where it is whether or not `keep` takes it, so the centre, and a route
+    /// that ends at it, can be on a place that `keep` refuses; the first spot
+    /// is the centre only if `keep` takes it. `keep` is asked once for each
+    /// lattice place that passes the other tests, in lattice order, until
+    /// `count` places are kept, and not at all if there is no centre. Where it
+    /// refuses places the search goes further out, so the spots can lie further
+    /// from the goal, and there can be fewer than `count`, where [`assign`]
+    /// needs one for each unit. In a lockstep match `keep` must answer the same
+    /// on every machine.
+    pub fn spots_round_where(
+        &self,
+        from: Location,
+        goal: Point,
+        count: usize,
+        spacing: Coord,
+        keep: impl FnMut(Location) -> bool,
+    ) -> Vec<Location> {
         if count == 0 {
             return Vec::new();
         }
         let Some(centre) = self.nearest_reachable(from, goal, CENTRE_REACH) else {
             return Vec::new();
         };
-        self.spots_round_at(centre, count, spacing)
+        self.spots_round_at_where(centre, count, spacing, keep)
     }
 
     /// Spots round a `centre` that the caller has found: the part of
@@ -135,7 +165,28 @@ impl NavMesh {
     /// ground the group can reach. A centre that is on no ground, under a
     /// blocking obstacle or on a polygon the mesh does not have, gives no
     /// spots.
+    ///
+    /// To keep the spots off units that stand, use
+    /// [`spots_round_at_where`](NavMesh::spots_round_at_where).
     pub fn spots_round_at(&self, centre: Location, count: usize, spacing: Coord) -> Vec<Location> {
+        self.spots_round_at_where(centre, count, spacing, |_| true)
+    }
+
+    /// [`spots_round_at`](NavMesh::spots_round_at), keeping a place only if
+    /// `keep` takes it too: what [`spots_round_where`](NavMesh::spots_round_where)
+    /// is to [`spots_round`](NavMesh::spots_round). Use it with a centre that
+    /// the caller has found, and [`Crowd::taken`](crate::Crowd::taken) to keep
+    /// off units that stand. `keep` is asked once for each lattice place that
+    /// passes the other tests, in lattice order, until `count` places are kept,
+    /// the centre first; a centre that `keep` refuses stays the centre, and is
+    /// not a spot.
+    pub fn spots_round_at_where(
+        &self,
+        centre: Location,
+        count: usize,
+        spacing: Coord,
+        mut keep: impl FnMut(Location) -> bool,
+    ) -> Vec<Location> {
         let mut spots = Vec::new();
         if count == 0 || self.piece_in(centre.poly.index(), centre.point).is_none() {
             return spots;
@@ -182,7 +233,9 @@ impl NavMesh {
                 if x.abs() > limit || y.abs() > limit {
                     continue;
                 }
-                if let Some(spot) = self.line_of_sight(centre, Point::new(x as Coord, y as Coord)) {
+                if let Some(spot) = self.line_of_sight(centre, Point::new(x as Coord, y as Coord))
+                    && keep(spot)
+                {
                     spots.push(spot);
                     if spots.len() == count {
                         return spots;
@@ -874,6 +927,137 @@ mod tests {
                 start,
                 goal,
                 spot
+            ]
+        );
+    }
+
+    /// Where the spots of the tests of `keep` are centred: clear ground of
+    /// `field(1000, false)`, with room for 32 steps of 1.2 m each way.
+    const MIDDLE: Point = Point::new(50_000, 50_000);
+
+    /// The points of the spots round `MIDDLE`, 1.2 m apart.
+    fn points(spots: &[Location]) -> Vec<Point> {
+        spots.iter().map(|spot| spot.point).collect()
+    }
+
+    #[test]
+    fn a_keep_that_takes_every_place_gives_the_spots_of_spots_round() {
+        let mesh = field(1000, true);
+        let from = standing(&mesh, p(10_000, 10_000));
+        // In the open, and by the wall, which hides places from the centre.
+        for goal in [MIDDLE, p(84_000, 50_000)] {
+            for count in [1, 5, 40] {
+                let today = mesh.spots_round(from, goal, count, 1_200);
+                assert_eq!(today.len(), count);
+                assert_eq!(
+                    mesh.spots_round_where(from, goal, count, 1_200, |_| true),
+                    today
+                );
+                assert_eq!(
+                    mesh.spots_round_at_where(today[0], count, 1_200, |_| true),
+                    mesh.spots_round_at(today[0], count, 1_200)
+                );
+            }
+        }
+        // The first five in the order of the lattice: the centre, and south,
+        // west, east and north of it.
+        let five = mesh.spots_round_where(from, MIDDLE, 5, 1_200, |_| true);
+        assert_eq!(
+            points(&five),
+            [
+                MIDDLE,
+                p(50_000, 48_800),
+                p(48_800, 50_000),
+                p(51_200, 50_000),
+                p(50_000, 51_200)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_place_that_keep_refuses_is_left_out_and_the_rest_keep_their_order() {
+        // The centre and the place west of it are refused, so the centre of the
+        // lattice stays where it was: the four spots are the next four of the
+        // six places of `spots_round`.
+        let mesh = field(1000, false);
+        let from = standing(&mesh, p(10_000, 10_000));
+        let six = points(&mesh.spots_round(from, MIDDLE, 6, 1_200));
+        let refused = [MIDDLE, p(48_800, 50_000)];
+        let mut asked = Vec::new();
+        let spots = mesh.spots_round_where(from, MIDDLE, 4, 1_200, |place| {
+            asked.push(place.point);
+            !refused.contains(&place.point)
+        });
+        let kept: Vec<Point> = six
+            .iter()
+            .copied()
+            .filter(|point| !refused.contains(point))
+            .collect();
+        assert_eq!(points(&spots), kept);
+        // Each place was asked once, in that order, and none after the last
+        // that was needed.
+        assert_eq!(asked, six);
+    }
+
+    #[test]
+    fn keep_is_asked_once_of_each_place_in_sight_until_there_are_enough() {
+        // By the wall, with a keep that refuses all: it is asked of each place
+        // that `spots_round_at` would give, and of no other, in that order.
+        let mesh = field(1000, true);
+        let from = standing(&mesh, p(10_000, 10_000));
+        let goal = p(84_000, 50_000);
+        let mut asked = Vec::new();
+        let none = mesh.spots_round_where(from, goal, 3, 1_200, |place| {
+            asked.push(place);
+            false
+        });
+        assert!(none.is_empty());
+        let all = mesh.spots_round(from, goal, 10_000, 1_200);
+        assert_eq!(asked, all);
+        // Hidden places were not asked.
+        assert!(
+            all.iter().all(|spot| spot.point.x < 85_000
+                || spot.point.y < 40_000
+                || spot.point.y > 60_000)
+        );
+        // No spots are wanted, or there is no centre, or the centre is on no
+        // ground: it is not asked at all.
+        let never = |_| -> bool { panic!("keep was asked") };
+        assert!(
+            mesh.spots_round_where(from, goal, 0, 1_200, never)
+                .is_empty()
+        );
+        let off = Location {
+            poly: PolyId(0),
+            point: p(-5_000, 0),
+        };
+        assert!(
+            mesh.spots_round_where(off, goal, 3, 1_200, never)
+                .is_empty()
+        );
+        assert!(mesh.spots_round_at_where(off, 3, 1_200, never).is_empty());
+    }
+
+    #[test]
+    fn a_keep_that_refuses_most_places_gets_fewer_spots_than_were_asked_for() {
+        // Open ground with room for 32 steps each way: a disc of 3,209 places.
+        let mesh = field(1000, false);
+        let from = standing(&mesh, p(10_000, 10_000));
+        let all = mesh.spots_round_where(from, MIDDLE, 10_000, 1_200, |_| true);
+        assert_eq!(all.len(), 3_209);
+        // Kept only 32 steps out, north, south, east or west: four places, and
+        // the search stops there.
+        let far = 32 * 1_200;
+        let spots = mesh.spots_round_where(from, MIDDLE, 10, 1_200, |place| {
+            (place.point.x - MIDDLE.x).abs() == far || (place.point.y - MIDDLE.y).abs() == far
+        });
+        assert_eq!(
+            points(&spots),
+            [
+                p(50_000, 50_000 - far),
+                p(50_000 - far, 50_000),
+                p(50_000 + far, 50_000),
+                p(50_000, 50_000 + far)
             ]
         );
     }

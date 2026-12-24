@@ -147,7 +147,10 @@
 //! [`Crowd::move_group`] sends units to one place together: each follows the
 //! one route, and then walks to a spot of its own near the goal. The members
 //! go at the speed of the slowest of them, and they do not keep a shape on
-//! the way. See [`group`](crate::group) for choosing the spots.
+//! the way. See [`group`](crate::group) for choosing the spots. The mesh makes
+//! the spots and knows nothing of units: a game keeps them off units that
+//! stand with [`Crowd::taken`] and
+//! [`spots_round_where`](NavMesh::spots_round_where).
 //!
 //! A route is found on one mesh, and units of different classes walk on
 //! different meshes. A group of more than one class is sent with
@@ -1103,10 +1106,15 @@ impl Agent {
     }
 
     /// Whether it *stands to* `other`, which is to say will not make room for
-    /// it: it stands firm, or it is at rest, neither on its way nor going
-    /// home, and `other` is of another side.
+    /// it: see [`Agent::stands_to_side`].
     fn stands_to(&self, other: &Agent) -> bool {
-        self.stands_firm() || (!self.on_its_way() && !self.homing && self.side != other.side)
+        self.stands_to_side(other.side)
+    }
+
+    /// Whether it *stands to* a unit of `side`: it stands firm, or it is at
+    /// rest, neither on its way nor going home, and `side` is not its own.
+    fn stands_to_side(&self, side: u16) -> bool {
+        self.stands_firm() || (!self.on_its_way() && !self.homing && self.side != side)
     }
 
     /// What it can do now: its own limits, with a top speed no more than its
@@ -1692,6 +1700,99 @@ impl Crowd {
     /// that is not in the crowd.
     pub fn side(&self, id: AgentId) -> Option<u16> {
         self.slot(id).map(|slot| self.agents[slot].side)
+    }
+
+    /// Whether a place is taken: whether a unit that [stands
+    /// to](crate::crowd#sides) a unit of `side` would overlap a unit of
+    /// `radius` put at `place`, which is a place on `meshes[layer]`. A unit
+    /// stands to a unit of `side` if it [stands
+    /// firm](crate::crowd#standing-firm), or if it is at rest, neither on a
+    /// route that is still [`Moving`](Status::Moving) nor [going
+    /// home](crate::crowd#going-home), and of another side. It would overlap
+    /// the unit put there if its centre is strictly nearer to the place than
+    /// the two radii together, and it is not on [another
+    /// level](crate::crowd#levels) than the place, by `follow.level_gap`.
+    ///
+    /// A unit that waits to go home is at rest, and counts where it stands. A
+    /// unit that stands firm counts whatever its side, also a member of the
+    /// group that the game is about to send. `meshes` are those of
+    /// [`tick`](Crowd::tick). The call changes nothing and allocates nothing.
+    /// It looks at every unit of the crowd, so its cost goes up with their
+    /// number.
+    ///
+    /// With [`spots_round_where`](NavMesh::spots_round_where), or
+    /// [`spots_round_at_where`](NavMesh::spots_round_at_where), it gives a
+    /// group spots that keep off units that stand:
+    ///
+    /// ```
+    /// use vignav::geom::dist;
+    /// use vignav::{AgentSpec, Angle, Crowd, CrowdSettings, Kinematics, NavMesh, Point};
+    ///
+    /// // Open ground 30 m square, with a unit of side 1 at rest in the middle.
+    /// let corners = [
+    ///     Point::new(0, 0),
+    ///     Point::new(30_000, 0),
+    ///     Point::new(30_000, 30_000),
+    ///     Point::new(0, 30_000),
+    /// ];
+    /// let mesh = NavMesh::from_polygons(&corners, &[[0, 1, 2, 3]])?;
+    /// let limits = Kinematics::per_second(500, 5_000, 5_000, 10_000, 6_000, 20);
+    /// let unit = AgentSpec { layer: 0, limits, weight: 1 };
+    /// let mut crowd = Crowd::new(CrowdSettings::default());
+    /// let middle = Point::new(15_000, 15_000);
+    /// let there = mesh.nearest(middle, 0).ok_or("off the mesh")?;
+    /// let other = crowd.add(unit, there, Angle::ZERO);
+    /// crowd.set_side(other, 1);
+    ///
+    /// // Six spots round it for a group of side 0 that comes from the west.
+    /// let from = mesh.nearest(Point::new(2_000, 15_000), 0).ok_or("off the mesh")?;
+    /// let spots = mesh.spots_round_where(from, middle, 6, 1_200, |place| {
+    ///     !crowd.taken(&[&mesh], 0, place, limits.radius, 0)
+    /// });
+    /// assert_eq!(spots.len(), 6);
+    /// // None is under the unit, where the first spot would otherwise be.
+    /// assert!(spots.iter().all(|spot| dist(spot.point, middle) >= 1_000));
+    /// assert_eq!(mesh.spots_round(from, middle, 6, 1_200)[0].point, middle);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// If `layer`, or the layer of a unit that stands near enough to overlap,
+    /// is not in `meshes`.
+    pub fn taken(
+        &self,
+        meshes: &[&NavMesh],
+        layer: u16,
+        place: Location,
+        radius: Coord,
+        side: u16,
+    ) -> bool {
+        let mesh_of = |layer: u16| -> &NavMesh {
+            let Some(mesh) = meshes.get(usize::from(layer)) else {
+                panic!(
+                    "taken needs the mesh of layer {layer}, but was given {} meshes",
+                    meshes.len()
+                );
+            };
+            mesh
+        };
+        let level = height_of(mesh_of(layer), place);
+        let gap = self.settings.follow.level_gap;
+        self.agents.iter().any(|unit| {
+            let near = i64::from(radius) + i64::from(unit.spec.limits.radius);
+            if near <= 0 || !unit.stands_to_side(side) {
+                return false;
+            }
+            let apart = apart_from(unit.mover.exact(), place.point);
+            apart < (i128::from(near) * 1000).pow(2)
+                && !other_level(
+                    level,
+                    height_of(mesh_of(unit.spec.layer), unit.mover.at),
+                    gap,
+                    apart,
+                )
+        })
     }
 
     /// Puts a unit somewhere else: the game moved it by its own rules. See
@@ -4343,6 +4444,111 @@ mod tests {
         assert_eq!(bodies.collect::<Vec<_>>(), [7, 2]);
     }
 
+    // ------------------------------------------------------------ taken places
+
+    /// Whether a unit of `radius` put at `at` would overlap a unit of the
+    /// scene that stands to `side`. A unit of the scene is 500 mm in radius.
+    fn taken(scene: &Scene, at: Point, radius: Coord, side: u16) -> bool {
+        let place = scene.mesh.nearest(at, 0).unwrap();
+        scene.crowd.taken(&[&scene.mesh], 0, place, radius, side)
+    }
+
+    #[test]
+    fn a_place_is_taken_by_a_unit_that_stands_to_the_side_asked_for() {
+        let mut scene = Scene::new(0, CrowdSettings::default(), false);
+        let id = scene.units[0];
+        // At rest on side 0: for another side, and not for its own.
+        assert!(!taken(&scene, CENTRE, 500, 0));
+        assert!(taken(&scene, CENTRE, 500, 1));
+        // Told to stand firm: for every side.
+        assert!(scene.crowd.set_firm(id, true));
+        assert!(taken(&scene, CENTRE, 500, 0));
+        assert!(taken(&scene, CENTRE, 500, 1));
+        // Released and on side 7: the numbers mean nothing else.
+        assert!(scene.crowd.set_firm(id, false));
+        assert!(scene.crowd.set_side(id, 7));
+        assert!(taken(&scene, CENTRE, 500, 0));
+        assert!(!taken(&scene, CENTRE, 500, 7));
+    }
+
+    #[test]
+    fn a_unit_on_its_way_or_going_home_takes_no_place() {
+        let mut scene = Scene::new(0, CrowdSettings::default(), false);
+        let id = scene.units[0];
+        let pushed = p(CENTRE.x, CENTRE.y - 2200);
+        scene.push_out(0, 0);
+        scene.run(1);
+        // Waiting to go home it is at rest, and counts where it stands.
+        assert!(scene.crowd.agents[0].waiting);
+        assert!(taken(&scene, pushed, 500, 1));
+        assert!(!taken(&scene, CENTRE, 500, 1));
+        // Going home, it takes none.
+        scene.run(scene.crowd.settings.home_quiet);
+        assert!(scene.crowd.agents[0].homing);
+        assert!(!taken(&scene, scene.places()[0], 500, 1));
+        // Sent, it is on its way, and takes none, firm or not.
+        let from = scene.places()[0];
+        let goal = p(CENTRE.x + 3000, CENTRE.y);
+        let route = scene.mesh.find_path_toward(from, goal, 500).unwrap();
+        assert!(scene.crowd.set_route(id, Follow::new(route)));
+        assert!(!taken(&scene, from, 500, 1));
+        assert!(scene.crowd.set_firm(id, true));
+        assert!(!taken(&scene, from, 500, 0));
+        assert!(!taken(&scene, from, 500, 1));
+        // Arrived, it is at rest again.
+        scene.run(100);
+        assert_eq!(scene.crowd.agent(id).unwrap().status, Some(Status::Arrived));
+        assert!(scene.crowd.set_firm(id, false));
+        assert!(taken(&scene, goal, 500, 1));
+        assert!(!taken(&scene, goal, 500, 0));
+    }
+
+    #[test]
+    fn a_place_is_taken_only_strictly_nearer_than_the_two_radii() {
+        // The unit at the centre is 500 mm in radius and of side 0. What is
+        // asked is for side 1, of a place `x` mm east and `y` mm north of it.
+        let scene = Scene::new(0, CrowdSettings::default(), false);
+        for (x, y, radius, expected) in [
+            (1000, 0, 500, false),
+            (999, 0, 500, true),
+            (600, 800, 500, false),
+            (600, 799, 500, true),
+            // A smaller radius asked leaves less room round the unit.
+            (900, 0, 400, false),
+            (899, 0, 400, true),
+            (500, 0, 0, false),
+            (499, 0, 0, true),
+            // Two radii that add to nothing overlap nowhere.
+            (0, 0, -500, false),
+        ] {
+            let at = p(CENTRE.x + x, CENTRE.y + y);
+            assert_eq!(
+                taken(&scene, at, radius, 1),
+                expected,
+                "{x}, {y}, radius {radius}"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "taken needs the mesh of layer 1, but was given 1 meshes")]
+    fn taken_needs_the_mesh_of_the_layer_of_the_place() {
+        let scene = Scene::new(0, CrowdSettings::default(), false);
+        let place = scene.mesh.nearest(CENTRE, 0).unwrap();
+        scene.crowd.taken(&[&scene.mesh], 1, place, 500, 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "taken needs the mesh of layer 1, but was given 1 meshes")]
+    fn taken_needs_the_mesh_of_a_unit_that_is_near_enough_to_overlap() {
+        // The unit walks on layer 1. A place far from it needs no mesh of its
+        // layer, and a place on it does.
+        let scene = Scene::with_layers(0, CrowdSettings::default(), false, |_| 1);
+        let far = scene.mesh.nearest(p(CENTRE.x + 5000, CENTRE.y), 0).unwrap();
+        assert!(!scene.crowd.taken(&[&scene.mesh], 0, far, 500, 1));
+        taken(&scene, CENTRE, 500, 1);
+    }
+
     // ------------------------------------------------------------ covered homes
     //
     // A unit does not set out for a home that a unit which stands to it is on,
@@ -4974,6 +5180,33 @@ mod levels_tests {
             assert!(!crowd.agents[0].waiting && !crowd.agents[0].homing);
         }
         assert_eq!(crowd.agent(id).unwrap().at, on(3, 30_000, 10_000));
+    }
+
+    #[test]
+    fn a_unit_on_another_level_takes_no_place() {
+        // A unit at rest on the platform, asked about for another side, at its
+        // own place and on the plaza 6 m under it, at the same point of the
+        // plan.
+        let (top, under) = (on(5, 30_000, 10_000), on(3, 30_000, 10_000));
+        for (with_heights, level_gap, under_taken) in [
+            (true, 2_000, false),
+            // With a level gap of 6 m the two are one level, and a mesh with no
+            // heights has one level.
+            (true, 6_000, true),
+            (false, 2_000, true),
+        ] {
+            let mesh = platform(with_heights);
+            let mut settings = CrowdSettings::default();
+            settings.follow.level_gap = level_gap;
+            let mut crowd = Crowd::new(settings);
+            add(&mut crowd, top);
+            assert!(crowd.taken(&[&mesh], 0, top, 1000, 1));
+            assert_eq!(
+                crowd.taken(&[&mesh], 0, under, 1000, 1),
+                under_taken,
+                "heights: {with_heights}, gap {level_gap}"
+            );
+        }
     }
 
     /// The tick on which unit 0 of `crowd`, which is away from home, first
