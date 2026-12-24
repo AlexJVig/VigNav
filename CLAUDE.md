@@ -46,8 +46,9 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
   fingerprints (`RECORDED`, `RECORDED_GROUND`, `RECORDED_MOTION`,
   `RECORDED_STEERING`, `RECORDED_GROUPS`, `RECORDED_COSTS`,
   `RECORDED_COST_MOTION`, `RECORDED_TOWN`, `RECORDED_HEIGHTS`,
-  `RECORDED_TURNING`). Change one only when the change in behaviour is meant,
-  and say in the commit message which ones changed and why.
+  `RECORDED_TURNING`, `RECORDED_SIDES`). Change one only when the change in
+  behaviour is meant, and say in the commit message which ones changed and
+  why.
   They are checked on Linux and Windows only by CI, after a push; until then
   they are "not checked".
 - **Speed.** For a change that touches speed, run

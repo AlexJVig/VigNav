@@ -2499,3 +2499,1092 @@ fn moving_the_map_moves_every_driving_unit_by_as_much() {
 fn the_same_driving_units_built_twice_answer_the_same() {
     assert_eq!(turning_answers(p(0, 0)), turning_answers(p(0, 0)));
 }
+
+// --------------------------------------- units that stand firm, and sides
+
+/// What the answers of `sides_answers` must hold for their fingerprint to be
+/// worth recording, each count read from the public API. A unit *stands* here
+/// if it was told to stand firm, or is at rest and the units that walk at it
+/// are of another side. Ticks are counted once for each unit or pair of units
+/// that the thing happens to, and places are compared to the millimetre.
+#[derive(Default, PartialEq, Eq, Debug)]
+struct SidesCounts {
+    /// Ticks in which a walker touched or was inside a unit that stands: of
+    /// those told to stand firm, and of those of another side.
+    touched: [usize; 2],
+    /// The furthest that any unit that stands was from where it stood.
+    stood_moved: i64,
+    /// Of the walkers of weight 100 that are sent dead centre at a unit that
+    /// stands, which take none of the avoidance by weight and all of it
+    /// against such a unit: the ticks in which they were inside it, and those
+    /// that had arrived at the end.
+    heavy_inside: [usize; 2],
+    heavy_past: [usize; 2],
+    /// Walkers that had arrived at the end of the scenes of the hall.
+    got_through: usize,
+    /// New routes given in the mazes, and the units that arrived.
+    new_routes: usize,
+    maze_arrived: usize,
+    /// Ticks in which a firm unit that was off its home, with no walker near,
+    /// did not move; those in which it had the home it had before; and the
+    /// ticks from its release until it was home.
+    held_off_home: usize,
+    kept_home: usize,
+    home_after: u32,
+    /// Ticks in which a unit told to stand firm on its way home stood, and
+    /// in which a unit that was told to and then sent gave way.
+    stopped_on_the_way: usize,
+    sent_gave_way: usize,
+    /// Changes of spot in the pocket: with nobody told, of the unit that is
+    /// told in the other run; and in that run, of it and of the others.
+    swaps_untold: usize,
+    swaps_of_firm: usize,
+    swaps_of_others: usize,
+    /// Exchanges of homes in a group of nine with nobody told, and homes that
+    /// were taken from a unit of the first exchange that was told to stand
+    /// firm a tick before it.
+    homes_swapped_untold: usize,
+    homes_taken_from_firm: usize,
+    /// Ticks in which a unit going home and a walker were inside each other,
+    /// and ticks in which they went otherwise when the two were of two sides.
+    going_home_touched: usize,
+    going_home_differed: usize,
+    /// Ticks in which a unit at rest moved for a walker of its own side, and
+    /// for one of another.
+    made_way: usize,
+    made_way_for_other: usize,
+    /// Ticks in which a unit whose side was changed stood while the walker it
+    /// had made way for was within reach, and ticks in which it moved for a
+    /// walker of its new side.
+    changed_held: usize,
+    changed_made_way: usize,
+    /// Pairs that overlapped in which only the unit that was put there, or
+    /// came to rest later, moved; the furthest that the other moved; and pairs
+    /// at rest as long that both moved.
+    only_the_newcomer: [usize; 2],
+    resident_moved: i64,
+    both_moved: usize,
+    /// Ticks in which a unit that made room moved within reach of a unit of
+    /// another side that will not move for it, and the most they overlapped;
+    /// the most with one at rest as long; and how far one that came to rest
+    /// later moved to get out of its way.
+    clear_ticks: usize,
+    clear_depth: i64,
+    as_long_depth: i64,
+    later_moved: i64,
+    /// Ticks in which a unit ringed by six of other sides that it leaves out
+    /// moved for a walker of its own side, and how far it moved with six that
+    /// it keeps in view.
+    ringed_made_way: usize,
+    ringed_kept_moved: i64,
+    /// Ticks in which two columns on their way were compared with and without
+    /// sides, unit-pairs of the two that touched in them, and ticks that
+    /// differed.
+    on_the_way: usize,
+    on_the_way_touched: usize,
+    on_the_way_differed: usize,
+}
+
+/// A hall 40 cells by 20, with walls four cells thick that reach in from the
+/// north and the south and leave a door of ten cells between them.
+const HALL: [&str; 20] = [
+    "########################################",
+    "#..................####................#",
+    "#..................####................#",
+    "#..................####................#",
+    "#..................####................#",
+    "#......................................#",
+    "#......................................#",
+    "#......................................#",
+    "#......................................#",
+    "#......................................#",
+    "#......................................#",
+    "#......................................#",
+    "#......................................#",
+    "#......................................#",
+    "#......................................#",
+    "#..................####................#",
+    "#..................####................#",
+    "#..................####................#",
+    "#..................####................#",
+    "########################################",
+];
+
+/// A room 40 cells by 20 with four blocks two cells by three, clear along the
+/// middle, where the units of the scenes of one at rest are.
+const ROOM: [&str; 20] = [
+    "########################################",
+    "#......................................#",
+    "#......................................#",
+    "#......##......................##......#",
+    "#......##......................##......#",
+    "#......##......................##......#",
+    "#......................................#",
+    "#......................................#",
+    "#......................................#",
+    "#......................................#",
+    "#......................................#",
+    "#......................................#",
+    "#......................................#",
+    "#......................................#",
+    "#......##......................##......#",
+    "#......##......................##......#",
+    "#......##......................##......#",
+    "#......................................#",
+    "#......................................#",
+    "########################################",
+];
+
+/// The ground of a map drawn as text, in cells of `cell` millimetres with its
+/// corner at `origin`, shrunk by `radius`: walls are whole cells thick.
+fn drawn_ground(rows: &[&str], origin: Point, cell: Coord, radius: Coord) -> NavMesh {
+    let map = Map::drawn(rows);
+    let mut terrain = Terrain::new(origin, cell, map.width, map.height).unwrap();
+    for k in (0..map.blocked.len()).filter(|&k| map.blocked[k]) {
+        terrain.set_blocked(k % map.width, k / map.width, true);
+    }
+    terrain.generate(&Layer::new(radius, radius / 4)).unwrap()
+}
+
+/// How far two units of radius `a` and `b` are inside each other.
+fn inside(at: Point, there: Point, a: Coord, b: Coord) -> i64 {
+    (i64::from(a) + i64::from(b) - dist(at, there)).max(0)
+}
+
+/// A crowd on drawn ground, run a tick at a time into the answers.
+struct Stage<'a> {
+    mesh: &'a NavMesh,
+    crowd: Crowd,
+    /// For each unit that was sent: it, where to, and the new routes it may
+    /// still be given.
+    orders: Vec<(AgentId, Location, u32)>,
+    events: Vec<Event>,
+    ticks: u32,
+    new_routes: usize,
+}
+
+impl<'a> Stage<'a> {
+    fn new(mesh: &'a NavMesh, settings: CrowdSettings) -> Self {
+        Self {
+            mesh,
+            crowd: Crowd::new(settings),
+            orders: Vec::new(),
+            events: Vec::new(),
+            ticks: 0,
+            new_routes: 0,
+        }
+    }
+
+    fn add(&mut self, limits: Kinematics, weight: u16, at: Point, side: u16) -> AgentId {
+        let spec = AgentSpec {
+            layer: 0,
+            limits,
+            weight,
+        };
+        let at = standing(self.mesh, at);
+        let id = self.crowd.add(spec, at, Angle::ZERO);
+        assert!(self.crowd.set_side(id, side));
+        id
+    }
+
+    fn at(&self, id: AgentId) -> Point {
+        self.crowd.agent(id).unwrap().at.point
+    }
+
+    fn status(&self, id: AgentId) -> Option<Status> {
+        self.crowd.agent(id).unwrap().status
+    }
+
+    /// Sends a unit from where it is, to be given up to `tries` new routes
+    /// when it reports `Stalled` or `NeedsRoute`.
+    fn send(&mut self, id: AgentId, goal: Point, tries: u32) {
+        let goal = standing(self.mesh, goal);
+        self.orders.retain(|order| order.0 != id);
+        self.orders.push((id, goal, tries));
+        assert!(self.route(id, goal));
+    }
+
+    /// Plans from the unit's own place, checks the route and gives it.
+    fn route(&mut self, id: AgentId, goal: Location) -> bool {
+        let from = self.crowd.agent(id).unwrap().at;
+        let Some(path) = self.mesh.find_path_between(from, goal) else {
+            return false;
+        };
+        check_path(self.mesh, &path, from.point, goal.point);
+        self.crowd.set_route(id, Follow::new(path))
+    }
+
+    /// One tick: the events go into the answers with their tick, and at every
+    /// tenth tick the place and status of every unit. A unit that reports is
+    /// sent again.
+    fn step(&mut self, answers: &mut Answers) {
+        let mut events = std::mem::take(&mut self.events);
+        self.crowd.tick(&[self.mesh], &mut events);
+        self.ticks += 1;
+        for &event in &events {
+            let (kind, id) = match event {
+                Event::Corner { agent, .. } => (0, agent.index()),
+                Event::Arrived(id) => (1, id.index()),
+                Event::Stalled(id) => (2, id.index()),
+                Event::NeedsRoute(id) => (3, id.index()),
+                Event::GroupArrived(group) => (4, group.index()),
+            };
+            answers
+                .plain
+                .extend([i64::from(self.ticks), kind, id as i64]);
+            if let Event::Stalled(id) | Event::NeedsRoute(id) = event {
+                let order = self.orders.iter_mut().find(|order| order.0 == id);
+                if let Some(order) = order.filter(|order| order.2 > 0) {
+                    order.2 -= 1;
+                    let goal = order.1;
+                    self.new_routes += usize::from(self.route(id, goal));
+                }
+            }
+        }
+        self.events = events;
+        if self.ticks.is_multiple_of(10) {
+            self.record(answers);
+        }
+    }
+
+    fn record(&self, answers: &mut Answers) {
+        for (_, view) in self.crowd.agents() {
+            answers.location(view.at);
+            answers
+                .plain
+                .push(view.status.map_or(-1, |status| status as i64));
+        }
+    }
+}
+
+/// The three kinds of `turning_kinds` in the hall, in cells of their radius,
+/// among units that stand (told to stand firm in one run and on another side
+/// than the walkers in the other): two are passed, one dead centre by a walker
+/// of weight 100 and one a radius off; two have walkers sent to where they
+/// stand, one to its place and one a diameter east of it; and two stand in the
+/// door, which six walkers go through.
+fn past_units_that_stand(origin: Point, answers: &mut Answers, counts: &mut SidesCounts) {
+    for (_, limits) in turning_kinds() {
+        let r = limits.radius;
+        let mesh = drawn_ground(&HALL, origin, r, r);
+        let at = |x: i32, y: i32| p(origin.x + x * r, origin.y + y * r);
+        for by_side in [false, true] {
+            // Where each unit that stands is, and where each walker starts,
+            // where it is sent and what it weighs.
+            type Scene = (Vec<(i32, i32)>, Vec<((i32, i32), (i32, i32), u16)>);
+            let scenes: [Scene; 2] = [
+                (
+                    vec![(10, 10), (30, 10), (10, 16), (30, 4)],
+                    vec![
+                        ((3, 10), (17, 10), 100),
+                        ((24, 11), (37, 11), 1),
+                        ((3, 16), (10, 16), 1),
+                        ((37, 4), (32, 4), 1),
+                    ],
+                ),
+                (
+                    vec![(21, 8), (21, 11)],
+                    [5, 8]
+                        .iter()
+                        .flat_map(|&x| [7, 10, 13].map(|y| ((x, y), (x + 28, y), 1)))
+                        .collect(),
+                ),
+            ];
+            for (posts, walkers) in scenes {
+                let mut stage = Stage::new(&mesh, CrowdSettings::for_radius(r));
+                let posts: Vec<(AgentId, Point)> = posts
+                    .iter()
+                    .map(|&(x, y)| {
+                        let id = stage.add(limits, 1, at(x, y), u16::from(by_side));
+                        assert!(stage.crowd.set_firm(id, !by_side));
+                        (id, stage.at(id))
+                    })
+                    .collect();
+                let walkers: Vec<(AgentId, u16)> = walkers
+                    .iter()
+                    .map(|&((x, y), (to_x, to_y), weight)| {
+                        let id = stage.add(limits, weight, at(x, y), 0);
+                        stage.send(id, at(to_x, to_y), 2);
+                        (id, weight)
+                    })
+                    .collect();
+                for _ in 0..400 {
+                    stage.step(answers);
+                    for &(unit, post) in &posts {
+                        let here = stage.at(unit);
+                        counts.stood_moved = counts.stood_moved.max(dist(here, post));
+                        for &(walker, weight) in &walkers {
+                            let there = stage.at(walker);
+                            let k = usize::from(by_side);
+                            // Touching is to within 2 mm of rounding.
+                            counts.touched[k] +=
+                                usize::from(dist(here, there) <= 2 * i64::from(r) + 2);
+                            let into = inside(here, there, r, r);
+                            // The heavy walker is sent at the first unit.
+                            counts.heavy_inside[k] +=
+                                usize::from(weight > 1 && unit == posts[0].0 && into > 0);
+                        }
+                    }
+                }
+                stage.record(answers);
+                for &(id, weight) in &walkers {
+                    let arrived = stage.status(id) == Some(Status::Arrived);
+                    counts.got_through += usize::from(arrived);
+                    counts.heavy_past[usize::from(by_side)] += usize::from(arrived && weight > 1);
+                }
+            }
+        }
+    }
+}
+
+/// Units 1 m across on two sides in a maze of 22 m by 14 m made from `seed`:
+/// 24 are sent from one cell to another, and up to three times again when they
+/// report, and 8 stand, one of each side of those told to stand firm.
+fn cross_a_maze(seed: u64, origin: Point, answers: &mut Answers, counts: &mut SidesCounts) {
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let map = Map::random(&mut rng, 22, 14, 12).moved_to(origin);
+    let mesh = map.terrain().generate(&Layer::new(500, 250)).unwrap();
+    let mut spots: Vec<Point> = (0..map.blocked.len())
+        .filter(|&cell| !map.blocked[cell])
+        .map(|cell| map.centre(cell))
+        .filter(|&centre| mesh.nearest(centre, 0).is_some_and(|at| at.point == centre))
+        .collect();
+    let mut stage = Stage::new(&mesh, CrowdSettings::default());
+    let mut goals = spots.clone();
+    let mut take = |spots: &mut Vec<Point>| spots.swap_remove(rng.below(spots.len()));
+    let mut firm = Vec::new();
+    for k in 0..32_u16 {
+        let start = take(&mut spots);
+        let id = stage.add(typical_limits(), 1, start, 1 + k % 2);
+        if k < 2 {
+            assert!(stage.crowd.set_firm(id, true));
+            firm.push((id, start));
+        }
+        if k >= 8 {
+            let goal = take(&mut goals);
+            let from = stage.crowd.agent(id).unwrap().at;
+            let to = standing(&mesh, goal);
+            // A cell that the maze shuts off is not sent to.
+            if mesh.find_path_between(from, to).is_some() {
+                stage.send(id, goal, 3);
+            } else {
+                answers.plain.push(-1);
+            }
+        }
+    }
+    for _ in 0..600 {
+        stage.step(answers);
+        for &(unit, post) in &firm {
+            counts.stood_moved = counts.stood_moved.max(dist(stage.at(unit), post));
+        }
+    }
+    stage.record(answers);
+    counts.new_routes += stage.new_routes;
+    counts.maze_arrived += stage
+        .crowd
+        .agents()
+        .filter(|(_, view)| view.status == Some(Status::Arrived))
+        .count();
+}
+
+/// A firm unit off its place, that has made way for a walker: told to stand
+/// there, then released, told again on its way home, and released to go home.
+fn hold_and_release(origin: Point, answers: &mut Answers, counts: &mut SidesCounts) {
+    let mesh = drawn_ground(&ROOM, origin, M, 500);
+    let at = |x: Coord, y: Coord| p(origin.x + x, origin.y + y);
+    let home = at(20 * M, 10 * M);
+    let mut stage = Stage::new(&mesh, CrowdSettings::default());
+    let unit = stage.add(typical_limits(), 1, home, 0);
+    let walker = stage.add(typical_limits(), 1, at(6 * M, 10 * M), 0);
+    stage.send(walker, at(36 * M, 10 * M), 0);
+    // Until it has made way, and stands off its place.
+    for tick in 0.. {
+        assert!(tick < 300, "the unit does not stand off its place");
+        stage.step(answers);
+        let view = stage.crowd.agent(unit).unwrap();
+        if view.speed == 0 && dist(view.at.point, home) > 600 {
+            break;
+        }
+    }
+    assert!(stage.crowd.set_firm(unit, true));
+    let held = stage.at(unit);
+    for _ in 0..300 {
+        stage.step(answers);
+        counts.stood_moved = counts.stood_moved.max(dist(stage.at(unit), held));
+        let quiet = stage.status(walker) != Some(Status::Moving)
+            || dist(stage.at(walker), stage.at(unit)) > 4_000;
+        counts.held_off_home += usize::from(quiet && stage.at(unit) == held);
+        counts.kept_home += usize::from(stage.crowd.home(unit) == Some(home));
+    }
+    // Released, it sets off for home, and part way it is told to stand again.
+    assert!(stage.crowd.set_firm(unit, false));
+    for _ in 0..300 {
+        stage.step(answers);
+        if dist(stage.at(unit), home) < dist(held, home) - 200 {
+            break;
+        }
+    }
+    assert!(stage.crowd.set_firm(unit, true));
+    for tick in 0..100 {
+        let before = stage.at(unit);
+        stage.step(answers);
+        // After it has braked.
+        counts.stopped_on_the_way +=
+            usize::from(tick >= 20 && stage.at(unit) == before && dist(stage.at(unit), home) > 300);
+    }
+    assert!(stage.crowd.set_firm(unit, false));
+    counts.home_after = u32::MAX;
+    for tick in 1..=300 {
+        stage.step(answers);
+        if dist(stage.at(unit), home) <= 100 {
+            counts.home_after = tick;
+            break;
+        }
+    }
+    stage.record(answers);
+}
+
+/// A unit told to stand firm and sent, against a walker nearly head on: it
+/// goes as any unit does, and stands firm where it arrives, against the walker
+/// sent back through it.
+fn sent_and_stands_again(origin: Point, answers: &mut Answers, counts: &mut SidesCounts) {
+    let mesh = drawn_ground(&ROOM, origin, M, 500);
+    let at = |x: Coord, y: Coord| p(origin.x + x, origin.y + y);
+    let mut stage = Stage::new(&mesh, CrowdSettings::default());
+    let unit = stage.add(typical_limits(), 1, at(10 * M, 10 * M), 0);
+    let other = stage.add(typical_limits(), 1, at(30 * M, 10 * M + 400), 0);
+    assert!(stage.crowd.set_firm(unit, true));
+    stage.send(unit, at(30 * M, 10 * M), 0);
+    stage.send(other, at(10 * M, 10 * M + 400), 0);
+    for _ in 0..200 {
+        stage.step(answers);
+        counts.sent_gave_way += usize::from(
+            stage.status(unit) == Some(Status::Moving) && stage.at(unit).y != origin.y + 10 * M,
+        );
+    }
+    assert_eq!(stage.status(unit), Some(Status::Arrived));
+    let post = stage.at(unit);
+    stage.send(other, p(origin.x + 38 * M, post.y), 0);
+    for _ in 0..200 {
+        stage.step(answers);
+        counts.stood_moved = counts.stood_moved.max(dist(stage.at(unit), post));
+    }
+    stage.record(answers);
+}
+
+/// The nine units of the pocket of `firm`: eight stand on the spots of a
+/// lattice and the ninth, 6 m below, has the middle for its spot, which the
+/// others close in, so that it swaps spots with a mate. Returns every change of
+/// spot, as the unit that changed, and the furthest that a unit told to stand
+/// firm was from where it was.
+fn pocket_of_spots(origin: Point, firm: &[usize], answers: &mut Answers) -> (Vec<usize>, i64) {
+    let mesh = drawn_ground(&ROOM, origin, M, 500);
+    let heart = p(origin.x + 20 * M, origin.y + 10 * M);
+    let mut settings = CrowdSettings {
+        spot_swap_after: 20,
+        ..CrowdSettings::default()
+    };
+    settings.follow.corner_reach = 3500;
+    let mut stage = Stage::new(&mesh, settings);
+    let spots: Vec<Point> = [(0, 0), (-1, -1), (0, -1), (1, -1), (-1, 0)]
+        .into_iter()
+        .chain([(1, 0), (-1, 1), (0, 1), (1, 1)])
+        .map(|(x, y)| p(heart.x + 1100 * x, heart.y + 1100 * y))
+        .collect();
+    let mut starts = spots.clone();
+    starts[0] = p(heart.x, heart.y - 6 * M);
+    let ids: Vec<AgentId> = starts
+        .iter()
+        .map(|&at| stage.add(typical_limits(), 1, at, 0))
+        .collect();
+    let route = mesh.find_path_toward(starts[0], heart, 500).unwrap();
+    check_path(&mesh, &route, starts[0], heart);
+    let places: Vec<Location> = spots.iter().map(|&spot| standing(&mesh, spot)).collect();
+    stage
+        .crowd
+        .move_group(&[&mesh], &ids, route, &places)
+        .unwrap();
+    for &k in firm {
+        assert!(stage.crowd.set_firm(ids[k], true));
+    }
+    let (mut changed, mut moved) = (Vec::new(), 0);
+    for _ in 0..300 {
+        let held: Vec<Option<Location>> = ids.iter().map(|&id| stage.crowd.spot(id)).collect();
+        stage.step(answers);
+        for (k, &id) in ids.iter().enumerate() {
+            let now = stage.crowd.spot(id);
+            if let Some(spot) = now.filter(|_| now != held[k]) {
+                changed.push(k);
+                answers.location(spot);
+            }
+        }
+        for &k in firm {
+            moved = moved.max(dist(stage.at(ids[k]), starts[k]));
+        }
+    }
+    stage.record(answers);
+    (changed, moved)
+}
+
+/// Nine units sent across the room as one group. After they have all arrived,
+/// some of them, pushed off their spots and walled in, swap homes. With `told`,
+/// that unit is told to stand firm from that tick. Returns every exchange of
+/// homes, as the tick and the two units, and the changes of home of the unit
+/// that was told, from when it was told.
+fn swaps_of_homes(
+    origin: Point,
+    told: Option<(usize, u32)>,
+    answers: &mut Answers,
+) -> (Vec<(u32, usize, usize)>, usize) {
+    let mesh = drawn_ground(&ROOM, origin, M, 500);
+    let mut rng = Rng(14_u64.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let mut stage = Stage::new(&mesh, CrowdSettings::default());
+    let ids: Vec<AgentId> = (0..9)
+        .map(|_| {
+            let x = origin.x + 2 * M + rng.below(4000) as Coord;
+            let y = origin.y + 7 * M + rng.below(6000) as Coord;
+            stage.add(typical_limits(), 1, p(x, y), 0)
+        })
+        .collect();
+    let goal = p(
+        origin.x + 13 * M + rng.below(3000) as Coord,
+        origin.y + 10 * M,
+    );
+    let from = stage.crowd.agent(ids[0]).unwrap().at;
+    let route = mesh.find_path_toward(from.point, goal, 500).unwrap();
+    check_path(&mesh, &route, from.point, goal);
+    let spots = mesh.spots_round(from, goal, ids.len(), 1100);
+    let here: Vec<Point> = ids.iter().map(|&id| stage.at(id)).collect();
+    let there: Vec<Point> = spots.iter().map(|spot| spot.point).collect();
+    let mine: Vec<Location> = assign(&here, &there).iter().map(|&k| spots[k]).collect();
+    stage
+        .crowd
+        .move_group(&[&mesh], &ids, route, &mine)
+        .unwrap();
+    let (mut exchanges, mut taken) = (Vec::new(), 0);
+    for tick in 0..300 {
+        if let Some((unit, _)) = told.filter(|&(_, from_tick)| from_tick == tick) {
+            assert!(stage.crowd.set_firm(ids[unit], true));
+        }
+        let homes: Vec<Option<Point>> = ids.iter().map(|&id| stage.crowd.home(id)).collect();
+        stage.step(answers);
+        let now: Vec<Option<Point>> = ids.iter().map(|&id| stage.crowd.home(id)).collect();
+        for i in 0..ids.len() {
+            for j in i + 1..ids.len() {
+                if homes[i] != homes[j] && now[i] == homes[j] && now[j] == homes[i] {
+                    exchanges.push((tick, i, j));
+                }
+            }
+        }
+        if let Some((unit, _)) = told.filter(|&(_, from_tick)| from_tick <= tick) {
+            taken += usize::from(now[unit] != homes[unit]);
+        }
+    }
+    stage.record(answers);
+    (exchanges, taken)
+}
+
+/// A unit of side 1 that has made way, on its way home, and a walker that is
+/// put into it and sent on: of side 1, and then of side 2. Both are on their
+/// way, so the two runs are one.
+fn meeting_on_the_way_home(origin: Point, answers: &mut Answers, counts: &mut SidesCounts) {
+    let mesh = drawn_ground(&ROOM, origin, M, 500);
+    let at = |x: Coord, y: Coord| p(origin.x + x, origin.y + y);
+    let home = at(20 * M, 10 * M);
+    let run = |side: u16, answers: &mut Answers| {
+        let mut stage = Stage::new(&mesh, CrowdSettings::default());
+        let unit = stage.add(typical_limits(), 1, home, 1);
+        let first = stage.add(typical_limits(), 1, at(6 * M, 10 * M), 1);
+        stage.send(first, at(36 * M, 10 * M), 0);
+        // Until it has made way and stands, and then sets off for home.
+        for stood in [true, false] {
+            let held = stage.at(unit);
+            for tick in 0.. {
+                assert!(tick < 300, "the unit does not make way and go home");
+                stage.step(answers);
+                let view = stage.crowd.agent(unit).unwrap();
+                if stood && view.speed == 0 && dist(view.at.point, home) > 600 {
+                    break;
+                }
+                if !stood && view.at.point != held {
+                    break;
+                }
+            }
+        }
+        let here = stage.at(unit);
+        let second = stage.add(typical_limits(), 1, p(here.x - 600, here.y), side);
+        stage.send(second, p(origin.x + 30 * M, here.y), 0);
+        let places: Vec<(Point, Point)> = (0..40)
+            .map(|_| {
+                stage.step(answers);
+                (stage.at(unit), stage.at(second))
+            })
+            .collect();
+        stage.record(answers);
+        places
+    };
+    let same = run(1, &mut Answers::default());
+    let other = run(2, answers);
+    counts.going_home_touched += other
+        .iter()
+        .filter(|&&(a, b)| dist(a, b) < 1_000 && dist(a, home) > 100)
+        .count();
+    counts.going_home_differed += same.iter().zip(&other).filter(|(a, b)| a != b).count();
+}
+
+/// Six places round a unit, 1400 to 1600 mm from it.
+const RING: [(Coord, Coord); 6] = [
+    (800, 1386),
+    (-800, 1386),
+    (0, 1600),
+    (800, -1386),
+    (-800, -1386),
+    (0, -1600),
+];
+
+/// What `passed_at_rest` saw.
+struct AtRest {
+    /// Ticks in which the unit at rest moved.
+    moved_ticks: usize,
+    /// The furthest it was from its place, and where it then was.
+    furthest: i64,
+    aside: Point,
+    /// The furthest the third was from where it was added.
+    third_moved: i64,
+    /// Ticks in which the unit moved while the third was within reach, and the
+    /// most the two were inside each other.
+    near_ticks: usize,
+    depth: i64,
+}
+
+/// Who is round a unit at rest, and how long.
+struct Company {
+    /// The side of the unit and of the walker that is sent at it.
+    sides: (u16, u16),
+    /// A third unit, of side 2: where it is, and whether it is firm.
+    third: Option<(Point, bool)>,
+    /// Six units of side 2 on `RING` about it.
+    ring: bool,
+    /// The ticks by which the third and the six have been at rest longer than
+    /// the unit: that many less, below 0.
+    longer: i32,
+}
+
+/// A unit at rest at (20 m, 10 m), and a walker sent through it from the left.
+fn passed_at_rest(origin: Point, company: &Company, answers: &mut Answers) -> AtRest {
+    let mesh = drawn_ground(&ROOM, origin, M, 500);
+    let at = |x: Coord, y: Coord| p(origin.x + x, origin.y + y);
+    let home = at(20 * M, 10 * M);
+    let mut stage = Stage::new(&mesh, CrowdSettings::default());
+    let add_others = |stage: &mut Stage| {
+        let third = company.third.map(|(there, firm)| {
+            let id = stage.add(typical_limits(), 1, there, 2);
+            assert!(stage.crowd.set_firm(id, firm));
+            (id, there)
+        });
+        if company.ring {
+            for (dx, dy) in RING {
+                stage.add(typical_limits(), 1, p(home.x + dx, home.y + dy), 2);
+            }
+        }
+        third
+    };
+    let early = (company.longer > 0).then(|| add_others(&mut stage));
+    for _ in 0..company.longer {
+        stage.step(answers);
+    }
+    let unit = stage.add(typical_limits(), 1, home, company.sides.0);
+    for _ in company.longer..0 {
+        stage.step(answers);
+    }
+    let third = early.unwrap_or_else(|| add_others(&mut stage));
+    let walker = stage.add(typical_limits(), 1, at(6 * M, 10 * M), company.sides.1);
+    stage.send(walker, at(36 * M, 10 * M), 0);
+    let mut seen = AtRest {
+        moved_ticks: 0,
+        furthest: 0,
+        aside: home,
+        third_moved: 0,
+        near_ticks: 0,
+        depth: 0,
+    };
+    for _ in 0..300 {
+        let before = stage.at(unit);
+        stage.step(answers);
+        let here = stage.at(unit);
+        let moved = here != before;
+        seen.moved_ticks += usize::from(moved);
+        if dist(here, home) > seen.furthest {
+            (seen.furthest, seen.aside) = (dist(here, home), here);
+        }
+        if let Some((third, post)) = third {
+            let there = stage.at(third);
+            seen.third_moved = seen.third_moved.max(dist(there, post));
+            seen.near_ticks += usize::from(moved && dist(here, there) <= 8_000);
+            seen.depth = seen.depth.max(inside(here, there, 500, 500));
+        }
+    }
+    stage.record(answers);
+    seen
+}
+
+/// A unit at rest and walkers of its own side and of another; one that will
+/// not move for it beside the place it steps to; and six of another side round
+/// it.
+fn rest_among_sides(origin: Point, answers: &mut Answers, counts: &mut SidesCounts) {
+    let company = |sides, third, ring, longer| Company {
+        sides,
+        third,
+        ring,
+        longer,
+    };
+    let own = passed_at_rest(origin, &company((3, 3), None, false, 0), answers);
+    let other = passed_at_rest(origin, &company((3, 4), None, false, 0), answers);
+    counts.made_way += own.moved_ticks;
+    counts.made_way_for_other += other.moved_ticks;
+
+    // The third stands where the unit steps to with nobody about: at rest one
+    // tick longer than it, or firm and at rest for less.
+    for (longer, firm) in [(1, false), (-10, true)] {
+        let third = Some((own.aside, firm));
+        let seen = passed_at_rest(origin, &company((1, 1), third, false, longer), answers);
+        counts.clear_ticks += seen.near_ticks;
+        counts.clear_depth = counts.clear_depth.max(seen.depth);
+        counts.stood_moved = counts.stood_moved.max(seen.third_moved);
+    }
+    // At rest as long, neither keeps the other in view; at rest for less, the
+    // third keeps the unit in view and gets out of its way.
+    let third = Some((own.aside, false));
+    counts.as_long_depth = passed_at_rest(origin, &company((1, 1), third, false, 0), answers).depth;
+    let later = passed_at_rest(origin, &company((1, 1), third, false, -10), answers);
+    counts.later_moved = later.third_moved;
+
+    // Six of another side round it, left out: at rest as long, and at rest for
+    // less. And kept in view, at rest longer.
+    for longer in [0, -10] {
+        let seen = passed_at_rest(origin, &company((1, 1), None, true, longer), answers);
+        counts.ringed_made_way += seen.moved_ticks;
+    }
+    let kept = passed_at_rest(origin, &company((1, 1), None, true, 1), answers);
+    counts.ringed_kept_moved = kept.furthest;
+}
+
+/// A unit at rest whose side is changed: it stops making way for a walker of
+/// the side it was on, and starts to for one of its new side.
+fn side_changed_at_rest(origin: Point, answers: &mut Answers, counts: &mut SidesCounts) {
+    let mesh = drawn_ground(&ROOM, origin, M, 500);
+    let at = |x: Coord, y: Coord| p(origin.x + x, origin.y + y);
+    let home = at(20 * M, 10 * M);
+    let mut stage = Stage::new(&mesh, CrowdSettings::default());
+    let unit = stage.add(typical_limits(), 1, home, 3);
+    let walker = stage.add(typical_limits(), 1, at(6 * M, 10 * M), 3);
+    stage.send(walker, at(36 * M, 10 * M), 0);
+    for tick in 0.. {
+        assert!(tick < 300, "the walker does not come near");
+        stage.step(answers);
+        if dist(stage.at(walker), home) < 9_000 {
+            break;
+        }
+    }
+    assert_eq!(stage.at(unit), home, "it has made way already");
+    assert!(stage.crowd.set_side(unit, 4));
+    for _ in 0..300 {
+        stage.step(answers);
+        counts.changed_held +=
+            usize::from(dist(stage.at(walker), home) <= 8_000 && stage.at(unit) == home);
+    }
+    assert!(stage.crowd.set_side(unit, 3));
+    stage.send(walker, at(6 * M, 10 * M), 0);
+    for _ in 0..300 {
+        let before = stage.at(unit);
+        stage.step(answers);
+        counts.changed_made_way += usize::from(stage.at(unit) != before);
+    }
+    stage.record(answers);
+}
+
+/// Two units 1 m across put 400 mm into each other. By `place`, the one that
+/// has been at rest longer, on the other, told to stand firm or on two sides;
+/// and added so, on two sides or firm, one after the other or together.
+fn put_on_each_other(origin: Point, answers: &mut Answers, counts: &mut SidesCounts) {
+    let mesh = drawn_ground(&ROOM, origin, M, 500);
+    let at = |x: Coord, y: Coord| p(origin.x + x, origin.y + y);
+    let (there, put) = (at(20 * M + 600, 10 * M), at(20 * M, 10 * M));
+    for by_side in [false, true] {
+        let mut stage = Stage::new(&mesh, CrowdSettings::default());
+        let a = stage.add(typical_limits(), 1, at(10 * M, 10 * M), 1);
+        assert!(stage.crowd.set_firm(a, !by_side));
+        for _ in 0..10 {
+            stage.step(answers);
+        }
+        let b = stage.add(typical_limits(), 1, there, 1 + u16::from(by_side));
+        assert!(stage.crowd.set_firm(b, !by_side));
+        for _ in 0..10 {
+            stage.step(answers);
+        }
+        assert!(stage.crowd.place(a, standing(&mesh, put)));
+        for tick in 1..=100 {
+            stage.step(answers);
+            counts.resident_moved = counts.resident_moved.max(dist(stage.at(b), there));
+            if tick == 15 {
+                counts.only_the_newcomer[usize::from(by_side)] +=
+                    usize::from(stage.at(b) == there && dist(stage.at(a), put) >= 399);
+            }
+        }
+        stage.record(answers);
+    }
+    // (later, firm, weights)
+    let added = [
+        (10, false, (1, 1)),
+        (10, false, (1, 100)),
+        (10, true, (1, 100)),
+        (0, false, (1, 1)),
+        (0, true, (3, 1)),
+    ];
+    for (later, firm, weights) in added {
+        let mut stage = Stage::new(&mesh, CrowdSettings::default());
+        let a = stage.add(typical_limits(), weights.0, put, 1);
+        assert!(stage.crowd.set_firm(a, firm));
+        for _ in 0..later {
+            stage.step(answers);
+        }
+        let b = stage.add(typical_limits(), weights.1, there, 1 + u16::from(!firm));
+        assert!(stage.crowd.set_firm(b, firm));
+        // Before either goes home.
+        for _ in 0..15 {
+            stage.step(answers);
+        }
+        let (from_a, from_b) = (dist(stage.at(a), put), dist(stage.at(b), there));
+        if later > 0 {
+            counts.only_the_newcomer[usize::from(!firm)] +=
+                usize::from(from_a == 0 && from_b >= 399);
+            counts.resident_moved = counts.resident_moved.max(from_a);
+        } else {
+            counts.both_moved += usize::from(from_a > 0 && from_b > 0);
+        }
+        stage.record(answers);
+    }
+}
+
+/// Two columns of twelve that walk through the door of the hall at each other,
+/// three of each weighing 100, once with no sides and once on two: the same run
+/// while all are on their way.
+fn cross_on_the_way(origin: Point, answers: &mut Answers, counts: &mut SidesCounts) {
+    let r = 500;
+    let mesh = drawn_ground(&HALL, origin, r, r);
+    let at = |x: i32, y: i32| p(origin.x + x * r, origin.y + y * r);
+    let columns = |sides: [u16; 2]| {
+        let mut stage = Stage::new(&mesh, CrowdSettings::default());
+        let ids: Vec<AgentId> = [(0, 3, 29), (1, 31, 5)]
+            .into_iter()
+            .flat_map(|(column, x, to)| [0, 1, 2].map(|deep| (column, x, to, deep)))
+            .flat_map(|(column, x, to, deep)| {
+                [7, 9, 11, 13].map(|y| (column, x + 3 * deep, to + 3 * deep, y))
+            })
+            .map(|(column, x, to, y)| {
+                let weight = if y == 9 { 100 } else { 1 };
+                let id = stage.add(typical_limits(), weight, at(x, y), sides[column]);
+                stage.send(id, at(to, y), 0);
+                id
+            })
+            .collect();
+        (stage, ids)
+    };
+    let (mut one, ids) = columns([0, 0]);
+    let (mut two, _) = columns([1, 2]);
+    while ids.iter().all(|&id| two.status(id) == Some(Status::Moving)) {
+        assert!(two.ticks < 600, "nobody stops");
+        one.step(&mut Answers::default());
+        two.step(answers);
+        counts.on_the_way += 1;
+        let differs = ids.iter().any(|&id| one.at(id) != two.at(id));
+        counts.on_the_way_differed += usize::from(differs);
+        for &a in &ids[..12] {
+            for &b in &ids[12..] {
+                counts.on_the_way_touched += usize::from(dist(two.at(a), two.at(b)) <= 1_002);
+            }
+        }
+    }
+    two.record(answers);
+}
+
+/// What units that stand firm and units on sides do, on a hall, a room and two
+/// mazes, all with walls, with the corner of each at `origin`: walkers that
+/// pass units that stand and go through a door they stand in; a crowd of two
+/// sides across the mazes; a firm unit held, released, sent and put; a pocket
+/// of spots and a group that swaps homes; units at rest among walkers and units
+/// of their own side and of others; and units of two sides on their way. What
+/// is asked and what is answered does not depend on `origin`, except by being
+/// moved by it.
+fn sides_answers(origin: Point) -> (Answers, SidesCounts) {
+    let mut answers = Answers::default();
+    let mut counts = SidesCounts::default();
+    past_units_that_stand(origin, &mut answers, &mut counts);
+    for seed in 1..=2 {
+        cross_a_maze(seed, origin, &mut answers, &mut counts);
+    }
+    hold_and_release(origin, &mut answers, &mut counts);
+    sent_and_stands_again(origin, &mut answers, &mut counts);
+    let (untold, _) = pocket_of_spots(origin, &[], &mut answers);
+    let (told, moved) = pocket_of_spots(origin, &[2], &mut answers);
+    counts.stood_moved = counts.stood_moved.max(moved);
+    counts.swaps_untold = untold.iter().filter(|&&k| k == 2).count();
+    counts.swaps_of_firm = told.iter().filter(|&&k| k == 2).count();
+    counts.swaps_of_others = told.iter().filter(|&&k| k != 2).count();
+    // Each of the two units of the first exchange of homes, told in turn.
+    let (exchanges, _) = swaps_of_homes(origin, None, &mut answers);
+    counts.homes_swapped_untold = exchanges.len();
+    if let Some(&(tick, i, j)) = exchanges.first() {
+        for unit in [i, j] {
+            let told = Some((unit, tick));
+            counts.homes_taken_from_firm += swaps_of_homes(origin, told, &mut answers).1;
+        }
+    }
+    rest_among_sides(origin, &mut answers, &mut counts);
+    side_changed_at_rest(origin, &mut answers, &mut counts);
+    meeting_on_the_way_home(origin, &mut answers, &mut counts);
+    put_on_each_other(origin, &mut answers, &mut counts);
+    cross_on_the_way(origin, &mut answers, &mut counts);
+    (answers, counts)
+}
+
+/// The fingerprint of the answers above, with the maps at the origin. Like the
+/// others, it must come out the same on every platform, and changes only when
+/// what a crowd does with units that stand firm or are on sides is meant to
+/// change.
+const RECORDED_SIDES: u64 = 0x1f64_6ea6_0987_3c9a;
+
+#[test]
+fn units_that_stand_and_units_on_sides_match_the_recorded_fingerprint() {
+    let (answers, counts) = sides_answers(p(0, 0));
+    // FNV-1a over every number of every answer.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |value: i64| {
+        for byte in value.to_le_bytes() {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    answers.plain.iter().for_each(|&n| mix(n));
+    answers.points.iter().for_each(|q| {
+        mix(q.x.into());
+        mix(q.y.into());
+    });
+    // The answers must be worth fingerprinting. Where a figure is the point it
+    // is exact; elsewhere the bound leaves room round what was measured, which
+    // is in the comment.
+    assert!(answers.plain.len() > 20_000, "{}", answers.plain.len());
+    // Walkers touch and overlap units that stand (1866 ticks firm and as many
+    // of another side), which move for none of it, and the heavy walkers get
+    // past them (3 of 3, inside them for 66 ticks), as 42 of 60 walkers do.
+    assert!(
+        counts.touched[0] > 1_500 && counts.touched[1] > 1_500 && counts.stood_moved == 0,
+        "{counts:?}"
+    );
+    assert!(
+        counts.heavy_inside.iter().all(|&n| n > 0 && n < 200),
+        "{counts:?}"
+    );
+    assert!(
+        counts.heavy_past == [3, 3] && counts.got_through >= 36,
+        "{counts:?}"
+    );
+    // The mixed crowd: 44 new routes, and 36 units arrive.
+    assert!(
+        counts.new_routes > 30 && counts.maze_arrived >= 33,
+        "{counts:?}"
+    );
+    // A firm unit off its home holds for 279 ticks of quiet of the 300, keeps
+    // its home in all, stops on its way there for 80 ticks, and is home 32
+    // ticks after its release. Sent, it gives way for 38 ticks.
+    assert!(
+        counts.held_off_home > 200 && counts.kept_home == 300 && counts.home_after < 100,
+        "{counts:?}"
+    );
+    assert!(
+        counts.stopped_on_the_way > 50 && counts.sent_gave_way > 20,
+        "{counts:?}"
+    );
+    // No firm mate is taken: the unit swaps once untold, others twice with it
+    // told, and three homes are exchanged with nobody told.
+    assert!(
+        counts.swaps_untold > 0 && counts.swaps_of_firm == 0 && counts.swaps_of_others > 0,
+        "{counts:?}"
+    );
+    assert!(
+        counts.homes_swapped_untold > 0 && counts.homes_taken_from_firm == 0,
+        "{counts:?}"
+    );
+    // A unit going home and a walker of another side are inside each other for
+    // 9 ticks, and go as two of one side do.
+    assert!(
+        counts.going_home_touched > 0 && counts.going_home_differed == 0,
+        "{counts:?}"
+    );
+    // A unit at rest moves in 49 ticks for its own side and in none for
+    // another. Its side changed, it holds for 72 ticks and then makes way in
+    // 44.
+    assert!(
+        counts.made_way > 30 && counts.made_way_for_other == 0,
+        "{counts:?}"
+    );
+    assert!(
+        counts.changed_held > 50 && counts.changed_made_way > 30,
+        "{counts:?}"
+    );
+    // Of two that stand to each other, only the newcomer moves: put there, or
+    // come later (2 pairs both firm, 3 of two sides). At rest as long, both
+    // move (2 pairs).
+    assert!(
+        counts.only_the_newcomer == [2, 3] && counts.resident_moved == 0,
+        "{counts:?}"
+    );
+    assert!(counts.both_moved == 2, "{counts:?}");
+    // A unit that makes room keeps clear of one that will not move for it, 136
+    // ticks of moving within reach of it; it steps 32 mm into one at rest as
+    // long, and one that came to rest later moves 1375 mm out of its way.
+    assert!(
+        counts.clear_ticks > 100 && counts.clear_depth == 0,
+        "{counts:?}"
+    );
+    assert!(
+        counts.as_long_depth > 0 && counts.later_moved > 1_000,
+        "{counts:?}"
+    );
+    // Ringed by six it leaves out, it makes way in 144 ticks; by six it keeps
+    // in view, it stays.
+    assert!(
+        counts.ringed_made_way > 100 && counts.ringed_kept_moved == 0,
+        "{counts:?}"
+    );
+    // Columns on their way are compared for 70 ticks, in which units of the
+    // two touch 42 times, and differ in none.
+    assert!(
+        counts.on_the_way > 50 && counts.on_the_way_touched > 0,
+        "{counts:?}"
+    );
+    assert!(counts.on_the_way_differed == 0, "{counts:?}");
+    assert_eq!(
+        hash, RECORDED_SIDES,
+        "units that stand or sides changed; if that is intended, set RECORDED_SIDES to {hash:#018x}"
+    );
+}
+
+#[test]
+fn moving_the_map_moves_every_unit_that_stands_by_as_much() {
+    let offset = p(-123_457, 98_761);
+    let ((here, here_counts), (there, there_counts)) =
+        (sides_answers(p(0, 0)), sides_answers(offset));
+    // Statuses, events and counts stay as they are.
+    assert_eq!(here.plain, there.plain);
+    assert_eq!(here_counts, there_counts);
+    let moved = |q: &Point| p(q.x + offset.x, q.y + offset.y);
+    assert_eq!(
+        here.points.iter().map(moved).collect::<Vec<_>>(),
+        there.points
+    );
+}
+
+#[test]
+fn the_same_units_that_stand_built_twice_answer_the_same() {
+    assert_eq!(sides_answers(p(0, 0)), sides_answers(p(0, 0)));
+}

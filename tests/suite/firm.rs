@@ -11,9 +11,10 @@
 //! walkers' 1: every unit is in the same place at every tick of the two.
 //! `sides` runs these scenes too, with the two kinds of unit on two sides.
 //!
-//! A swap of homes cannot be brought about from here, since a game cannot move
-//! a unit without giving it a new home: that a unit that stands firm is not
-//! taken for one is tested in `src/crowd.rs`.
+//! No swap of homes is brought about here: that a unit that stands firm is not
+//! taken for one is tested in `src/crowd.rs`, and the scenes of
+//! `RECORDED_SIDES` in `determinism` hold it for a group of nine that swaps
+//! homes after it has arrived.
 
 use super::support::*;
 
