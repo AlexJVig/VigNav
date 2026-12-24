@@ -694,6 +694,47 @@ pub fn on_threads<C: Send, R: Send>(
     })
 }
 
+// ------------------------------------------------------------ rest
+
+/// Whether units come to rest: where each was at the last tick watched, and
+/// the last tick in which each changed place, by as much as a millimetre.
+pub struct Watch {
+    places: Vec<Point>,
+    moved: Vec<u32>,
+    ticks: u32,
+}
+
+impl Watch {
+    /// Watches units that are at `places` now.
+    pub fn new(places: Vec<Point>) -> Self {
+        Self {
+            moved: vec![0; places.len()],
+            places,
+            ticks: 0,
+        }
+    }
+
+    /// Takes where the units are, in the same order, a tick later.
+    pub fn tick(&mut self, places: Vec<Point>) {
+        self.ticks += 1;
+        for (k, (was, now)) in self.places.iter().zip(&places).enumerate() {
+            if was != now {
+                self.moved[k] = self.ticks;
+            }
+        }
+        self.places = places;
+    }
+
+    /// The units, by place, that changed place in any of the last `last`
+    /// ticks watched.
+    pub fn moving(&self, last: u32) -> Vec<usize> {
+        let since = self.ticks.saturating_sub(last);
+        (0..self.moved.len())
+            .filter(|&k| self.moved[k] > since)
+            .collect()
+    }
+}
+
 // ------------------------------------------------------------ crowds
 
 /// What one unit of a crowd was doing at the end of a tick.

@@ -1,5 +1,7 @@
 //! Path queries on random maps, checked against independent searches.
 
+use std::sync::OnceLock;
+
 use super::support::*;
 
 #[test]
@@ -1146,4 +1148,194 @@ fn groups_half_a_gap_wide_given_new_routes_to_their_spots_mostly_arrive_through_
         within(later, 200),
         later.len()
     );
+}
+
+// ------------------------------------------------- groups after the end
+
+/// The four group runs above: the radius of the units, whether the maps are
+/// mazes (9 to 20 per cent of the ground blocked) or open ground, and how
+/// many new routes a member that reports is given.
+const GROUP_RUNS: [(Coord, bool, u32); 4] = [
+    (500, false, 0),
+    (500, false, 5),
+    (500, true, 5),
+    (250, true, 5),
+];
+
+/// What came of one map of one of the [`GROUP_RUNS`] after its end.
+#[derive(Debug)]
+struct Afterwards {
+    /// The run, by place in [`GROUP_RUNS`], and the seed of the map.
+    which: (usize, u64),
+    /// The units, by place, that changed place in the last 500 of 4,000 ticks
+    /// with no new route given.
+    moving: Vec<usize>,
+    /// The groups that were sent, and their members.
+    groups: usize,
+    members: usize,
+    /// The members that are `Arrived`, and the groups that are not done, 5,000
+    /// ticks after the waiting members were sent again.
+    arrived: usize,
+    not_done: usize,
+    /// The units that changed place in the last 500 of those ticks.
+    moving_again: Vec<usize>,
+}
+
+/// The 48 group runs of the four tests above, in groups, each carried on past
+/// its end: 4,000 ticks with no new route; then the game sends the waiting
+/// members again, and 5,000 ticks are run. Measured once however many tests
+/// ask for it.
+fn afterwards() -> &'static [Afterwards] {
+    static AFTERWARDS: OnceLock<Vec<Afterwards>> = OnceLock::new();
+    AFTERWARDS.get_or_init(|| {
+        let maps = (0..GROUP_RUNS.len()).flat_map(|run| (1..=12_u64).map(move |seed| (run, seed)));
+        on_threads(maps, |(run, seed)| carried_on(run, seed))
+    })
+}
+
+/// The map of `seed` of run `run` of [`GROUP_RUNS`], carried on as
+/// [`afterwards`] says.
+fn carried_on(run: usize, seed: u64) -> Afterwards {
+    let (radius, mazes, regroups) = GROUP_RUNS[run];
+    let blocked = |seed: u64| if mazes { 8 + seed as usize } else { 0 };
+    let mut over = None;
+    groups_cross_random_maps_turning(
+        radius,
+        blocked,
+        regroups,
+        600,
+        false,
+        Turning::Slowing,
+        seed..=seed,
+        &mut |scenario| over = Some(scenario),
+    );
+    let mut scenario = over.expect("one map is run");
+
+    // From here on the crowd is ticked and read directly, without the checks
+    // of `Scenario::step`, which would cost the suite much more here.
+    let ids: Vec<AgentId> = scenario.units.iter().map(|unit| unit.id).collect();
+    let view = |s: &Scenario, k: usize| s.crowd.agent(ids[k]).unwrap();
+    let places = |s: &Scenario| {
+        (0..ids.len())
+            .map(|k| view(s, k).at.point)
+            .collect::<Vec<_>>()
+    };
+    let mut events = Vec::new();
+
+    let mut watch = Watch::new(places(&scenario));
+    for _ in 0..4000 {
+        scenario.crowd.tick(&[&scenario.mesh], &mut events);
+        watch.tick(places(&scenario));
+    }
+    let moving = watch.moving(500);
+
+    // The game sends the waiting members again: a route to its spot for each
+    // member that is `Stalled` or `NeedsRoute` now, and one more each time it
+    // says so again, up to 5 for each.
+    let mut given = [0; 40];
+    for (k, count) in given.iter_mut().enumerate() {
+        if matches!(
+            view(&scenario, k).status,
+            Some(Status::Stalled | Status::NeedsRoute)
+        ) {
+            send_to_spot(&mut scenario, k, count);
+        }
+    }
+    let mut watch = Watch::new(places(&scenario));
+    for _ in 0..5000 {
+        scenario.crowd.tick(&[&scenario.mesh], &mut events);
+        watch.tick(places(&scenario));
+        for &event in &events {
+            if let Event::Stalled(id) | Event::NeedsRoute(id) = event {
+                let k = ids.iter().position(|&unit| unit == id).unwrap();
+                send_to_spot(&mut scenario, k, &mut given[k]);
+            }
+        }
+    }
+
+    let mut after = Afterwards {
+        which: (run, seed),
+        moving,
+        groups: scenario.groups.len(),
+        members: 0,
+        arrived: 0,
+        not_done: 0,
+        moving_again: watch.moving(500),
+    };
+    for sent in &scenario.groups {
+        after.members += sent.members.len();
+        after.arrived += sent
+            .members
+            .iter()
+            .filter(|&&k| view(&scenario, k).status == Some(Status::Arrived))
+            .count();
+        after.not_done += usize::from(scenario.crowd.members(sent.id).is_some());
+    }
+    after
+}
+
+/// Gives the member `unit` (by place) a route from where it is to its spot, if
+/// it has been given fewer than 5, and counts it in `given`.
+fn send_to_spot(scenario: &mut Scenario, unit: usize, given: &mut u32) {
+    if *given >= 5 {
+        return;
+    }
+    let id = scenario.units[unit].id;
+    let (Some(spot), Some(view)) = (scenario.crowd.spot(id), scenario.crowd.agent(id)) else {
+        return;
+    };
+    if let Some(path) = scenario.mesh.find_path_between(view.at, spot)
+        && scenario.give_member(unit, path)
+    {
+        *given += 1;
+    }
+}
+
+#[test]
+fn groups_come_to_rest_once_no_more_routes_are_given() {
+    // The 48 maps of the four group runs above, each carried on for 4,000
+    // ticks past its end with no new route: no unit changes place in the last
+    // 500. With 0.10.0, where a member that had arrived and was off its spot
+    // set out for it again and again for as long as its group was not done, a
+    // unit still did in 31 of the 48, 129 units in all.
+    let moving: Vec<_> = afterwards()
+        .iter()
+        .filter(|map| !map.moving.is_empty())
+        .map(|map| (map.which, &map.moving))
+        .collect();
+    assert!(moving.is_empty(), "{moving:?}");
+}
+
+#[test]
+fn waiting_members_sent_again_later_mostly_arrive_and_all_come_to_rest() {
+    // The same maps after those 4,000 ticks, when the game sends the waiting
+    // members again: a route to its spot for each member that is `Stalled` or
+    // `NeedsRoute`, one more each time it says so again, up to 5 for each,
+    // and 5,000 ticks. Measured: 1,460 of the 1,780 members of the 178 groups
+    // have arrived, 105 groups are not done, and no unit changes place in the
+    // last 500 ticks. With 0.10.0: 1,472 members and 104 groups, and a unit
+    // still changed place in 25 of the 48 maps, 111 units in all.
+    //
+    // Both figures move with how long the game waits before it sends again,
+    // for 0.10.0 as for this. Measured once, outside the suite, for waits of
+    // 0, 250, 500, 1,000, 2,000, 4,000 (this test) and 8,000 ticks: 0.10.0
+    // left 98 to 110 groups not done, 740 in all, and had 10,330 arrivals;
+    // this leaves 102 to 108, 734 in all, and has 10,262 arrivals, 0.66 per
+    // cent fewer. The bars are on those totals: no more groups left not done,
+    // and no more than 1 per cent fewer arrivals. This test holds the one
+    // wait: what was measured, as a ceiling on the groups, and 99 per cent of
+    // the arrivals of 0.10.0, as a floor.
+    let all = afterwards();
+    let sum = |count: fn(&Afterwards) -> usize| all.iter().map(count).sum::<usize>();
+    assert_eq!((sum(|map| map.groups), sum(|map| map.members)), (178, 1780));
+    let moving: Vec<_> = all
+        .iter()
+        .filter(|map| !map.moving_again.is_empty())
+        .map(|map| (map.which, &map.moving_again))
+        .collect();
+    assert!(moving.is_empty(), "{moving:?}");
+    let arrived = sum(|map| map.arrived);
+    assert!(arrived * 100 >= 1472 * 99, "{arrived} arrived");
+    let not_done = sum(|map| map.not_done);
+    assert!(not_done <= 105, "{not_done} groups not done");
 }

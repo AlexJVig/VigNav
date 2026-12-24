@@ -61,6 +61,26 @@ pub(super) fn run_turning(
     turning: Turning,
     each: &mut dyn FnMut(&[Point]),
 ) -> Counts {
+    run_order(seed, new_routes, turning, each).2
+}
+
+/// Where each unit of `order` is, in the order of the units in the grid.
+fn places(order: &Order) -> Vec<Point> {
+    order
+        .units
+        .iter()
+        .map(|&id| order.crowd.agent(id).unwrap().at.point)
+        .collect()
+}
+
+/// [`run_turning`], which also gives back the town and the order as the run
+/// left them, for a test that carries it on.
+fn run_order(
+    seed: u64,
+    new_routes: bool,
+    turning: Turning,
+    each: &mut dyn FnMut(&[Point]),
+) -> (Town, Order, Counts) {
     let town = Town::new(seed);
     let meshes = [&town.small, &town.large];
     let mut order = Order::with_turning(&town, turning);
@@ -83,12 +103,7 @@ pub(super) fn run_turning(
         if new_routes {
             given += order.reroute(&town, &events);
         }
-        let places: Vec<Point> = order
-            .units
-            .iter()
-            .map(|&id| order.crowd.agent(id).unwrap().at.point)
-            .collect();
-        each(&places);
+        each(&places(&order));
         if tick % 20 == 0 {
             for (k, &id) in order.units.iter().enumerate() {
                 let at = order.crowd.agent(id).unwrap().at;
@@ -99,7 +114,7 @@ pub(super) fn run_turning(
             }
         }
     }
-    Counts {
+    let counts = Counts {
         arrived: arrived.iter().filter(|&&yes| yes).count(),
         early: first_report.iter().flatten().filter(|&&t| t <= 300).count(),
         new_routes: given,
@@ -108,7 +123,8 @@ pub(super) fn run_turning(
             .iter()
             .filter(|&&id| order.crowd.agent(id).unwrap().status == Some(Status::Moving))
             .count(),
-    }
+    };
+    (town, order, counts)
 }
 
 // ------------------------------------------------------ the generator
@@ -254,6 +270,27 @@ fn town_3_with_no_new_routes() {
 #[test]
 fn town_3_with_new_routes() {
     with_new_routes(3, 57, 65, 3);
+}
+
+#[test]
+fn the_town_runs_come_to_rest_once_no_more_routes_are_given() {
+    // The six runs above, each carried on for 4,000 ticks with no new route:
+    // no unit changes place in the last 500. With 0.10.0 a unit still did in
+    // 5 of the 6, 23 units in all.
+    let runs = (1..=3_u64).flat_map(|seed| [false, true].map(|new_routes| (seed, new_routes)));
+    let moving = on_threads(runs, |(seed, new_routes)| {
+        let (town, mut order, _) = run_order(seed, new_routes, Turning::Slowing, &mut |_| {});
+        let meshes = [&town.small, &town.large];
+        let mut watch = Watch::new(places(&order));
+        let mut events = Vec::new();
+        for _ in 0..4000 {
+            order.crowd.tick(&meshes, &mut events);
+            watch.tick(places(&order));
+        }
+        (seed, new_routes, watch.moving(500))
+    });
+    let moving: Vec<_> = moving.iter().filter(|run| !run.2.is_empty()).collect();
+    assert!(moving.is_empty(), "{moving:?}");
 }
 
 #[test]
