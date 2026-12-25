@@ -328,6 +328,20 @@ impl Follow {
     /// grazes the corner of a wall, instead of pressing against the wall a
     /// few millimetres wide of it.
     pub fn want(&self, mover: &Mover, limits: &Kinematics) -> Velocity {
+        self.want_by(mover, limits, true)
+    }
+
+    /// [`want`](Follow::want) without the two rules of a unit that drives which
+    /// read where its nose is: what the unit would ask with its nose already on
+    /// the way. A crowd weighs velocities against it for a unit that drives and
+    /// has been turning to and fro (see [Units that
+    /// drive](crate::crowd#units-that-drive)).
+    pub(crate) fn want_nose_on(&self, mover: &Mover, limits: &Kinematics) -> Velocity {
+        self.want_by(mover, limits, false)
+    }
+
+    /// [`want`](Follow::want), with the rules that read the nose if `by_nose`.
+    fn want_by(&self, mover: &Mover, limits: &Kinematics, by_nose: bool) -> Velocity {
         if self.status != Status::Moving {
             return Velocity::ZERO;
         }
@@ -349,7 +363,7 @@ impl Follow {
         if self.next + 1 == self.points.len() {
             speed = speed.min(ahead);
         }
-        if let Turning::Driving { .. } = limits.turning {
+        if by_nose && let Turning::Driving { .. } = limits.turning {
             if self.next + 1 == self.points.len() && ahead < turning_radius(limits) {
                 // The end of the way. `speed` is no more than top speed, so
                 // it fits.
@@ -929,8 +943,15 @@ pub(crate) fn slowed_for_turn(speed: u32, left: Angle) -> u32 {
 /// `u32::MAX`. The velocity is zero if the unit is on the point.
 ///
 /// A unit that drives through its turns is also no faster than lets it reach
-/// the point on the circle it turns in (see [`Follow::want`]).
-pub(crate) fn toward(mover: &Mover, limits: &Kinematics, target: Point) -> (Velocity, u32) {
+/// the point on the circle it turns in (see [`Follow::want`]), if `by_nose`;
+/// without it, this is what the unit would ask with its nose already on the
+/// way.
+pub(crate) fn toward(
+    mover: &Mover,
+    limits: &Kinematics,
+    target: Point,
+    by_nose: bool,
+) -> (Velocity, u32) {
     let (x, y) = mover.exact();
     // The differences are below 2^42, so the squares fit.
     let (dx, dy) = (
@@ -945,7 +966,7 @@ pub(crate) fn toward(mover: &Mover, limits: &Kinematics, target: Point) -> (Velo
         return (Velocity::ZERO, left);
     };
     let mut speed = u128::from(limits.top_speed).min(ahead);
-    if let Turning::Driving { .. } = limits.turning {
+    if by_nose && let Turning::Driving { .. } = limits.turning {
         speed = speed.min(turn_cap(limits, mover.heading, heading, ahead));
     }
     if limits.brake > 0 {

@@ -109,6 +109,12 @@
 //! stands anyway; and so it does for a unit whose `brake` is 0. Walls are not
 //! looked at, and nothing is kept from tick to tick.
 //!
+//! The velocity wanted may itself follow the nose, since a unit that drives
+//! wants less speed the further its nose is off the way, and so may the choice.
+//! A [`Crowd`](crate::Crowd) sees to it that a unit does not turn on the spot
+//! for good over that (see [Units that drive](crate::crowd#units-that-drive));
+//! a game that calls [`choose`] itself has no such guard.
+//!
 //! # Exactness
 //!
 //! There are no floats. Every speed is clamped to 2^23 micrometres a tick,
@@ -331,6 +337,9 @@ struct Problem<'a> {
     limits: &'a Kinematics,
     weight: u16,
     want: Velocity,
+    /// What comes back where `want` wins: `want` itself, but for a unit that
+    /// [`choose_at_pace`] is called for.
+    pace: Velocity,
     left: u32,
     waited: u32,
     neighbours: &'a [Neighbour],
@@ -372,11 +381,33 @@ pub fn choose(
     walls: &[(Point, Point)],
     settings: &AvoidSettings,
 ) -> Velocity {
+    let pace = wish.velocity;
+    choose_at_pace(me, limits, weight, wish, pace, neighbours, walls, settings)
+}
+
+/// [`choose`], with `pace` coming back wherever the velocity wanted wins: the
+/// choice between the samples is made for `wish`, and a wish that wins is then
+/// gone for at `pace`, which has its direction and may be slower. A crowd's
+/// `pace` is the slower one for a unit that drives and has been turning to and
+/// fro (see [Units that drive](crate::crowd#units-that-drive)); for every other
+/// unit it is the wish's own velocity.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn choose_at_pace(
+    me: &Mover,
+    limits: &Kinematics,
+    weight: u16,
+    wish: Wish,
+    pace: Velocity,
+    neighbours: &[Neighbour],
+    walls: &[(Point, Point)],
+    settings: &AvoidSettings,
+) -> Velocity {
     let problem = Problem {
         me,
         limits,
         weight,
         want: wish.velocity,
+        pace,
         left: wish.left,
         waited: wish.waited,
         neighbours,
@@ -391,7 +422,7 @@ pub fn choose(
 fn search(problem: &Problem, pruning: bool) -> Velocity {
     let top = i64::from(problem.limits.top_speed).min(MOST_SPEED);
     if top == 0 {
-        return problem.want;
+        return problem.pace;
     }
     let here = problem.me.exact();
     let horizon_ticks = problem.settings.horizon.clamp(1, MOST_HORIZON);
@@ -425,7 +456,7 @@ fn search(problem: &Problem, pruning: bool) -> Velocity {
         }
         // Nothing to meet in time: carry on as wanted.
         if scratch.near.is_empty() && scratch.sides.is_empty() {
-            return problem.want;
+            return problem.pace;
         }
         sample(problem, scratch, top, horizon, pruning)
     })
@@ -642,9 +673,13 @@ fn sample(problem: &Problem, scratch: &Scratch, top: i64, horizon: i64, pruning:
             search.consider((centre.0 + i64::from(off.x), centre.1 + i64::from(off.y)));
         }
     }
-    let best = Velocity {
-        x: search.best.0 as i32,
-        y: search.best.1 as i32,
+    let best = if search.best == search.want {
+        problem.pace
+    } else {
+        Velocity {
+            x: search.best.0 as i32,
+            y: search.best.1 as i32,
+        }
     };
     slow_for_the_nose(problem, &search, best)
 }
@@ -1518,6 +1553,7 @@ mod tests {
                 limits: &k,
                 weight: [0, 1, 5, 100][rng.below(4) as usize],
                 want,
+                pace: want,
                 left: [u32::MAX, 0, 300, 5000][rng.below(4) as usize],
                 waited: rng.below(30) as u32,
                 neighbours: &neighbours,

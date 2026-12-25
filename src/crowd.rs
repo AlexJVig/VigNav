@@ -158,6 +158,28 @@
 //! reports later than `wait_ticks + stall_ticks` ticks after it last made
 //! progress.
 //!
+//! # Units that drive
+//!
+//! A unit whose kind drives through its turns (`Turning::Driving`) stands while
+//! its nose is further than its pivot from the velocity it has chosen, and
+//! turns to it. What it would like follows its nose too: a follower asks for
+//! less speed the further the nose is off the way, and that changes what the
+//! choice among velocities weighs. So the choice at one heading can turn the
+//! nose to a heading at which the choice turns it back, and the unit can stand
+//! and turn to and fro for good, say by a corner of a wall, a few centimetres
+//! from a point of its route.
+//!
+//! A unit that turns to a velocity that stays the same turns one way only, and
+//! for a half turn at most. So the crowd counts, for a unit on its way or going
+//! home, the ticks it stands and turns, and notes whether it has turned back.
+//! It forgets both when the unit comes to rest, or is going again: at an eighth
+//! of its top speed or more, and held up no longer. A unit with no neighbour
+//! that has turned back, and any unit that has turned for more than the ticks
+//! of a half turn and `avoid.patience` together, weighs the velocities as if
+//! its nose were on the way already, so what it wants no longer changes as it
+//! turns. Where the velocity wanted wins, it still asks for no more speed than
+//! its nose allows. Nothing changes for a unit that slows for its turns.
+//!
 //! # Groups
 //!
 //! [`Crowd::move_group`] sends units to one place together: each follows the
@@ -723,7 +745,7 @@ use crate::follow::{self, Follow, FollowSettings, Status};
 use crate::geom::{Coord, Point, dist_sq};
 use crate::group::{GroupId, least_total, member_route};
 use crate::mesh::{CONVEX_SLACK, Location, NavMesh, PolyId};
-use crate::motion::{Kinematics, Mover, Velocity};
+use crate::motion::{Kinematics, Mover, Turning, Velocity};
 use crate::path::{Path, same_level};
 
 /// The furthest, in micrometres, that two units are looked at as neighbours.
@@ -1424,6 +1446,8 @@ struct Agent {
     /// For how many ticks it has been held up: on its way, but going slowly.
     /// Never more than `settings.avoid.patience`.
     waited: u32,
+    /// Its turning on the spot.
+    spin: Spin,
     /// It is held up this tick by a unit ahead that is on its way and goes its
     /// way: its tick without progress does not count toward a stall (see
     /// `CrowdSettings::wait_ticks`). Set in step 4, and only when
@@ -1500,6 +1524,42 @@ struct Agent {
     /// been found within `arrive_reach` of home: until then it sets out from
     /// further than that, and not only from further than `home_reach`.
     fresh: bool,
+}
+
+/// A unit's turning on the spot, on its way or going home, since it was last
+/// going and held up no longer: see [Units that
+/// drive](crate::crowd#units-that-drive).
+#[derive(Clone, Copy, Debug)]
+struct Spin {
+    /// The way it faced when it last chose.
+    faced: Angle,
+    /// For how many ticks it has turned.
+    ticks: u32,
+    /// The hand of its last turn: 1, -1, or 0 before the first.
+    hand: i32,
+    /// It has turned one way and then back.
+    back: bool,
+}
+
+impl Spin {
+    fn new(faced: Angle) -> Self {
+        Self {
+            faced,
+            ticks: 0,
+            hand: 0,
+            back: false,
+        }
+    }
+
+    /// Takes note of a unit that stands and now faces `heading`.
+    fn note(&mut self, heading: Angle) {
+        let hand = (heading.0.wrapping_sub(self.faced.0) as i32).signum();
+        if hand != 0 {
+            self.ticks = self.ticks.saturating_add(1);
+            self.back |= hand == -self.hand;
+            self.hand = hand;
+        }
+    }
 }
 
 /// What is known of the height of the ground at a unit's home. A home is a
@@ -2160,6 +2220,7 @@ impl Crowd {
             walls_at: at.point,
             walls_valid: false,
             waited: 0,
+            spin: Spin::new(heading),
             held: false,
             group: None,
             spot: None,
@@ -3142,6 +3203,7 @@ fn snapshot(
         agent.rested = if agent.on_its_way() || agent.homing {
             0
         } else {
+            agent.spin = Spin::new(agent.mover.heading);
             agent.rested.saturating_add(1)
         };
     }
@@ -3417,14 +3479,22 @@ fn choose_one(
         let v = agent.mover.velocity;
         let (vx, vy) = (i64::from(v.x), i64::from(v.y));
         let speed = ((vx * vx + vy * vy) as u64).isqrt();
-        agent.waited = if speed * 8 < top {
-            (agent.waited + 1).min(settings.avoid.patience)
-        } else {
+        let going = speed * 8 >= top;
+        agent.waited = if going {
             agent.waited.saturating_sub(1)
+        } else {
+            (agent.waited + 1).min(settings.avoid.patience)
         };
+        // What it has done standing and turning (see below).
+        if going && agent.waited == 0 {
+            agent.spin = Spin::new(agent.mover.heading);
+        } else if agent.mover.speed == 0 {
+            agent.spin.note(agent.mover.heading);
+        }
     } else {
         agent.waited = 0;
     }
+    agent.spin.faced = agent.mover.heading;
 
     // Walls, fetched again when it is time.
     // How far it may go before it fetches them again: a quarter of the
@@ -3541,31 +3611,64 @@ fn choose_one(
         &agent.walls
     };
 
-    let wish = match (&agent.follow, agent.home) {
-        (Some(follow), _) if on_its_way => Wish {
-            velocity: follow.want(&agent.mover, &limits),
-            left: u32::try_from(follow.left(&agent.mover)).unwrap_or(u32::MAX),
-            waited: agent.waited,
-        },
+    // A unit that drives wants less speed the further its nose is from the
+    // way, so what it chooses follows its nose, and where it stands to turn
+    // its nose follows what it chooses: the two can chase each other for good.
+    // A unit that turns to a way that stays put turns one way only, and is
+    // done within a half turn. One with nobody near that has turned back, or
+    // any that has turned for longer than that and `patience` more, chooses as
+    // if its nose were on the way already.
+    let half_turn = Angle::HALF.0.div_ceil(limits.turn.0.max(1));
+    let chasing = (agent.spin.back && neighbours.is_empty())
+        || agent.spin.ticks > half_turn.saturating_add(settings.avoid.patience);
+    let nose_on = chasing && matches!(limits.turning, Turning::Driving { .. });
+
+    // `pace` is what the unit asks for if the velocity wanted wins: no faster
+    // than its nose allows.
+    let (wish, pace) = match (&agent.follow, agent.home) {
+        (Some(follow), _) if on_its_way => {
+            let pace = follow.want(&agent.mover, &limits);
+            let velocity = if nose_on {
+                follow.want_nose_on(&agent.mover, &limits)
+            } else {
+                pace
+            };
+            let wish = Wish {
+                velocity,
+                left: u32::try_from(follow.left(&agent.mover)).unwrap_or(u32::MAX),
+                waited: agent.waited,
+            };
+            (wish, pace)
+        }
         // Straight home, to stop on it: no route, so nothing to allocate.
         (_, Some(home)) if agent.homing => {
-            let (velocity, left) = follow::toward(&agent.mover, &limits, home);
-            Wish {
+            let (pace, left) = follow::toward(&agent.mover, &limits, home, true);
+            let velocity = if nose_on {
+                follow::toward(&agent.mover, &limits, home, false).0
+            } else {
+                pace
+            };
+            let wish = Wish {
                 velocity,
                 left,
                 waited: agent.waited,
-            }
+            };
+            (wish, pace)
         }
-        _ => Wish {
-            waited: agent.waited,
-            ..Wish::of(Velocity::ZERO)
-        },
+        _ => {
+            let wish = Wish {
+                waited: agent.waited,
+                ..Wish::of(Velocity::ZERO)
+            };
+            (wish, Velocity::ZERO)
+        }
     };
-    avoid::choose(
+    avoid::choose_at_pace(
         &agent.mover,
         &limits,
         agent.spec.weight,
         wish,
+        pace,
         neighbours,
         nearest,
         &settings.avoid,
@@ -8682,5 +8785,82 @@ mod early_beside_tests {
                 "{order:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod spin_tests {
+    //! A unit that drives, going home beside the corner of a building, does not
+    //! turn to and fro for good: see "Units that drive" in the module docs. The
+    //! home is set by hand, as no call sets a unit's home apart from its place.
+
+    use super::*;
+    use crate::live::ObstacleKind;
+
+    /// The point `far` millimetres from (0, 0), `degrees` round from the east.
+    fn along(degrees: u32, far: i32) -> Point {
+        let (cos, sin) = angle(degrees).unit();
+        let part = |unit: i32| ((i64::from(unit) * i64::from(far)) >> 30) as Coord;
+        Point::new(part(cos), part(sin))
+    }
+
+    fn angle(degrees: u32) -> Angle {
+        Angle(((u64::from(degrees) << 32) / 360) as u32)
+    }
+
+    #[test]
+    fn a_driving_unit_goes_home_past_a_corner() {
+        // Open ground with a building whose corner is at (0, 0), and another
+        // whose face is 5 m from that corner to the north-east.
+        let side = 100_000;
+        let corners = [
+            Point::new(-side, -side),
+            Point::new(side, -side),
+            Point::new(side, side),
+            Point::new(-side, side),
+        ];
+        let mut mesh = NavMesh::from_polygons(&corners, &[[0, 1, 2, 3]]).unwrap();
+        let building = [Point::new(0, 0), along(225, 10_000), along(300, 10_000)];
+        mesh.add_obstacle(&building, ObstacleKind::Blocked).unwrap();
+        let at = |out: i32, aside: i32| {
+            let (a, b) = (along(45, out), along(135, aside));
+            Point::new(a.x + b.x, a.y + b.y)
+        };
+        let second = [
+            at(5_000, -5_000),
+            at(15_000, -5_000),
+            at(15_000, 5_000),
+            at(5_000, 5_000),
+        ];
+        mesh.add_obstacle(&second, ObstacleKind::Blocked).unwrap();
+
+        // At rest 3 m north of the corner, with its home a few centimetres off.
+        let from = mesh.nearest(Point::new(0, 3_000), 0).unwrap();
+        let home = mesh.nearest(Point::new(-100, 57), 0).unwrap();
+        let limits =
+            Kinematics::per_second(3_500, 12_000, 3_000, 6_000, 1_820, 20).driving(angle(10));
+        let settings = CrowdSettings::for_groups(3_500);
+        let mut crowd = Crowd::new(settings);
+        let spec = AgentSpec {
+            layer: 0,
+            limits,
+            weight: 1,
+        };
+        let unit = crowd.add(spec, from, Angle::HALF);
+        crowd.agents[0].home = Some(home.point);
+        crowd.agents[0].home_ground = HomeGround::Of(home.poly);
+
+        let mut events = Vec::new();
+        let reach = i64::from(settings.follow.arrive_reach);
+        let there = (1..=600).find(|_| {
+            crowd.tick(&[&mesh], &mut events);
+            let at = crowd.agent(unit).unwrap().at.point;
+            crate::geom::dist(at, home.point) <= reach
+        });
+        assert!(
+            there.is_some(),
+            "at {:?}",
+            crowd.agent(unit).unwrap().at.point
+        );
     }
 }

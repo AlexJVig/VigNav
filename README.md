@@ -756,6 +756,27 @@ the units are visited, 1 and 7:
   units, not at walls, and it keeps no state. A unit that slows for its turns
   takes the velocity chosen.
 
+  The velocity wanted follows the nose too: a follower asks for less speed the
+  further the nose is off the way, and that changes what the choice weighs. So
+  the choice at one heading can turn the nose to a heading at which the choice
+  turns it back, and the unit can stand and turn to and fro for good, say by
+  the corner of a building, a few centimetres from a point of its route. A
+  crowd breaks this. A turn to a velocity that stays the same goes one way
+  only, for a half turn at most. So the crowd counts, for a unit on its way or
+  going home, the ticks that it stands and turns, and notes whether it has
+  turned back. It forgets both when the unit comes to rest, or is going again:
+  at an eighth of its top speed or more, and held up no longer. A unit with no
+  neighbour that has turned back, and any unit that has turned for more than
+  the ticks of a half turn and `avoid.patience` (20) together, weighs the
+  velocities as if its nose were on the way already. Where the velocity wanted
+  wins, it still asks for no more speed than its nose allows. Measured once,
+  with a harness that is not in the repository, with the settings of
+  `for_groups`, on one unit alone sent round the corner of a building from 1 cm
+  to 5 m off, most with a second building by it, with pivots of 1 to 180
+  degrees and turn rates of 0.5 to 6 rad/s: without this, 2,083 of 22,242 stood
+  and turned for 15 s or more, and with it none did; and of 3,058 units going
+  home past the corner, 2,948 got there without it and 3,022 with it.
+
   The figures below are for the five crowd runs of the `random` tests (40 units
   on a map, open ground and mazes), with every unit slowing and then every unit
   driving. Those on 12 maps a run are what the `turning_crowds` tests measure.
@@ -1745,6 +1766,14 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   - *Avoidance.* Avoidance judges straight velocities, not the arc of a unit
     that drives through its turns, and the rule that slows such a unit (see
     Units that drive under Crowds) looks at units, not at walls.
+  - *Turning to and fro.* The crowd's guard against it (see Units that drive
+    under Crowds) is the crowd's alone. A game that steps its own units with a
+    `Follow`, `avoid::choose` and a `Mover` can be left with a driving unit
+    that turns to and fro by a corner and is reported `Stalled`: measured once,
+    in the 22,242 cases above with no crowd, 2,292 driving units did not get
+    past the corner, and every slowing unit did. In a crowd, with a neighbour
+    within reach, the guard waits a half turn and `avoid.patience`, and with a
+    short `stall_ticks` the unit can be reported `Stalled` first.
   - *Towns.* In a town with no new routes driving units overlap more: 113
     pairs 100 mm deep with a half turn and 82 with a quarter turn, against 66
     (see Groups of units that drive under Groups).
@@ -3030,6 +3059,22 @@ Rust 1.98 or newer, edition 2024; the toolchain is pinned in
     radius cannot change, and a group still goes at the speed of its slowest
     member. See New limits under Crowds. There is no new setting or event, and
     no recorded fingerprint changed.
+    0.12.2 stops a unit that drives through its turns from standing and turning
+    to and fro for good. A game showed it: a unit with a pivot of 5 degrees, at
+    rest 48 mm from a corner of its route, turned left and right every tick
+    until the crowd reported `Stalled`. The fault was the library's, and wider
+    than that case: at every pivot that was tried from 1 to 90 degrees, from
+    1 cm to 5 m from the corner. The crowd now counts the ticks that such a
+    unit stands and turns, and notes whether it has turned back, and then the
+    unit chooses as if its nose were on the way already. See Units that drive
+    under Crowds. This is state that the crowd keeps for a unit, where the rule
+    for driving units kept none before. The guard is the crowd's alone: a game
+    that steps its own units with `avoid::choose` is not helped (see Driving
+    units under Limits). In that game the fault was a small part of what holds
+    units up: over 144 runs of its dense traffic, 108 lines reported a held
+    order before and 115 after, which chance explains. There is no new setting
+    or event, no recorded fingerprint changed, and no test that was there
+    before gives another result.
 13. **Later.** Heights for generated meshes; slopes that slow a unit or lengthen
     a route; a fixed least turning radius and a reverse gear; an approach to a
     spot that brakes for the turn ahead, so that a driving unit does not pass
@@ -3075,6 +3120,7 @@ The suite lives in `tests/suite/`, one module per flow:
 | `motion` | Angles, limits, `cast`, `move_along`, `walls_near` and `Mover`, with known answers and on random maps; and two obstacles that meet at a point, which no move passes: a move through the point, a move to it and a slide along a wall into it, a `Mover` driven at it and one pushed at it, obstacles at an angle, a point in the middle of an edge of the ground, two polygons that touch at a corner, and random grids of blocks laid corner to corner, where no move ends further off by route than it is long |
 | `turning` | Units whose kind drives through its turns (`Turning::Driving`), on open ground, for three kinds of unit and pivots of 15°, a quarter turn and a half turn: the pivot is exact (in 64 directions, a unit at rest does not move while the turn left after the tick's turn is more than the pivot, and moves on the first tick that it is not; a unit moves with a pivot that is exactly the turn left, and stands with a pivot `Angle(1)` smaller); with a pivot of a half turn a unit moves on the first tick in all 64 directions; asked for top speed a quarter turn to its left, a unit drives a circle whose radius is its top speed over its turn rate, within 2 per cent; through 4,000 ticks of scripted wishes the speed changes by no more than `accel` and `brake`, and a unit at speed that has to stand brakes to do it; the same run twice, and on ground moved by an offset; and `Turning::Slowing` is the default, which `driving` changes, with no other field |
 | `turning_routes` | Lone units that drive through their turns (`Turning::Driving`) following routes, beside units that slow for their turns on the same ground and from the same start, for the kinds and pivots of `turning`, with the follow distances of `CrowdSettings::for_radius` for each radius. From 96 starts round a goal (six distances by 16 headings), with and without the time of a half turn added to `stall_ticks`, every unit arrives, and the worst of them takes no more ticks over the time at top speed than 1.35 times the worst slowing one, and 2 ticks. A U-turn from rest and one at speed, with a half-turn pivot: no tick standing, no later, no further to the side than 1 and 2.1 turning radii, and at speed no more than a quarter as far again past the place where the unit is turned round. L corridors 2 to 16 m wide and hairpins round walls 1 and 4 m thick, with quarter and half-turn pivots: no later, at least half as fast again at the slowest near an L corner (and, with a half-turn pivot, three times as fast in a hairpin), and held by a wall for no more than 8 ticks in the 2 m L, none in a wider one and 1 in a hairpin. 360 routes on random maps: every unit stops within 120 mm of its goal, ticks held by a wall are no more than 1.15 times a slowing unit's, and with a half-turn pivot no tick is spent standing. 300 routes a kind across the town of seed 1: every unit arrives and none needs a new route, the ticks of all units together are no more than 1.002 times a slowing unit's (1.04 for a 15° pivot), the ticks held by a wall no more than 1.15 times (2.1 for the large kind) with no run over 30, and with a half-turn pivot no tick is spent standing. With a 15° pivot, no more than 15 per cent later than a slowing unit on the U-turns, the corridors and the random maps, and from the 96 starts the last unit to arrive is no more than 15 per cent later than the last slowing one. A slowing unit of the large kind is reported `Stalled` in a U-turn at speed without the time of a half turn and arrives with it; the ticks that `with_turn_time` adds; and a driving unit passes a point where its route goes straight on at top speed, and a right-angled corner at the speed that the pace worked out for the corner allows, which is more than a slowing unit's |
+| `turning_corner` | One large unit that drives through its turns, at rest 5 or 11.5 cm from the corner of a building that its route turns round, with pivots of 2 to 30 degrees, with a second building beside the corner and without, with the settings of `for_radius` and of `for_groups`: it arrives, is not reported `Stalled`, and stands for no longer than two half turns take; with a unit of another side standing firm within reach, for no longer than that and `avoid.patience` |
 | `following` | One unit on a route: a run worked out by hand, corners, a unit put off its route, a stuck unit, a heavy one, units on overlapping surfaces, and a route that is cut: a unit put behind a wall that goes on as it did, a first leg that cannot be walked, a wall laid across the leg in front of a unit, across a later leg, between its anchor and the goal, behind it and while it is out of sight, an obstacle laid elsewhere, and the same run when a map is moved or a unit copied; and a unit on the corner where two walls meet, which a route planned by its point leaves stalled and one planned from its own place takes round |
 | `avoidance` | Crowds: units passing head on, a gap one unit wide, eight swapping places, heavy against light, a unit at rest that gives way and one that holds its place, a goal that touches a unit at rest, separation, a wall laid in front of a unit, and routes given in a different order. Waiting (`wait_ticks`): a block of 24 units at a gap one unit wide, three of which report `Stalled` with no wait and none with it; two columns that meet head on in a lane one unit wide, which still report, the fronts at the same tick as with no wait and every unit within `wait_ticks + stall_ticks` of its last progress; a unit behind a unit at rest, which reports at the same tick; a queue pressed against a dead end, where the units report at the ticks worked out by hand, the longest wait being exactly `wait_ticks`; units added in other orders, which make the same run where the ids cannot matter, with a sight check and a wall fetch on every tick (an id staggers both: see Crowds) and no two units at one distance from another; and a wait of 0, which is the default and the run of the default settings. `CrowdSettings::for_radius`: the default for 500 and for any radius below it (zero and negative included), the four distances it scales (`follow.corner_reach`, `follow.lost_reach`, `follow.arrive_reach` and `home_reach`) each times the radius over 500 for 2000 and 3500, compared whole against settings made by hand, rounded down for 753, 999 and 501, the other four distances (`reach`, `wall_reach`, `home_quiet_reach` and `follow.stall_progress`) and every other field left as the default has them, the biggest radius without overflow (and a crowd that runs with it), and the order of the distances kept, none falling, over a sweep of radii |
 | `random` | Random maps, checked against independent searches, units that follow routes across them, units put out of sight of their corner, and crowds and groups that cross open ground and mazes, with and without sending a stalled unit again. The group runs carried on past their end: every unit comes to rest once no more routes are given; and when the game sends the waiting members again later, how many of them arrive and how many groups are left not done, against 0.10.0, and every unit comes to rest again |

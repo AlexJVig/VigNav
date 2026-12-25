@@ -48,6 +48,7 @@ mod support;
 mod town;
 mod town_map;
 mod turning;
+mod turning_corner;
 mod turning_crowds;
 mod turning_groups;
 mod turning_routes;
