@@ -2886,8 +2886,10 @@ Rust 1.98 or newer, edition 2024; the toolchain is pinned in
     Speed: the lines that the timing example had print the same arrivals, new
     routes and allocations as with 0.10.1, and one line is new: spots for 25
     units past 400 that stand. The whole example runs the instructions that
-    0.10.1's ran, to within 0.3 per cent, in two runs of each. By the clock it
-    is not timed yet.
+    0.10.1's ran, to within 0.3 per cent, in two runs of each. By the clock,
+    timed later with 0.12.0, every line that moves units is between 6.1 per
+    cent shorter and 2.8 per cent longer than 0.10.1's on the least of seven
+    runs: see the timing example under Tests.
 12. **Big orders.** Done, within the limits above. One order for some hundreds
     of units ends whole and in its block, with no new route from the game. With
     `CrowdSettings::retries` above 0 the crowd plans a route itself for a unit
@@ -2997,7 +2999,10 @@ Rust 1.98 or newer, edition 2024; the toolchain is pinned in
     of 400 units, who takes which, and both. One call of `assign` runs 16.5 per
     cent of the instructions that 0.11.0's ran for 200 units, 13.4 for 400 and
     12.0 for 800, on the block of the `orders` tests from a shifted start. By
-    the clock it is not timed yet.
+    the clock, on the least of seven runs, who takes which spot takes 0.045 ms
+    for 50 units against 0.159 ms and 1.36 ms for 200 against 8.89 ms, and
+    every line that moves units is between 5.4 per cent shorter and 4.2 per
+    cent longer than 0.11.0's: see the timing example under Tests.
 13. **Later.** Heights for generated meshes; slopes that slow a unit or lengthen
     a route; a fixed least turning radius and a reverse gear; an approach to a
     spot that brakes for the turn ahead, so that a driving unit does not pass
@@ -3292,6 +3297,52 @@ every function of both builds started on a 64-byte boundary
 and no line is more than 3.3 per cent longer (seven runs of each, at a load of
 3.6 to 6.1). So the difference is where the code lies, not what it does, and
 another change can move it back.
+
+0.11.0 and 0.12.0 were timed with 0.10.1 in seven rounds, each build run once a
+round in an order that turns, at a load of 2.2 to 6.3. Each figure is the least
+of a build's seven runs, unless it is said to be of the middle run.
+
+0.12.0 against 0.11.0: who takes which spot is what 0.12.0 made faster. It
+takes 0.045 ms for 50 units against 0.159 ms, and 1.36 ms for 200 against 8.89
+ms; for 400 units, on the lines that 0.12.0 added, it takes 8.62 ms. Every line
+that moves units is between 5.4 per cent shorter and 4.2 per cent longer than
+0.11.0's: the two armies take 0.99 ms against 0.97 ms, the 2000 units 4.94 ms
+against 4.88 ms, and the ten groups of 50 1.23 ms against 1.18 ms. On the
+middle run those lines are within 2.6 per cent: the two armies take 1.01 ms in
+both builds, the 2000 units 5.15 ms against 5.14 ms, and the ten groups 1.24 ms
+in both. Of the other lines one is more than 5 per cent longer: generation with
+no radius on the 3000 mm lattice, 1.5 ms against 1.4 ms. That line is printed
+to 0.1 ms, its middle run takes 1.5 ms in both builds, and its code did not
+change. No other line is more than 3.7 per cent longer.
+
+0.11.0 against 0.10.1, in the same rounds: every line that moves units is
+between 6.1 per cent shorter and 2.8 per cent longer than 0.10.1's (the two
+armies take 0.97 ms in both, the 2000 units 4.88 ms against 5.11 ms, and the
+ten groups of 50 1.18 ms against 1.22 ms), and within 2.7 per cent on the
+middle run. Of the other lines one is more than 5 per cent longer, the building
+of the mesh, 1.40 ms against 1.31 ms: it is timed once in a run, and a build's
+seven runs of it differ by 19 to 39 per cent. The spots of 200 units are 5.0
+per cent longer (29.9 us against 28.5 us), and no other line more than 2.4. Who
+takes which spot for 50 units, the line that 0.10.1 had 5.3 per cent longer
+than 0.10.0 by where its code lay, takes 0.159 ms against 0.168 ms.
+
+The three builds were also made with every function started on a 64-byte
+boundary, as above, and those ran in the same rounds. There the generation line
+takes 1.4 ms with 0.12.0 against 1.5 ms with 0.11.0, and the building of the
+mesh 1.30 ms with 0.11.0 against 1.29 ms with 0.10.1, which points to where the
+code lies, or to the clock, and not to what the code does. In the aligned
+builds two lines are more than 5 per cent longer on the least run, and neither
+is on the middle run: the spots of 200 units with 0.12.0, 29.5 us against 27.7
+us, where the 27.7 is one run of 0.11.0's seven and its next is 29.2; and the
+500 units standing still with 0.11.0, a line printed to 0.01 ms, 0.05 ms
+against 0.04 ms.
+
+A first run of the builds as they are made, the same evening, is left out:
+other work on the machine took the load from 4.8 to 17 while it ran. In its
+first four rounds, at a load of 4.8 to 6.8, seven of the lines that move units
+were 5.4 to 13.7 per cent longer with 0.11.0 than with 0.10.1 on the least of
+the four, which the seven rounds above do not show. Four runs at such a load
+are too few.
 
 ## License
 
