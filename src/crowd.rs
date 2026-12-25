@@ -435,11 +435,22 @@
 //! velocity that is straight at home and stops on it, and
 //! [`choose`](crate::avoid::choose)s as any unit does, among the others and the
 //! walls. There is no route, and nothing is allocated. It stops within
-//! `follow.arrive_reach` of home. If its distance has not fallen by that much
-//! in `home_patience` ticks (200, ten seconds) it gives up, and takes the
-//! place it is at for its home; if home goes out of sight it waits again.
-//! Members of a band may swap homes before they give up, and a member of a
-//! group that is not done keeps its home: see below.
+//! `follow.arrive_reach` of home. If it walks for `home_patience` ticks (200,
+//! ten seconds) without getting that much nearer than it has been, it gives
+//! up, and takes the place it is at for its home; if home goes out of sight it
+//! waits again. Members of a band may swap homes before they give up, and a
+//! member of a group that is not done keeps its home: see below.
+//!
+//! Those ticks are counted over all its walks to a home. A unit that has
+//! stopped short of it, because it lost sight of it or was told to stand firm,
+//! goes on with the count, and with the nearest it has got, when it sets out
+//! again. The ticks in which it does not walk are not counted, and the one in
+//! which it sets out again is. So a unit whose sight of home comes and goes
+//! still comes to rest. The count ends when the unit is at home again, when it
+//! gives up, and when its home is set again: it arrives, is placed, swaps
+//! homes or spots, or closing up pairs it with another spot. And a unit that
+//! sets out from more than `home_reach` further off than where its count began
+//! has been pushed off again, and counts from there.
 //!
 //! A unit does not set out for a home that a unit which [stands to](#sides) it
 //! is on and stays on. It counts no quiet tick while its home is *covered*:
@@ -999,19 +1010,20 @@ pub struct CrowdSettings {
     /// a unit that waits to go home to keep it waiting. No more than `reach`,
     /// which is as far as units look at each other.
     pub home_quiet_reach: Coord,
-    /// How many ticks a unit that is going home may go without getting nearer
-    /// home by `follow.arrive_reach` before it gives up and takes the place
-    /// it is at for its home. A member of a band first tries to swap homes
-    /// with a mate (see `home_swaps`). A member of a group that is not done
-    /// keeps its home instead: it tries again while a mate of its group is on
-    /// its way, and stops trying when none is, until its group is done or
-    /// ended, it leaves the group, or it gets a new route or spot (see [Going
-    /// home](crate::crowd#going-home)).
+    /// How many ticks a unit that is going home may walk without getting
+    /// nearer home, by `follow.arrive_reach`, than it has been, before it
+    /// gives up and takes the place it is at for its home. They are counted
+    /// over all its walks to that home. A member of a band first tries to swap
+    /// homes with a mate (see `home_swaps`). A member of a group that is not
+    /// done keeps its home instead: it tries again while a mate of its group
+    /// is on its way, and stops trying when none is, until its group is done
+    /// or ended, it leaves the group, or it gets a new route or spot (see
+    /// [Going home](crate::crowd#going-home)).
     pub home_patience: u32,
-    /// How many ticks a unit of a band that is going home may go without
-    /// getting nearer home by `follow.arrive_reach` before it tries to swap
-    /// homes with a mate; it tries again when it would give up. A number of
-    /// `home_patience` or more makes it try only then.
+    /// How many ticks a unit of a band that is going home may walk without
+    /// getting nearer home before it tries to swap homes with a mate, counted
+    /// as `home_patience` counts them; it tries again when it would give up. A
+    /// number of `home_patience` or more makes it try only then.
     pub home_swap_after: u32,
     /// The most swaps of homes that a unit takes part in between the time its
     /// home was set (by arriving, by [`place`](Crowd::place), by giving up or
@@ -1474,9 +1486,14 @@ struct Agent {
     /// For how many ticks no unit on its way, and not walking home, has been
     /// within reach of it, while it is `waiting`.
     quiet: u32,
-    /// How near home it has got on this walk, in millimetres.
+    /// How far from home, in millimetres, it set out from when the count of
+    /// its walks there began, or `None` if no count is open: see
+    /// `Agent::decide_home`. `home_best` and `home_idle` are the count, and
+    /// mean something only while there is one.
+    home_from: Option<i64>,
+    /// How near home it has got since the count began, in millimetres.
     home_best: i64,
-    /// For how many ticks it has got no nearer by `arrive_reach`.
+    /// For how many ticks of walking it has got no nearer by `arrive_reach`.
     home_idle: u32,
     /// The group it was last sent with, until it is given a route, stopped or
     /// sent with another group: its mates are the units with the same band
@@ -1696,6 +1713,7 @@ impl Agent {
             self.homing = false;
             self.waiting = false;
             self.quiet = 0;
+            self.home_from = None;
             self.home_best = 0;
             self.home_idle = 0;
         }
@@ -1763,6 +1781,30 @@ impl Agent {
         }
     }
 
+    /// Begins the count of its walks home, `left` millimetres from there: see
+    /// `Agent::decide_home`.
+    fn start_count(&mut self, left: i64) {
+        self.home_from = Some(left);
+        self.home_best = left;
+        self.home_idle = 0;
+    }
+
+    /// Counts a tick of walking home that finds it `left` millimetres from
+    /// there, and sets what it asks for where it is getting nowhere.
+    fn count_tick(&mut self, left: i64, settings: &CrowdSettings) {
+        if left + i64::from(settings.follow.arrive_reach) < self.home_best {
+            self.home_best = left;
+            self.home_idle = 0;
+        } else {
+            self.home_idle += 1;
+        }
+        if self.home_idle >= settings.home_patience {
+            self.stuck = Stuck::GiveUp;
+        } else if self.band.is_some() && self.home_idle == settings.home_swap_after {
+            self.stuck = Stuck::Swap;
+        }
+    }
+
     /// Step 1, for one unit: whether it is away from home and waiting for it
     /// to be quiet, and whether it is on its way home, this tick.
     ///
@@ -1772,6 +1814,16 @@ impl Agent {
     /// no nearer by that for `home_patience` ticks, when it asks to swap homes
     /// with a mate or take the place it is at for its home (see
     /// [`swap_homes`]), or it loses sight of home, when it waits again.
+    ///
+    /// Those ticks, and the nearest it has got, are a count that outlasts a
+    /// walk: a unit that loses sight of home, or is told to stand firm, and
+    /// sets out again goes on with it. Ticks in which it does not walk are not
+    /// in it, and the tick in which it sets out again is. It ends when the
+    /// unit is at home, when it gives up and when its home is set again. And a
+    /// unit that sets out from more than `home_reach` further off than it did
+    /// when the count began has been pushed off again, and counts from there.
+    /// A count that began at each setting out would never run out for a unit
+    /// whose sight of home came and went.
     ///
     /// On a mesh with heights a unit is at home only on its home's level: it
     /// is within the reach on the plan, and its height and the height of its
@@ -1815,25 +1867,14 @@ impl Agent {
             if at_home(mesh, self.mover.at, apart, arrive, level) {
                 self.homing = false;
                 self.quiet = 0;
+                self.home_from = None;
                 return;
             }
             let left = (apart.unsigned_abs().isqrt() / 1000) as i64;
-            if left + i64::from(arrive) < self.home_best {
-                self.home_best = left;
-                self.home_idle = 0;
-            } else {
-                self.home_idle += 1;
-            }
-            if self.home_idle >= settings.home_patience {
-                self.stuck = Stuck::GiveUp;
-            } else {
-                if self.band.is_some() && self.home_idle == settings.home_swap_after {
-                    self.stuck = Stuck::Swap;
-                }
-                if !sees_home(mesh, self.mover.at, home, level) {
-                    self.homing = false;
-                    self.waiting = true;
-                }
+            self.count_tick(left, settings);
+            if self.stuck != Stuck::GiveUp && !sees_home(mesh, self.mover.at, home, level) {
+                self.homing = false;
+                self.waiting = true;
             }
         } else if !at_home(
             mesh,
@@ -1853,12 +1894,21 @@ impl Agent {
                 self.homing = true;
                 self.fresh = false;
                 self.waiting = false;
-                self.home_best = (apart.unsigned_abs().isqrt() / 1000) as i64;
-                self.home_idle = 0;
+                // It goes on with the count of its walks to this home, if it
+                // has one and has not been pushed further off since. The tick
+                // in which it sets out again is one of walking too, so that a
+                // walk which is stopped in the next tick counts.
+                let left = (apart.unsigned_abs().isqrt() / 1000) as i64;
+                let further = i64::from(settings.home_reach);
+                match self.home_from {
+                    Some(from) if left <= from + further => self.count_tick(left, settings),
+                    _ => self.start_count(left),
+                }
             }
         } else {
             self.quiet = 0;
             self.fresh = false;
+            self.home_from = None;
         }
     }
 }
@@ -2230,6 +2280,7 @@ impl Crowd {
             waiting: false,
             homing: false,
             quiet: 0,
+            home_from: None,
             home_best: 0,
             home_idle: 0,
             band: None,
@@ -2540,6 +2591,7 @@ impl Crowd {
         agent.walls_valid = false;
         agent.home = Some(at.point);
         agent.home_ground = HomeGround::Of(at.poly);
+        agent.home_from = None;
         agent.swaps = 0;
         agent.stopped = false;
         agent.rested = 0;
@@ -3097,6 +3149,8 @@ fn swap_homes(settings: &CrowdSettings, agents: &mut [Agent]) {
             let agent = &mut agents[i];
             agent.homing = false;
             agent.quiet = 0;
+            // A member that rests and tries again has its patience again.
+            agent.home_from = None;
             agent.stopped = stops;
             if !member {
                 agent.home = Some(agent.mover.at.point);
@@ -3180,6 +3234,7 @@ fn swap_with_mate(settings: &CrowdSettings, agents: &mut [Agent], slot: usize) -
         agent.swapped = true;
         agent.homing = false;
         agent.quiet = 0;
+        agent.home_from = None;
         agent.home_best = 0;
         agent.home_idle = 0;
         agent.stopped = false;
@@ -3928,6 +3983,7 @@ fn update_routes(
                     Some(&height) => HomeGround::Height(height),
                     None => HomeGround::Of(agent.mover.at.poly),
                 };
+                agent.home_from = None;
                 agent.swaps = 0;
                 agent.stopped = false;
             }
@@ -4067,14 +4123,13 @@ fn swap_spots(agents: &mut [Agent], meshes: &[&NavMesh], gap: Coord, slot: usize
         };
         mate.homing = sees_home(mesh, mate.mover.at, own.point, level);
         mate.waiting = false;
-        mate.home_best = if mate.homing {
-            (apart_from(mate.mover.exact(), own.point)
-                .unsigned_abs()
-                .isqrt()
-                / 1000) as i64
+        if mate.homing {
+            let left = apart_from(mate.mover.exact(), own.point);
+            mate.start_count((left.unsigned_abs().isqrt() / 1000) as i64);
         } else {
-            0
-        };
+            mate.home_from = None;
+            mate.home_best = 0;
+        }
         return true;
     }
 }
@@ -5231,6 +5286,121 @@ mod tests {
         scene.run(5);
         assert!(scene.crowd.agents[0].homing);
         assert!(dist(scene.places()[0], there.point) < dist(before, there.point));
+    }
+
+    // -------------------------------- the count of a unit's patience
+    //
+    // Where a home is set by the crowd itself, and where it is not set at all:
+    // the rest of the count is tested in the `homing` tests.
+
+    #[test]
+    fn a_member_that_rests_and_tries_again_has_its_whole_patience_each_time() {
+        // As `nothing_swaps_while_the_group_is_still_walking`, with a tenth
+        // member that is so slow that the unit walled out has time for several
+        // tries while the group walks. Each is of 60 ticks or more, its
+        // patience: the count of one try is not carried into the next.
+        let settings = CrowdSettings {
+            home_patience: 60,
+            ..CrowdSettings::default()
+        };
+        let mut scene = Scene::new(1, settings, false);
+        let far = scene.crowd.add(
+            AgentSpec {
+                layer: 0,
+                limits: crate::Kinematics::per_second(500, 500, 5_000, 10_000, 6_000, 20),
+                weight: 1,
+            },
+            scene.mesh.nearest(p(39_000, 3000), 0).unwrap(),
+            Angle::ZERO,
+        );
+        let mut members = scene.units.clone();
+        members.push(far);
+        let mut places: Vec<Location> = scene
+            .spots
+            .iter()
+            .map(|&spot| scene.mesh.nearest(spot, 0).unwrap())
+            .collect();
+        places.push(scene.mesh.nearest(p(1000, 3000), 0).unwrap());
+        let route = scene.mesh.find_path_toward(CENTRE, CENTRE, 500).unwrap();
+        let group = scene
+            .crowd
+            .move_group(&[&scene.mesh], &members, route, &places)
+            .unwrap();
+        scene.run(5);
+        scene.push_out(0, 1);
+        let (mut tries, mut walked) = (Vec::new(), 0);
+        for _ in 0..600 {
+            scene.run(1);
+            if scene.crowd.agents[0].homing {
+                walked += 1;
+            } else if walked > 0 {
+                tries.push(walked);
+                walked = 0;
+            }
+        }
+        assert!(scene.crowd.members(group).is_some(), "the group was done");
+        assert!(tries.len() >= 3, "{tries:?}");
+        assert!(tries.iter().all(|&ticks| ticks >= 60), "{tries:?}");
+    }
+
+    #[test]
+    fn a_pairing_with_another_spot_ends_the_count_and_one_with_the_same_does_not() {
+        let mut scene = Scene::new(1, CrowdSettings::default(), false);
+        let first = scene.mesh.nearest(scene.spots[1], 0).unwrap();
+        let second = scene.mesh.nearest(scene.spots[2], 0).unwrap();
+        let agent = &mut scene.crowd.agents[0];
+        agent.take_pair(&scene.mesh, Some(first));
+        agent.start_count(1500);
+        agent.take_pair(&scene.mesh, Some(first));
+        assert_eq!(agent.home_from, Some(1500));
+        agent.take_pair(&scene.mesh, Some(second));
+        assert_eq!(agent.home_from, None);
+    }
+
+    #[test]
+    fn a_swap_of_homes_ends_the_count_of_both_units() {
+        // The unit that is pushed out of the centre swaps homes with the mate
+        // below it: what either had counted was of walks to another home.
+        let mut scene = Scene::new(1, CrowdSettings::default(), true);
+        scene.push_out(0, 1);
+        for agent in &mut scene.crowd.agents {
+            agent.start_count(1500);
+        }
+        let settings = scene.crowd.settings;
+        assert!(swap_with_mate(&settings, &mut scene.crowd.agents, 0));
+        let ended: Vec<bool> = scene
+            .crowd
+            .agents
+            .iter()
+            .map(|agent| agent.home_from.is_none())
+            .collect();
+        assert!(ended[0]);
+        assert_eq!(ended.iter().filter(|&&ended| ended).count(), 2);
+    }
+
+    #[test]
+    fn a_mate_that_a_swap_of_spots_sends_off_counts_from_where_it_is() {
+        // The second swap of
+        // `a_member_that_stopped_tries_again_when_it_is_given_a_route_or_a_spot`:
+        // the mate sets out in the tick of the swap, and its count begins
+        // there, at its distance from the new spot.
+        let (mut scene, _, far, _) = stopped_in_an_open_group();
+        for &id in &scene.units[1..] {
+            scene.crowd.set_firm(id, true);
+        }
+        let place = scene.mesh.nearest(p(30_000, 10_000), 0).unwrap();
+        let there = scene.crowd.spot(far).unwrap();
+        scene.crowd.place(far, place);
+        let route = scene.mesh.find_path_between(place, there).unwrap();
+        assert!(scene.crowd.set_member_route(far, route));
+        let slot = scene.crowd.slot(far).unwrap();
+        assert!(ask(&mut scene, slot, true));
+        let mate = &scene.crowd.agents[0];
+        assert!(mate.homing);
+        let left = dist(mate.mover.at.point, there.point);
+        assert!((mate.home_best - left).abs() <= 1, "{}", mate.home_best);
+        assert_eq!(mate.home_from, Some(mate.home_best));
+        assert_eq!(mate.home_idle, 0);
     }
 
     #[test]

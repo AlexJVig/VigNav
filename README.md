@@ -1211,14 +1211,25 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   than `follow.arrive_reach` (100 mm), not `home_reach`, once, and after that
   one setting out it is as any unit that goes home. Until it has set out it
   does not wait for a unit that is getting nowhere (see Closing up).
-  A unit that gets no nearer by 100 mm in `home_patience` (200) ticks takes the
-  place it is at for its home, unless it can swap (see below). A member of a
-  group that is not done keeps its home, as a rule its spot. While a mate of its
-  group is on its way it rests and tries again. When its patience runs out and
-  no mate of its group is on a route that is `Moving`, it stops trying: it is at
-  rest where it stands, and a unit going home goes round it as it goes round one
-  in its place. It tries again when its group is done or ended, when it leaves
-  the group, or when it gets a new route or spot. `Crowd::home` gives a unit's
+  A unit that walks for `home_patience` (200) ticks without getting 100 mm
+  nearer than it has been takes the place it is at for its home, unless it can
+  swap (see below). The ticks are counted over all its walks to that home, not
+  over one. A unit can stop short of home and set out again, as it does when it
+  loses sight of home or is told to stand firm: the count, and the nearest it
+  has got, go on. Ticks in which it does not walk are not counted, and the tick
+  in which it sets out again is. So what it gains over several walks adds up,
+  and a unit whose sight of home comes and goes still comes to rest. The count
+  ends when the unit is at home again, when it gives up, and when its home is
+  set again: it arrives, it is placed, it swaps homes or spots, or closing up
+  pairs it with another spot. And a unit that sets out from more than
+  `home_reach` further off than where its count began has been pushed off
+  again, and counts from there. A member of a group that is not done keeps its
+  home, as a rule its spot. While a mate of its group is on its way it rests
+  and tries again, with all its patience. When its patience runs out and no mate
+  of its group is on a route that is `Moving`, it stops trying: it is at rest
+  where it stands, and a unit going home goes round it as it goes round one in
+  its place. It tries again when its group is done or ended, when it leaves the
+  group, or when it gets a new route or spot. `Crowd::home` gives a unit's
   home. On open ground, 100 ticks after the time is up, 88 per
   cent of the units that arrived, each to a goal of its own, are within 200 mm
   of their goals (42.5 per cent before), the median 3 mm (381 mm), and 3 per
@@ -1313,31 +1324,31 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   that came after it can find the spot closed in: with spots 100 mm apart
   edge to edge a unit cannot pass between two, and the unit that holds each
   has arrived and is where it belongs. So a member that is going home and
-  gets no nearer by 100 mm in `home_swap_after` (20) ticks, and again when it
-  would give up, asks a mate to swap homes with it. Mates are the units of its
-  *band*: the group it was last sent with, kept until it is given a route or
-  stopped, also after the group is gone, so units sent alone have none and
-  never swap. A mate is one that walks on the same layer as the unit (a home
-  is a point, and a point of one class's ground need not be ground for another
-  class: a unit that took the home of a mate of another layer could have no
-  sight of it over its own mesh, and would wait for ever), at rest, not going
-  home, not standing firm, with a home, whose home the unit is nearer to than
-  its own, and such that the two together are nearer their homes after the swap
-  than before (the squares of the distances sum to less); of these the unit
-  takes the one whose home is nearest to it. The mate, now away from home, goes
-  there when it is quiet, and may swap in its turn, so the hole is passed
+  gets no nearer by 100 mm in `home_swap_after` (20) ticks of walking, and
+  again when it would give up, asks a mate to swap homes with it. Mates are the
+  units of its *band*: the group it was last sent with, kept until it is given
+  a route or stopped, also after the group is gone, so units sent alone have
+  none and never swap. A mate is one that walks on the same layer as the unit
+  (a home is a point, and a point of one class's ground need not be ground for
+  another class: a unit that took the home of a mate of another layer could
+  have no sight of it over its own mesh, and would wait for ever), at rest, not
+  going home, not standing firm, with a home, whose home the unit is nearer to
+  than its own, and such that the two together are nearer their homes after the
+  swap than before (the squares of the distances sum to less); of these the
+  unit takes the one whose home is nearest to it. The mate, now away from home,
+  goes there when it is quiet, and may swap in its turn, so the hole is passed
   outward one mate at a time. A unit swaps at most `home_swaps` (8) times
   between setting its home by arriving, `place`, giving up or a pairing of
-  closing up (below), so a chain ends,
-  and `home_swaps` 0 turns swapping off. Swaps are made only once the group has
-  arrived, and with closing up, only once it is closed up: while it walks a
-  swap took mates out of spots that others had still
-  to reach, and in the groups given new routes 433 of 480 units arrived where
-  437 do. The one step of a tick that depends on the order of the units is this
-  one: units that ask are taken in ascending id order, and a unit swaps once a
-  tick at most. It allocates nothing. A member may end on another member's
-  spot, and `Crowd::spot` is `None` by then. (A member that is still walking
-  can swap *spots* with a mate that has arrived: Swapping spots, above.)
+  closing up (below), so a chain ends, and `home_swaps` 0 turns swapping off.
+  Swaps are made only once the group has arrived, and with closing up, only
+  once it is closed up: while it walks a swap took mates out of spots that
+  others had still to reach, and in the groups given new routes 433 of 480
+  units arrived where 437 do. The one step of a tick that depends on the order
+  of the units is this one: units that ask are taken in ascending id order, and
+  a unit swaps once a tick at most. It allocates nothing. A member may end on
+  another member's spot, and `Crowd::spot` is `None` by then. (A member that is
+  still walking can swap *spots* with a mate that has arrived: Swapping spots,
+  above.)
 - **New routes for members.** `Crowd::spot` gives the spot a member was sent
   to (with `spot_swap_after` above 0, the one it has now: see Swapping spots),
   and `Crowd::set_member_route` gives it a route, from where it is to its
@@ -2043,6 +2054,17 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
     than that can be missed. Only units so wide that two radii less
     `follow.arrive_reach` are more than `reach` can be on a home from so far.
   - *`home_quiet` 0* turns the rule off: such a unit sets out without counting.
+- **Patience over several walks.** A unit's patience is counted over all its
+  walks to a home (see Going home), and two things follow.
+  - *A push between two walks can leave little of it.* A unit that is pushed
+    back while it does not walk, to no more than `home_reach` further off than
+    where its count began, has what is left of its patience to get nearer than
+    it had been. With little left it can give up on the way, as a unit that is
+    pushed back while it walks can.
+  - *A unit that barely walks takes long to give up.* One that is stopped in
+    the tick after it sets out counts one tick for each setting out. A unit
+    that is released for 21 ticks and told to stand firm for 21, by turns,
+    walks in one tick of 42, and its 200 ticks of patience take 8,400 or more.
 - **The overlap bars are noisy.** The tests of `random` hold their bars on
   overlaps over 12 maps a run, and one pair can decide a run. Measured once on
   36 maps, slowing units break some of those bars of 100 mm: 145 mm in the
@@ -3075,6 +3097,13 @@ Rust 1.98 or newer, edition 2024; the toolchain is pinned in
     order before and 115 after, which chance explains. There is no new setting
     or event, no recorded fingerprint changed, and no test that was there
     before gives another result.
+    0.12.2 also counts a unit's patience over all its walks to a home, and not
+    afresh at each setting out. A game showed it: a unit whose sight of its
+    home came and went, as ground to keep off was laid and lifted near it, set
+    out, stopped and set out again, and never gave up. See Going home under
+    Crowds, and Patience over several walks under Limits. There is again no new
+    setting or event, no recorded fingerprint changed, no count of the timing
+    example changed, and no test that was there before gives another result.
 13. **Later.** Heights for generated meshes; slopes that slow a unit or lengthen
     a route; a fixed least turning radius and a reverse gear; an approach to a
     spot that brakes for the turn ahead, so that a driving unit does not pass
@@ -3128,7 +3157,7 @@ The suite lives in `tests/suite/`, one module per flow:
 | `turning_groups` | The four group runs of `random`, each on the same 12 maps with every unit slowing for its turns and with every unit driving through them, with a pivot of a half turn and of a quarter turn, and the two runs on open ground also with the same units sent one by one. With a half turn no two units, of one group or of two, stay overlapped for 11 ticks running by more than 100 mm; with a quarter turn, by more than 150 mm. On open ground, with a half turn no fewer units arrive in groups than one by one, and with a quarter turn no more than 10 fewer. Over the four runs together, with a half turn at least 50 more units arrive in groups than slowing ones, and with a quarter turn no fewer |
 | `turning_town` | The three towns of `town`, with no new routes and with them, with every unit of both classes slowing and driving, with a pivot of a half turn and of a quarter turn. With new routes, with a half turn at least 59 of 60 units arrive in each town on no more than three quarters of the new routes of slowing units; with a quarter turn no fewer arrive in each town, and over the three no more than three quarters of the new routes are given. With no new routes, over the three towns at least 8 more units arrive with a half turn than slowing, and no fewer with a quarter turn, and in no town more than 2 fewer. From the 300th tick on, driving units are 100 mm deep in no more than twice as many pairs as slowing units with no new routes, and in no more than half as many again with them |
 | `overlap` | The counts that `turning_crowds`, `turning_groups` and `turning_town` make of a run, with known answers: what a pair stayed overlapped by for 11 ticks running, the pairs that held 50 and 100 mm, the ticks of a pair 100 mm deep, some pairs only, and from a given tick on |
-| `homing` | A unit going home: its home from where it starts, from a route's end, from `place` and with none while it is on a route; a unit pushed aside that waits for quiet and goes back; one that never gets quiet; no event while it goes; no sight of home; a crowd passing; members after their group is gone; giving up and taking its place; and two runs the same |
+| `homing` | A unit going home: its home from where it starts, from a route's end, from `place` and with none while it is on a route; a unit pushed aside that waits for quiet and goes back; one that never gets quiet; no event while it goes; no sight of home; a crowd passing; members after their group is gone; giving up and taking its place; and two runs the same. The count of its patience over several walks: a unit that cannot get home gives up in a bounded time when its sight of home comes and goes, and when it is told to stand firm as soon as it sets out; one that gets nearer in walks too short to gain 100 mm each is not given up; and a unit counts afresh when it is pushed further off, has come back, is placed or is sent off |
 | `firm` | Units that stand firm (`set_firm`). On open ground, for the three kinds of unit of `turning`, each slowing for its turns and driving with a pivot of a half turn: a walker sent past one, dead centre and 1 to 3 radii to the side, which is not moved, and the walker gets past with at most one new route, and no more than 11 % later than with no unit told where it needs none; a walker sent to where one stands or near it, which arrives where there is room for it and otherwise reports `Stalled` beside it, overlapping nothing; and lines of 8 and blocks of 25 of them with 24 and 25 walkers sent through, on straight routes and on routes round `Avoid` areas, none of them moved, at least 427 of 432 walkers past the lines and 290 of 300 past the blocks on the routes round and 407 and 265 on the straight ones, no walker more than 768 mm inside one on the routes round and 1956 mm on the straight ones, and none more than 1 mm inside one at the end. Each of these 138 cases is also run with units of weight 100, not told, in their place, and every unit is in the same place at every tick. A unit told to stand firm off its place, which does not walk home until it is released and then goes as one never told; one told on its way home, which stops; a unit sent while firm, which goes as any unit does and stands firm again where it arrives; two firm units that overlap, at rest as long and one longer, and one that the game puts on the other; a firm mate that no swap of spots takes; units that are not in the crowd; and the same run twice, and on ground moved by an offset |
 | `sides` | Units on sides (`set_side`). The 138 cases of `firm` with the units that stand on side 1 and the walkers on side 2, tick for tick beside the same with the units that stand told to stand firm: every unit is in the same place at every tick. Every unit on side 7 beside nothing set, and sides 9 and 4 beside 1 and 2, tick for tick, on six of those cases and on a crowd of `random` in a maze. A unit at rest passed by a walker of its own side, which moves it as with no sides, and by one of another, which does not move it; two units of two sides that come to rest or are added against each other, of which the one that was there holds, and two added together, which share the push by weight; a unit that makes way for its own beside a third of another side, which it goes round without touching where the third has been at rest longer (by one tick) or stands firm, and steps into where the two have been at rest as long; where the third came to rest later, the third gets out of the unit's way; six units of another side round a unit, which use up none of its neighbours where it leaves them out, and all of them where they have been at rest longer or stand firm; a firm unit and a walker of one side; a side changed as a unit is about to make way, which then holds; units that are not in the crowd; the two armies of the timing example on two sides, which cross as they do on none, tick for tick, with 271 arrivals and 361 new routes; and the same run twice, and on ground moved by an offset |
 | `sides_crowds` | Units on sides in crowds, and groups among units that stand. The five crowd runs of `random`, 12 maps each, with every second unit on side 1 and the others on side 2 and no area under any: at least 1600 of 2400 units arrive, at most 40 pairs stay 100 mm deep, and the worst overlap that lasts is at most 750 mm. With every unit on side 7: 1760 arrive with 542 new routes, as with no sides, and every map runs tick for tick as `random` runs it. One map of two sides run twice. Groups of 24 or 25 sent onto and through lines and blocks of units at rest, in 8 scenes of `firm`: no unit that stands moves, and a group goes the same among units of another side as among firm units of its own; sent onto, 86 of 196 spots are on a unit that stands, no group is done, and every member that has not arrived ends `Stalled`; with an `Avoid` square under each unit that stands, no spot is on a unit or in a square, at least 165 of 196 members arrive, the route to the group ends up to 43.75 m from the goal, and a reach of 500 mm gives `GoalOffMesh` in 7 of the 8; and ceilings on the overlaps with units that stand and between members. Sent onto them with spots that keep off (`spots_round_where` with `Crowd::taken`) and no squares: no spot on a unit, 172 places refused, at least 148 of 196 members arrive (153), at least 2 of the 8 groups are done, ceilings on the overlaps, and the same run among firm units; sent through them, the test refuses no place and the spots are those of `spots_round`. All 40 of these runs carried on 4,000 ticks with no new route, in which no unit changes place in the last 500; and one of them by itself, in which a member waits 4.6 m from its spot, on which two units that stand are. Groups sent onto the units that stand in the same 8 scenes, with and without the areas, in a crowd of `CrowdSettings::for_groups`: all 392 members arrive and all 16 groups are done, with no report and so no route from the game, 202 of them beside their spots; these counts are exact, and there are floors of 385 members and 15 groups; no unit says `Arrived` from further than the reach from its home; and each run ends at rest. Three of the runs are also held by the tick in which their group is done (602, 339 and 1,055) and the furthest arrival (27.7, 2.9 and 12.5 m off, none further than 8 radii). The 16 runs through the units are not in the suite: their figures, measured once, are under Arriving beside in Limits |
@@ -3196,8 +3225,12 @@ its patience runs out, though a unit of another group is walking, keeps its
 home, and does not set out again. It stays stopped while a mate walks, and it
 is stopped no longer when its group is done, disbanded or ended by `stop`, when
 it leaves the group, when the game places it or gives it a new route, or when a
-swap of spots takes it as the mate. The test for a unit held up (see Waiting)
-is tested there too, on bodies put where each case needs them: ahead, behind,
+swap of spots takes it as the mate. There too are the counts of a unit's
+patience that only the crowd's own code sets: a member that rests and tries
+again has all of it each time, a pairing of closing up with another spot begins
+a new count, and so does a swap of spots for the mate that sets out. The test
+for a unit held up (see Waiting) is tested there too, on bodies put where each
+case needs them: ahead, behind,
 head on, across, at rest, and each distance at its edge. The count of waiting
 ticks is tested in `src/follow.rs`. Arriving beside is tested in
 `src/crowd.rs`: off at 0 and just inside and outside the reach; a unit at rest

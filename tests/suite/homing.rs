@@ -437,3 +437,343 @@ fn units_going_home_are_the_same_in_every_run() {
     }
     assert_eq!(a.events, b.events);
 }
+
+// ------------------------------------------- the count of a unit's patience
+//
+// A unit that goes home can stop without coming home, when it loses sight of
+// its home or is told to stand firm, and set out again for the same home. Its
+// patience is counted over all those walks, and afresh only when it has been
+// at home, when its home is set again, when it gives up, or when it has been
+// pushed further off.
+
+/// Half the side, in millimetres, of the square of avoided ground that
+/// [`hide`] lays round a home. The home is in it and a unit that has not yet
+/// come within 200 mm of its home is out of it, so such a unit has no sight of
+/// the home while the square is there: sight does not step up onto ground that
+/// costs more.
+const PATCH: Coord = 200;
+
+/// Lays avoided ground round `home`.
+fn hide(mesh: &mut NavMesh, crowd: &mut Crowd, home: Point) -> ObstacleId {
+    let (x, y) = (home.x, home.y);
+    let square = [
+        p(x - PATCH, y - PATCH),
+        p(x + PATCH, y - PATCH),
+        p(x + PATCH, y + PATCH),
+        p(x - PATCH, y + PATCH),
+    ];
+    let patch = mesh.add_obstacle(&square, ObstacleKind::Avoid).unwrap();
+    crowd.obstacles_changed();
+    patch
+}
+
+/// Takes up what [`hide`] laid.
+fn show(mesh: &mut NavMesh, crowd: &mut Crowd, patch: ObstacleId) {
+    assert!(mesh.remove_obstacle(patch));
+    crowd.obstacles_changed();
+}
+
+/// Runs `ticks` ticks in which `home` is in sight for `shown` ticks and hidden
+/// for `hidden` ticks, by turns. Returns the number of the last tick in which
+/// `unit` changed place, and in how many ticks it did.
+fn run_flickering(
+    mesh: &mut NavMesh,
+    crowd: &mut Crowd,
+    unit: AgentId,
+    home: Point,
+    (shown, hidden): (u32, u32),
+    ticks: u32,
+) -> (u32, u32) {
+    let mut events = Vec::new();
+    let mut patch = None;
+    let (mut last, mut moves) = (0, 0);
+    let mut at = crowd.agent(unit).unwrap().at;
+    for tick in 0..ticks {
+        match tick % (shown + hidden) {
+            0 => {
+                if let Some(patch) = patch.take() {
+                    show(mesh, crowd, patch);
+                }
+            }
+            phase if phase == shown => patch = Some(hide(mesh, crowd, home)),
+            _ => {}
+        }
+        crowd.tick(&[mesh], &mut events);
+        assert!(events.is_empty(), "tick {tick}: {events:?}");
+        let now = crowd.agent(unit).unwrap().at;
+        if now != at {
+            (last, moves) = (tick + 1, moves + 1);
+            at = now;
+        }
+    }
+    if let Some(patch) = patch {
+        show(mesh, crowd, patch);
+    }
+    (last, moves)
+}
+
+/// A unit that has been pushed more than a metre off `home` by a walker that
+/// has gone on by, and waits for it to be quiet.
+fn pushed_off(settings: CrowdSettings) -> (NavMesh, Crowd, AgentId, Point) {
+    let (mesh, mut crowd, unit, walker, home) = walker_through_a_unit(settings);
+    let mut events = Vec::new();
+    for _ in 0..400 {
+        crowd.tick(&[&mesh], &mut events);
+        if dist(crowd.agent(unit).unwrap().at.point, home) > 1000
+            && crowd.agent(walker).unwrap().at.point.x > home.x + 6000
+        {
+            break;
+        }
+    }
+    assert!(dist(crowd.agent(unit).unwrap().at.point, home) > 1000);
+    // The walker goes, so that nothing of it is left in what follows.
+    assert!(crowd.remove(walker));
+    (mesh, crowd, unit, home)
+}
+
+/// A unit that walks 10 mm a tick at most, so that its walks are long beside a
+/// patience of [`SHORT`] ticks.
+fn slow_limits() -> Kinematics {
+    Kinematics::per_second(500, 200, 5_000, 10_000, 6_000, 20)
+}
+
+/// A patience that a slow unit walking a metre outlasts many times over, in
+/// which it gets 300 mm nearer.
+const SHORT: u32 = 30;
+
+fn short_patience() -> CrowdSettings {
+    CrowdSettings {
+        home_patience: SHORT,
+        ..CrowdSettings::default()
+    }
+}
+
+/// How far `unit` is from `point`, in millimetres.
+fn off(crowd: &Crowd, unit: AgentId, point: Point) -> i64 {
+    dist(crowd.agent(unit).unwrap().at.point, point)
+}
+
+/// Runs until `unit` is no further than `near` from `home`.
+fn walk_until(crowd: &mut Crowd, mesh: &NavMesh, unit: AgentId, home: Point, near: i64) {
+    let mut events = Vec::new();
+    let mut ticks = 0;
+    while off(crowd, unit, home) > near {
+        assert!(ticks < 2000, "{} mm off", off(crowd, unit, home));
+        crowd.tick(&[mesh], &mut events);
+        ticks += 1;
+    }
+}
+
+/// Asserts that `unit` walks all the way to `home`, and still has it.
+fn comes_home(crowd: &mut Crowd, mesh: &NavMesh, unit: AgentId, home: Point) {
+    let mut events = Vec::new();
+    for _ in 0..1000 {
+        crowd.tick(&[mesh], &mut events);
+    }
+    assert_eq!(crowd.home(unit), Some(home), "it gave up");
+    let left = off(crowd, unit, home);
+    assert!(left <= 100, "{left} mm off");
+}
+
+/// Moves `unit` further from `from` by some 900 mm: a unit is put 100 mm from
+/// its middle, on the side of `from`, and told to stand firm, so that the
+/// whole of the push is `unit`'s, and then taken away again.
+fn shove(crowd: &mut Crowd, mesh: &NavMesh, unit: AgentId, from: Point) {
+    let at = crowd.agent(unit).unwrap().at.point;
+    let gap = dist(at, from);
+    let toward = |a: Coord, b: Coord| a + (i64::from(b - a) * 100 / gap) as Coord;
+    let post = add(crowd, mesh, p(toward(at.x, from.x), toward(at.y, from.y)));
+    crowd.set_firm(post, true);
+    let mut events = Vec::new();
+    for _ in 0..10 {
+        crowd.tick(&[mesh], &mut events);
+    }
+    assert!(crowd.remove(post));
+}
+
+#[test]
+fn a_unit_whose_sight_of_home_comes_and_goes_still_gives_up() {
+    // Its home is in sight for 20 ticks and then not for 20, over and over, and
+    // another unit has come to rest on it, so it cannot get there.
+    const PERIOD: u32 = 20;
+    let settings = CrowdSettings::default();
+    let (mut mesh, mut crowd, unit, home) = pushed_off(settings);
+    let other = add(&mut crowd, &mesh, home);
+    let (last, _) = run_flickering(&mut mesh, &mut crowd, unit, home, (PERIOD, PERIOD), 4000);
+    // It walks only in the ticks in which it sees its home, one in two, and its
+    // patience is counted in those. So it has walked the 200 ticks of its
+    // patience in 400 ticks. To that come two turns of the flicker (80 ticks)
+    // for the walk up to the other unit, in which it still gets nearer, and
+    // the 20 quiet ticks before the first walk.
+    let bound = 2 * settings.home_patience + 4 * PERIOD + settings.home_quiet;
+    assert!(
+        last <= bound,
+        "it last moved in tick {last}, past the bound of {bound}"
+    );
+    // It took the place it was at for its home, as it says it does, and rests
+    // there.
+    let new = crowd.home(unit).unwrap();
+    assert_ne!(new, home);
+    let left = off(&crowd, unit, new);
+    assert!(left <= i64::from(settings.home_reach), "{left} mm off");
+    assert_eq!(crowd.home(other), Some(home));
+}
+
+#[test]
+fn a_unit_that_gets_nearer_keeps_going_home_however_long_it_takes() {
+    // Its home is in sight for 5 ticks and then not for 15. At 10 mm a tick it
+    // gets no 100 mm nearer in one of those walks: what it gains over several
+    // counts, and it is never given up.
+    let (mut mesh, mut crowd, unit, home) = pushed_off(short_patience());
+    assert!(crowd.set_limits(unit, slow_limits()));
+    let (_, moves) = run_flickering(&mut mesh, &mut crowd, unit, home, (5, 15), 4000);
+    assert_eq!(crowd.home(unit), Some(home), "it gave up");
+    let left = off(&crowd, unit, home);
+    assert!(left <= 100, "{left} mm off");
+    // It walked for far longer than its patience.
+    assert!(moves > 3 * SHORT, "{moves}");
+}
+
+#[test]
+fn a_unit_pushed_further_off_while_it_waits_has_its_whole_patience_again() {
+    let settings = short_patience();
+    let (mut mesh, mut crowd, unit, home) = pushed_off(settings);
+    assert!(crowd.set_limits(unit, slow_limits()));
+    let first = off(&crowd, unit, home);
+    // Half of the way home it loses sight of it, stops, and is pushed much
+    // further off than it was when it set out.
+    walk_until(&mut crowd, &mesh, unit, home, first / 2);
+    let patch = hide(&mut mesh, &mut crowd, home);
+    for _ in 0..3 {
+        shove(&mut crowd, &mesh, unit, home);
+    }
+    let second = off(&crowd, unit, home);
+    assert!(
+        second > first + i64::from(settings.home_reach) + 1000,
+        "{first} mm, then {second} mm"
+    );
+    show(&mut mesh, &mut crowd, patch);
+    // To get back to where it stopped takes far more than its patience.
+    comes_home(&mut crowd, &mesh, unit, home);
+}
+
+#[test]
+fn a_unit_that_came_back_and_is_pushed_again_has_its_whole_patience_again() {
+    let settings = short_patience();
+    let (mesh, mut crowd, unit, home) = pushed_off(settings);
+    assert!(crowd.set_limits(unit, slow_limits()));
+    let first = off(&crowd, unit, home);
+    comes_home(&mut crowd, &mesh, unit, home);
+    // Pushed off again, no further than the first time.
+    shove(&mut crowd, &mesh, unit, p(home.x + 2000, home.y));
+    let second = off(&crowd, unit, home);
+    assert!(
+        second > 700 && second <= first + i64::from(settings.home_reach),
+        "{first} mm, then {second} mm"
+    );
+    comes_home(&mut crowd, &mesh, unit, home);
+}
+
+#[test]
+fn a_unit_placed_while_its_walk_home_was_stopped_starts_afresh() {
+    let settings = short_patience();
+    let (mesh, mut crowd, unit, home) = pushed_off(settings);
+    assert!(crowd.set_limits(unit, slow_limits()));
+    let first = off(&crowd, unit, home);
+    walk_until(&mut crowd, &mesh, unit, home, 400);
+    // Told to stand firm it stops, short of home. It is then put by a unit
+    // that has stood firm for longer, which pushes it off the place it was put
+    // at, its new home.
+    crowd.set_firm(unit, true);
+    let new = p(10_000, 5000);
+    let post = add(&mut crowd, &mesh, p(new.x - 100, new.y));
+    crowd.set_firm(post, true);
+    let mut events = Vec::new();
+    for _ in 0..50 {
+        crowd.tick(&[&mesh], &mut events);
+    }
+    assert!(crowd.place(unit, standing(&mesh, new)));
+    for _ in 0..10 {
+        crowd.tick(&[&mesh], &mut events);
+    }
+    assert!(crowd.remove(post));
+    let second = off(&crowd, unit, new);
+    assert!(
+        second > 700 && second <= first + i64::from(settings.home_reach),
+        "{first} mm, then {second} mm"
+    );
+    crowd.set_firm(unit, false);
+    comes_home(&mut crowd, &mesh, unit, new);
+}
+
+#[test]
+fn a_unit_sent_off_while_its_walk_home_was_stopped_starts_afresh() {
+    // It arrives beside its goal, which a unit that stands firm is on, so its
+    // new home is some way from it, and it walks there when that unit goes.
+    let settings = CrowdSettings {
+        beside_reach: 2000,
+        ..short_patience()
+    };
+    let (mesh, mut crowd, unit, home) = pushed_off(settings);
+    let fast = typical_limits();
+    assert!(crowd.set_limits(unit, slow_limits()));
+    let first = off(&crowd, unit, home);
+    walk_until(&mut crowd, &mesh, unit, home, 400);
+    assert!(crowd.set_limits(unit, fast));
+    let goal = p(10_000, 5000);
+    let post = add(&mut crowd, &mesh, goal);
+    crowd.set_firm(post, true);
+    send(&mut crowd, &mesh, unit, goal);
+    let mut events = Vec::new();
+    let mut ticks = 0;
+    while !events.contains(&Event::Arrived(unit)) {
+        assert!(ticks < 2000, "it did not arrive");
+        crowd.tick(&[&mesh], &mut events);
+        ticks += 1;
+    }
+    assert!(crowd.set_limits(unit, slow_limits()));
+    assert_eq!(crowd.home(unit), Some(goal));
+    let second = off(&crowd, unit, goal);
+    assert!(
+        second > 700 && second <= first + i64::from(settings.home_reach),
+        "{first} mm, then {second} mm"
+    );
+    assert!(crowd.remove(post));
+    comes_home(&mut crowd, &mesh, unit, goal);
+}
+
+#[test]
+fn a_unit_told_to_stand_firm_as_soon_as_it_sets_out_still_gives_up() {
+    // Released for 21 ticks, of which it waits the first 20 for quiet, and then
+    // told to stand firm for 21: in each turn of 42 ticks it walks in one,
+    // the one in which it sets out. Another unit is on its home.
+    const HALF: u32 = 21;
+    let settings = short_patience();
+    let (mesh, mut crowd, unit, home) = pushed_off(settings);
+    let other = add(&mut crowd, &mesh, home);
+    let mut events = Vec::new();
+    let (mut last, mut at) = (0, crowd.agent(unit).unwrap().at);
+    for tick in 0..8000 {
+        if tick % HALF == 0 {
+            crowd.set_firm(unit, tick % (2 * HALF) == 0);
+        }
+        crowd.tick(&[&mesh], &mut events);
+        let now = crowd.agent(unit).unwrap().at;
+        if now != at {
+            (last, at) = (tick + 1, now);
+        }
+    }
+    // One tick of walking a turn. It starts a little more than a metre off,
+    // and the other unit keeps it a metre off, so it gets 100 mm nearer no
+    // more than twice: its patience of 30 runs out three times at most.
+    let bound = 3 * SHORT * 2 * HALF;
+    assert!(
+        last <= bound,
+        "it last moved in tick {last}, past the bound of {bound}"
+    );
+    let new = crowd.home(unit).unwrap();
+    assert_ne!(new, home);
+    let left = off(&crowd, unit, new);
+    assert!(left <= i64::from(settings.home_reach), "{left} mm off");
+    assert_eq!(crowd.home(other), Some(home));
+}
