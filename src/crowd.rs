@@ -2327,6 +2327,53 @@ impl Crowd {
         self.slot(id).map(|slot| self.agents[slot].side)
     }
 
+    /// Gives a unit new limits, as a game does with a unit that it slows or
+    /// speeds up while it lives. From the next [`tick`](Crowd::tick) the unit
+    /// moves by them. Returns whether the unit has them: `false`, and nothing
+    /// changes, if it is not in the crowd, or if `limits.radius` is not the
+    /// radius that it was added with. A radius belongs to the unit's layer,
+    /// whose mesh is cut for it, and to the spots that a group was given, so a
+    /// game that changes it [`remove`](Crowd::remove)s the unit and adds it
+    /// again.
+    ///
+    /// Nothing else about the unit changes: it keeps its route, its group, its
+    /// spot, its [home](Crowd::home), its [side](Crowd::set_side), whether it
+    /// stands [firm](Crowd::set_firm), and the ticks it has counted. Giving it
+    /// the limits it has changes nothing at all.
+    ///
+    /// The unit keeps the speed it has. From there it gains speed by the new
+    /// `accel` and loses it by the new `brake`, so a unit that is slowed
+    /// brakes to its new speed and does not jump to it. One with a `brake` of
+    /// 0 does not slow at all.
+    ///
+    /// A group goes at the speed of its slowest member (see
+    /// [`move_group`](Crowd::move_group)), and new limits for a member count
+    /// at once: a member that is slowed below the others slows them all, and
+    /// when the slowest is made faster the group goes at the speed of the
+    /// member that is slowest then.
+    pub fn set_limits(&mut self, id: AgentId, limits: Kinematics) -> bool {
+        let Some(slot) = self.slot(id) else {
+            return false;
+        };
+        let agent = &mut self.agents[slot];
+        if limits.radius != agent.spec.limits.radius {
+            return false;
+        }
+        // The limits it has: there is nothing to do, and no group to read.
+        if limits == agent.spec.limits {
+            return true;
+        }
+        agent.spec.limits = limits;
+        if let Some(group) = agent.group {
+            let at = self
+                .groups
+                .binary_search_by_key(&group, |g| g.id)
+                .expect("a unit's group is in the crowd");
+            limit(&mut self.agents, &self.groups[at].members);
+        }
+        true
+    }
+
     /// Whether a place is taken: whether a unit that [stands
     /// to](crate::crowd#sides) a unit of `side` would overlap a unit of
     /// `radius` put at `place`, which is a place on `meshes[layer]`. A unit

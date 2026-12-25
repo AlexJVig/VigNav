@@ -166,6 +166,10 @@
 //! firm](crate::crowd#standing-firm) and [Sides](crate::crowd#sides) in the
 //! crowd docs.
 //!
+//! [`Crowd::set_limits`] gives a unit that is in the crowd new limits, as a
+//! game needs for a unit that it slows or speeds up. The unit keeps its route
+//! and its group, and moves by them from the next tick.
+//!
 //! Units sent to one place together are a group. The mesh gives each a spot
 //! round the goal ([`NavMesh::spots_round`]), [`assign`] shares the spots out
 //! so that the walks are as short as they can be and none cross, and
