@@ -1811,10 +1811,61 @@ fn tidy((mut corners, mut tags): Shape) -> Option<Shape> {
             i += 1;
         }
     }
+    unfold(&mut corners, &mut tags);
     let doubled_area: i128 = (1..corners.len().saturating_sub(1))
         .map(|i| i128::from(cross(corners[0], corners[i], corners[i + 1])))
         .sum();
     (corners.len() >= 3 && doubled_area > 0).then_some((corners, tags))
+}
+
+/// How far, in millimetres, a corner of a shape cut from a polygon may lie
+/// outside the line of one of its edges before the shape counts as folded
+/// (see [`unfold`]).
+const FOLD: i64 = 4 * CONVEX_SLACK;
+
+/// Drops the corners at which rounding folded a shape back on itself, so that
+/// a corner of it lies more than [`FOLD`] outside the line of one of its
+/// edges. The edge that does this is short, and its direction is whatever
+/// rounding made of it, but [`Piece::contains`] takes the whole of its line:
+/// left in, a fold a millimetre or two long takes metres of ground out of the
+/// piece.
+fn unfold(corners: &mut Vec<Point>, tags: &mut Vec<Tag>) {
+    while corners.len() > 3 {
+        let n = corners.len();
+        let folds = |k: usize| {
+            let (u, v, w) = (corners[(k + n - 1) % n], corners[k], corners[(k + 1) % n]);
+            let turn = cross(u, v, w);
+            turn < 0 || (turn == 0 && dot(v, u, w) > 0)
+        };
+        // Most shapes turn left at every corner: nothing more to look at.
+        if !(0..n).any(folds) {
+            return;
+        }
+        let reach = i128::from(FOLD * FOLD);
+        let broken = |i: usize| {
+            let (a, b) = (corners[i], corners[(i + 1) % n]);
+            corners.iter().any(|&p| {
+                let side = i128::from(cross(a, b, p));
+                side < 0 && side * side > reach * i128::from(dist_sq(a, b))
+            })
+        };
+        // The corner to drop: one that folds, at an end of an edge that has a
+        // corner too far outside it.
+        let Some(k) = (0..n)
+            .filter(|&i| broken(i))
+            .flat_map(|i| [i, (i + 1) % n])
+            .find(|&k| folds(k))
+        else {
+            return;
+        };
+        // The edge that takes the place of two keeps the name of the longer.
+        let before = (k + n - 1) % n;
+        if dist_sq(corners[k], corners[(k + 1) % n]) > dist_sq(corners[before], corners[k]) {
+            tags[before] = tags[k];
+        }
+        corners.remove(k);
+        tags.remove(k);
+    }
 }
 
 #[cfg(test)]

@@ -168,6 +168,39 @@ fn two_obstacles_with_sides_all_but_in_line_put_no_wall_between_them() {
 }
 
 #[test]
+fn two_blocks_with_sides_within_millimetres_take_no_ground_from_open_places() {
+    // Two triangles, each corner of one a millimetre or two from a corner of
+    // the other: cutting the second along the sides of the first rounds some
+    // corners past their neighbours.
+    let first = [p(14_999, 4999), p(10 * M, 15 * M), p(5 * M, 10 * M)];
+    let second = [p(15_001, 4998), p(9998, 14_998), p(4998, 10 * M)];
+    let mut mesh = field();
+    for shape in [&first, &second] {
+        mesh.add_obstacle(shape, ObstacleKind::Blocked).unwrap();
+    }
+    // Every place half a metre or more clear of both triangles.
+    let clear = |q: Point| {
+        [&first, &second].iter().all(|shape| {
+            (0..3).any(|side| {
+                let (a, b) = (shape[side], shape[(side + 1) % 3]);
+                let length = f64::from(b.x - a.x).hypot(f64::from(b.y - a.y));
+                (cross(a, b, q) as f64) / length < -500.0
+            })
+        })
+    };
+    let start = mesh.locate(p(M, M)).map(|_| p(M, M)).unwrap();
+    for x in 1..20 {
+        for y in 1..20 {
+            let q = p(x * M - 130, y * M - 270);
+            if clear(q) {
+                assert!(mesh.locate(q).is_some(), "no ground at {q:?}");
+                assert!(mesh.find_path(start, q, 0).is_ok(), "no route to {q:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_bad_obstacle_is_refused_and_changes_nothing() {
     let mut mesh = field();
     let clockwise = [DIAMOND[3], DIAMOND[2], DIAMOND[1], DIAMOND[0]];
