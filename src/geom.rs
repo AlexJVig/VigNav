@@ -152,6 +152,28 @@ pub fn closest_on_segment(p: Point, a: Point, b: Point) -> Point {
     Point::new(a.x + offset(abx), a.y + offset(aby))
 }
 
+/// Whether the segment `a`-`b` has a point within `reach` of `p`, exactly.
+pub(crate) fn near_segment(a: Point, b: Point, p: Point, reach: i128) -> bool {
+    let length_squared = i128::from(dot(a, b, b));
+    let along = i128::from(dot(a, b, p));
+    let squared = |from: Point| {
+        let (dx, dy) = (
+            i128::from(p.x) - i128::from(from.x),
+            i128::from(p.y) - i128::from(from.y),
+        );
+        dx * dx + dy * dy
+    };
+    if along <= 0 || length_squared == 0 {
+        squared(a) <= reach * reach
+    } else if along >= length_squared {
+        squared(b) <= reach * reach
+    } else {
+        // The distance from the line is |cross| / |ab|.
+        let side = i128::from(cross(a, b, p));
+        side * side <= reach * reach * length_squared
+    }
+}
+
 /// The dot product of the vectors from `origin` to `a` and from `origin` to
 /// `b`. Exact for in-range points.
 pub fn dot(origin: Point, a: Point, b: Point) -> i64 {

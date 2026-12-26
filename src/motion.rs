@@ -23,7 +23,7 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 
 use crate::angle::Angle;
-use crate::geom::{Coord, Point, closest_on_segment, cross, dist, dot};
+use crate::geom::{Coord, Point, closest_on_segment, cross, dist, dot, near_segment};
 use crate::live::{Node, Piece};
 use crate::mesh::{CONVEX_SLACK, Location, NavMesh, PolyId};
 use crate::path::same_level;
@@ -894,28 +894,6 @@ fn along_wall(wall: (Point, Point), exact: (i64, i64), there: Point) -> (i32, i3
     let along = dx * wx + dy * wy;
     let part = |wall_axis: i128| (wall_axis * along / length_squared).clamp(-999, 999) as i32;
     (part(wx), part(wy))
-}
-
-/// Whether the segment `a`-`b` has a point within `reach` of `p`, exactly.
-fn near_segment(a: Point, b: Point, p: Point, reach: i128) -> bool {
-    let length_squared = i128::from(dot(a, b, b));
-    let along = i128::from(dot(a, b, p));
-    let squared = |from: Point| {
-        let (dx, dy) = (
-            i128::from(p.x) - i128::from(from.x),
-            i128::from(p.y) - i128::from(from.y),
-        );
-        dx * dx + dy * dy
-    };
-    if along <= 0 || length_squared == 0 {
-        squared(a) <= reach * reach
-    } else if along >= length_squared {
-        squared(b) <= reach * reach
-    } else {
-        // The distance from the line is |cross| / |ab|.
-        let side = i128::from(cross(a, b, p));
-        side * side <= reach * reach * length_squared
-    }
 }
 
 /// What a level-aware list of walls judges a wall by: the height of the ground

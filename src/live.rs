@@ -12,10 +12,18 @@
 //!
 //! A cost area cuts the polygons as any obstacle does, but the part under it
 //! stays ground, and each piece carries the cost of the ground it is.
+//!
+//! The corners of pieces are rounded to the millimetre, and a later cut
+//! crosses the rounded edges. Where two walls meet at a point, that alone can
+//! open a way between them, so near such a point corners are worked out from
+//! the true lines instead: see `Meetings`.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use crate::geom::{Coord, Point, closest_on_segment, cross, dist_sq, dot, split_point};
+use crate::geom::{
+    COORD_LIMIT, Coord, Point, closest_on_segment, cross, dist_sq, dot, near_segment, split_point,
+};
 use crate::mesh::{CONVEX_SLACK, MeshError, NavMesh, check_polygon};
 
 /// The cost of ordinary ground, in thousandths of the ordinary price: 1000, so
@@ -842,7 +850,15 @@ impl NavMesh {
             };
             let (a, b) = (shape[side], shape[(side + 1) % shape.len()]);
             // The tag of the cut is not read here.
-            inside = split(&corners, &tags, a, b, Tag::Cut(0, side as u32)).0;
+            inside = split(
+                &corners,
+                &tags,
+                a,
+                b,
+                Tag::Cut(0, side as u32),
+                |_, _, _, _| None,
+            )
+            .0;
         }
         let Some((part, _)) = inside else {
             return false;
@@ -914,10 +930,79 @@ impl NavMesh {
     /// added.
     fn recut(&mut self, polygon: usize) {
         let mut pieces = vec![self.whole(polygon)];
+        let meetings = self.meetings(polygon);
+        // The line an edge with this tag lies on.
+        let line_of = |tag: Tag| match tag {
+            Tag::Base(edge) => self.edge_points(edge as usize),
+            Tag::Cut(id, side) => side_of(&self.live.obstacles[&id].corners, side as usize),
+        };
         for id in &self.live.on_polygon[polygon] {
-            pieces = cut_out(pieces, *id, &self.live.obstacles[id]);
+            let obstacle = &self.live.obstacles[id];
+            pieces = cut_out(pieces, *id, obstacle, &meetings, line_of);
         }
         self.live.pieces[polygon] = pieces;
+    }
+
+    /// The points of `polygon` where two walls meet. Walls here are the sides
+    /// of the blocked obstacles on the polygon, and its edges with no polygon
+    /// beyond them. A meeting point is a corner of an obstacle that is on
+    /// another wall, or an end of such an edge that is on an obstacle.
+    ///
+    /// Only the polygon's own obstacles and edges are read, so its pieces
+    /// still depend only on which obstacles are down on it.
+    fn meetings(&self, polygon: usize) -> Meetings {
+        let obstacles: Vec<(u32, &Obstacle)> = self.live.on_polygon[polygon]
+            .iter()
+            .map(|&id| (id, &self.live.obstacles[&id]))
+            .filter(|(_, obstacle)| obstacle.kind == ObstacleKind::Blocked)
+            .collect();
+        if obstacles.is_empty() {
+            return Meetings(Vec::new());
+        }
+        let walls: Vec<(Point, Point)> = self
+            .edges_of(polygon)
+            .filter(|&edge| self.twin_of(edge).is_none())
+            .map(|edge| self.edge_points(edge))
+            .collect();
+        // By where they begin along x, so that a point need be tried only
+        // against those that begin no more than the widest of them before it.
+        let mut along_x = obstacles.clone();
+        along_x.sort_unstable_by_key(|&(id, obstacle)| (obstacle.lo.x, id));
+        let widest = along_x.iter().map(|(_, o)| o.hi.x - o.lo.x).max();
+        let widest = widest.unwrap_or(0);
+        // Whether `p` is on the boundary of an obstacle other than `but`.
+        let on_an_obstacle = |p: Point, but: Option<u32>| {
+            let first = along_x.partition_point(|(_, o)| o.lo.x < p.x.saturating_sub(widest));
+            along_x[first..]
+                .iter()
+                .take_while(|(_, o)| o.lo.x <= p.x)
+                .any(|&(id, other)| {
+                    Some(id) != but
+                        && p.x <= other.hi.x
+                        && (other.lo.y..=other.hi.y).contains(&p.y)
+                        && on_boundary(&other.corners, p)
+                })
+        };
+        // A corner far outside the polygon is of no use to it.
+        let (lo, hi) = self.box_of(polygon);
+        let slack = CONVEX_SLACK as Coord;
+        let close = |p: &Point| {
+            (lo.x - slack..=hi.x + slack).contains(&p.x)
+                && (lo.y - slack..=hi.y + slack).contains(&p.y)
+        };
+        let mut found = Vec::new();
+        for &(id, obstacle) in &obstacles {
+            found.extend(obstacle.corners.iter().copied().filter(|p| {
+                close(p)
+                    && (on_an_obstacle(*p, Some(id))
+                        || walls.iter().any(|&(a, b)| on_segment(a, b, *p)))
+            }));
+        }
+        let ends = walls.iter().flat_map(|&(a, b)| [a, b]);
+        found.extend(ends.filter(|&p| on_an_obstacle(p, None)));
+        found.sort_unstable();
+        found.dedup();
+        Meetings(found)
     }
 
     /// Works out afresh what every piece of a polygon opens onto: the other
@@ -1074,14 +1159,14 @@ impl Span {
         };
         let ((my_low, my_high), (their_low, their_high)) = (ends(self), ends(other));
         let low = match self.low.cmp(&other.low) {
-            std::cmp::Ordering::Greater => my_low,
-            std::cmp::Ordering::Less => their_low,
-            std::cmp::Ordering::Equal => my_low.min(their_low),
+            Ordering::Greater => my_low,
+            Ordering::Less => their_low,
+            Ordering::Equal => my_low.min(their_low),
         };
         let high = match self.high.cmp(&other.high) {
-            std::cmp::Ordering::Less => my_high,
-            std::cmp::Ordering::Greater => their_high,
-            std::cmp::Ordering::Equal => my_high.min(their_high),
+            Ordering::Less => my_high,
+            Ordering::Greater => their_high,
+            Ordering::Equal => my_high.min(their_high),
         };
         Some((low, high))
     }
@@ -1109,6 +1194,81 @@ fn merge(mut links: Vec<(u32, Link)>, corners: &[Point]) -> Vec<Link> {
     merged
 }
 
+/// The points of a polygon where two walls meet, in order and each once: see
+/// [`NavMesh::meetings`]. With none, the pieces are cut as they would be if
+/// there were no such list.
+///
+/// Nothing may pass between two walls that meet, but the pieces on the two
+/// sides of the point are cut from one another by rounded corners, and a
+/// corner a millimetre out is a way through. Two things keep that from
+/// happening. Within [`CONVEX_SLACK`] of such a point a corner is where the
+/// true lines cross, not where a rounded edge is crossed, and next to the
+/// point it is the point itself. And an obstacle with a tip there is cut from a
+/// piece even where the tip has no area left in whole millimetres.
+struct Meetings(Vec<Point>);
+
+impl Meetings {
+    /// The points from `low` to `high` along x.
+    fn between(&self, low: Coord, high: Coord) -> impl Iterator<Item = Point> {
+        let first = self.0.partition_point(|m| m.x < low);
+        let points = self.0[first..].iter().copied();
+        points.take_while(move |m| m.x <= high)
+    }
+
+    /// The first of the points that is no more than the square root of
+    /// `reach_squared` from `p`; no further than [`CONVEX_SLACK`] is looked.
+    fn within(&self, p: Point, reach_squared: i64) -> Option<Point> {
+        let slack = CONVEX_SLACK as Coord;
+        self.between(p.x.saturating_sub(slack), p.x.saturating_add(slack))
+            .find(|&m| dist_sq(m, p) <= reach_squared)
+    }
+
+    /// The corner to make where the line `cut` crosses the edge `edge`, which
+    /// lies on the line `along` gives and is crossed at `at`, if it is not to
+    /// be `at`.
+    fn corner(
+        &self,
+        cut: (Point, Point),
+        along: impl FnOnce() -> (Point, Point),
+        edge: (Point, Point),
+        at: Point,
+    ) -> Option<Point> {
+        // Both of what follows need a point within twice the slack of the
+        // edge's box, which most edges do not have.
+        let margin = 2 * CONVEX_SLACK as Coord;
+        let (v, w) = edge;
+        let heights = v.y.min(w.y) - margin..=v.y.max(w.y) + margin;
+        let mut close = self.between(v.x.min(w.x) - margin, v.x.max(w.x) + margin);
+        if !close.any(|m| heights.contains(&m.y)) {
+            return None;
+        }
+        let crossing = lines_cross(cut, along())?;
+        let reach = CONVEX_SLACK * CONVEX_SLACK;
+        // Lines that are nearly one may cross far along from the edge.
+        let near = self
+            .within(crossing, reach)
+            .or_else(|| self.within(at, reach));
+        if near.is_none() || !near_segment(edge.0, edge.1, crossing, i128::from(CONVEX_SLACK)) {
+            return None;
+        }
+        // Next to such a point, a millimetre off on each axis at most, it is
+        // the point.
+        Some(self.within(crossing, 2).unwrap_or(crossing))
+    }
+
+    /// Whether `shape` has one of the points on its boundary and `piece`
+    /// comes to it.
+    fn tip_at(&self, shape: &[Point], piece: &Piece) -> bool {
+        let slack = CONVEX_SLACK as Coord;
+        self.between(piece.lo.x - slack, piece.hi.x + slack)
+            .any(|m| {
+                (piece.lo.y - slack..=piece.hi.y + slack).contains(&m.y)
+                    && on_boundary(shape, m)
+                    && dist_sq(piece.closest_point(m), m) <= CONVEX_SLACK * CONVEX_SLACK
+            })
+    }
+}
+
 /// Cuts one obstacle out of a set of pieces.
 ///
 /// Each piece the obstacle overlaps is peeled along the obstacle's edges in
@@ -1122,7 +1282,13 @@ fn merge(mut links: Vec<(u32, Link)>, corners: &[Point]) -> Vec<Link> {
 /// [`Avoid`](ObstacleKind::Avoid); and kept with the piece's flag and the
 /// larger of the piece's cost and the obstacle's if it is
 /// [`Costly`](ObstacleKind::Costly).
-fn cut_out(pieces: Vec<Piece>, id: u32, obstacle: &Obstacle) -> Vec<Piece> {
+fn cut_out(
+    pieces: Vec<Piece>,
+    id: u32,
+    obstacle: &Obstacle,
+    meetings: &Meetings,
+    line_of: impl Fn(Tag) -> (Point, Point),
+) -> Vec<Piece> {
     let mut kept = Vec::with_capacity(pieces.len() + obstacle.corners.len());
     for piece in pieces {
         let apart = piece.hi.x <= obstacle.lo.x
@@ -1139,15 +1305,30 @@ fn cut_out(pieces: Vec<Piece>, id: u32, obstacle: &Obstacle) -> Vec<Piece> {
             let Some((corners, tags)) = inside.take() else {
                 break;
             };
-            let (a, b) = (
-                obstacle.corners[side],
-                obstacle.corners[(side + 1) % obstacle.corners.len()],
-            );
-            let (left, right) = split(&corners, &tags, a, b, Tag::Cut(id, side as u32));
+            let (a, b) = side_of(&obstacle.corners, side);
+            let cut = Tag::Cut(id, side as u32);
+            let (left, right) = split(&corners, &tags, a, b, cut, |tag, v, w, at| {
+                meetings.corner((a, b), || line_of(tag), (v, w), at)
+            });
             peeled.extend(right);
             inside = left;
         }
         match inside {
+            // The obstacle has ground in common with the piece, but a tip of
+            // it at a point where walls meet, with no area in whole
+            // millimetres. The tip still blocks, so the piece is left in the
+            // parts round it, which do not join across it.
+            None if obstacle.kind == ObstacleKind::Blocked
+                && !meetings.0.is_empty()
+                && overlap(&obstacle.corners, &piece.corners)
+                && meetings.tip_at(&obstacle.corners, &piece) =>
+            {
+                kept.extend(
+                    peeled
+                        .into_iter()
+                        .map(|(c, t)| Piece::new(c, t, piece.avoid, piece.cost)),
+                );
+            }
             // The obstacle misses this piece after all: leave it whole.
             None => kept.push(piece),
             Some((corners, tags)) => {
@@ -1177,12 +1358,17 @@ type Shape = (Vec<Point>, Vec<Tag>);
 /// Splits a convex shape along the line through `a` and `b` into the part
 /// on the line's left and the part on its right. The new edge along the
 /// line is tagged `cut` on both; every other edge keeps its tag.
+///
+/// Where the line crosses an edge, `corner` is asked for the corner to make:
+/// it is given the edge's tag, its two ends and where it is crossed, and
+/// answers `None` to make it there.
 fn split(
     corners: &[Point],
     tags: &[Tag],
     a: Point,
     b: Point,
     cut: Tag,
+    corner: impl Fn(Tag, Point, Point, Point) -> Option<Point>,
 ) -> (Option<Shape>, Option<Shape>) {
     let sides: Vec<i64> = corners.iter().map(|&v| cross(a, b, v)).collect();
     if sides.iter().all(|&side| side >= 0) {
@@ -1201,7 +1387,10 @@ fn split(
         let (v, w) = (corners[i], corners[(i + 1) % n]);
         let (here, next) = (sides[i], sides[(i + 1) % n]);
         let crosses = (here > 0 && next < 0) || (here < 0 && next > 0);
-        let crossing = crosses.then(|| split_point(v, w, here, next));
+        let crossing = crosses.then(|| {
+            let at = split_point(v, w, here, next);
+            corner(tags[i], v, w, at).unwrap_or(at)
+        });
         // Each part keeps the corners on its side and on the line. Where
         // the boundary leaves a part, that part's next edge is the cut.
         for (shape, here, next) in [(&mut left, here, next), (&mut right, -here, -next)] {
@@ -1220,6 +1409,62 @@ fn split(
         }
     }
     (tidy(left), tidy(right))
+}
+
+/// The side of a shape from its corner `side` to the next.
+fn side_of(corners: &[Point], side: usize) -> (Point, Point) {
+    (corners[side], corners[(side + 1) % corners.len()])
+}
+
+/// Whether `p` is on the segment `a`-`b`, exactly.
+fn on_segment(a: Point, b: Point, p: Point) -> bool {
+    cross(a, b, p) == 0 && dot(a, b, p) >= 0 && dot(b, a, p) >= 0
+}
+
+/// Whether `p` is on the boundary of a shape, exactly.
+fn on_boundary(corners: &[Point], p: Point) -> bool {
+    (0..corners.len()).any(|side| {
+        let (a, b) = side_of(corners, side);
+        on_segment(a, b, p)
+    })
+}
+
+/// Where the line through the two points of `one` crosses the line through
+/// those of `other`, to the nearest millimetre: `None` if they are parallel,
+/// or cross beyond [`COORD_LIMIT`].
+fn lines_cross(one: (Point, Point), other: (Point, Point)) -> Option<Point> {
+    let (c, d) = other;
+    let (from, to) = (
+        i128::from(cross(one.0, one.1, c)),
+        i128::from(cross(one.0, one.1, d)),
+    );
+    // c + (d - c) * from / (from - to), halves rounded up, as `split_point`.
+    let (part, whole) = match from.cmp(&to) {
+        Ordering::Greater => (from, from - to),
+        Ordering::Less => (-from, to - from),
+        Ordering::Equal => return None,
+    };
+    let along = |start: Coord, end: Coord| {
+        let delta = i128::from(end) - i128::from(start);
+        let offset = (2 * delta * part + whole).div_euclid(2 * whole);
+        Coord::try_from(i128::from(start) + offset)
+            .ok()
+            .filter(|at| at.unsigned_abs() <= COORD_LIMIT.unsigned_abs())
+    };
+    Some(Point::new(along(c.x, d.x)?, along(c.y, d.y)?))
+}
+
+/// Whether two convex shapes, both wound counter-clockwise, have ground in
+/// common with some area: whether no side of either has the whole of the other
+/// on it or outside it.
+fn overlap(one: &[Point], other: &[Point]) -> bool {
+    let apart = |shape: &[Point], from: &[Point]| {
+        (0..shape.len()).any(|side| {
+            let (a, b) = side_of(shape, side);
+            from.iter().all(|&p| cross(a, b, p) <= 0)
+        })
+    };
+    !apart(one, other) && !apart(other, one)
 }
 
 /// Drops edges that rounding left with no length, and the shape itself if

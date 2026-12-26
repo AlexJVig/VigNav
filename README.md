@@ -1633,7 +1633,15 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   (`move_along`, or a step or a push of a `Mover`) never ends on a point that
   reads as another side. A unit that comes to the point from the other side
   ends beside it, on the nearest whole millimetre of its own ground within
-  2 mm, or stays where the move began if there is none.
+  2 mm, or stays where the move began if there is none. That holds at whatever
+  angle the two stand, though the ground is kept with its corners on whole
+  millimetres: within 2 mm of such a point a corner is where the walls' own
+  lines cross. Two cases are not covered. The ground is also cut along the
+  lines of other obstacles' sides, on past their corners, and where such a line
+  passes within a few millimetres of the point, whole millimetres may not hold
+  the two sides apart, and a move can get through: on 4 in 1,000 maps drawn to
+  try it. And an obstacle under 1 mm wide may not block at all, whether it
+  meets another or not.
 - **Shortest paths.** A route is straight whenever a straight walk over
   ordinary ground is clear. Otherwise it is the cheapest one through the
   ground A* picked, with any corner dropped that the corner before it can see
@@ -3126,6 +3134,23 @@ Rust 1.98 or newer, edition 2024; the toolchain is pinned in
     is no new setting or event, no recorded fingerprint changed, no count of
     the timing example changed, and every test that was there before passes as
     it was.
+    0.12.4 stops a unit from getting through where two walls meet at a point and
+    stand at an angle. The ground round obstacles is kept with its corners on
+    whole millimetres, and a later cut crossed those rounded edges and not the
+    walls: a corner could come out to one side of the point, or further along
+    where the lines were nearly one, and leave a way through. `line_of_sight`,
+    a move, a step, a push and `find_path` all took it. Now, near a point where
+    two walls meet, corners are worked out from the true lines, and an obstacle
+    whose tip there has no area in whole millimetres is still cut out (see One
+    point, two polygons under Limits). On maps of two triangles that share a
+    corner, 20,000 drawn three times over, units pushed step by step got through
+    on 2,544, 2,693 and 2,698 of them, and now on 1, 0 and 1, each with a
+    triangle under 0.3 mm wide. Away from such points the ground is cut as
+    before: no recorded fingerprint changed, no count of the timing example
+    changed, and every test that was there before passes as it was. Laying
+    obstacles can cost more: the 600 of the timing example go down in 2.24 ms
+    against 2.11, and where obstacles stand end to end on one polygon, laying or
+    lifting one takes from a quarter to a half longer.
 13. **Later.** Heights for generated meshes; slopes that slow a unit or lengthen
     a route; a fixed least turning radius and a reverse gear; an approach to a
     spot that brakes for the turn ahead, so that a driving unit does not pass
@@ -3168,7 +3193,7 @@ The suite lives in `tests/suite/`, one module per flow:
 | `cost_following` | Followers on cost areas: one that goes round a dear area and keeps out of it (and fails if either of the places that read sight in `Follow` reads the cost-blind one); skip-ahead and passing a corner checked directly, from ordinary ground and from dear ground; a follower that sees over ground no dearer than where it stands, with a 4000 area round an 8000 one and with two areas side by side; a strip with no way round; corners that lie on dear ground; a start and a goal inside an area; random maps with a fifth and with two fifths of the cells dear, where every unit arrives; a member of a group that sees its route across an area, a group standing in one, a group in a line sent to a goal inside one, and groups of eight on random maps; parties crossing a map with an area, run twice; the walls beside a cost area; and an area laid during a run, with and without telling the crowd |
 | `sight` | Straight-line tests, and ground that overlaps |
 | `corners` | The walls at each corner of a route: worked out by hand on an L, a building passed on each hand, ground to be avoided and a winding corridor; ground that overlaps; routes that are stale or nonsense; and on random maps, the walls against `walls_near`, the hand of each wall worked out again, and the same answers when a map is built twice or moved |
-| `motion` | Angles, limits, `cast`, `move_along`, `walls_near` and `Mover`, with known answers and on random maps; and two obstacles that meet at a point, which no move passes: a move through the point, a move to it and a slide along a wall into it, a `Mover` driven at it and one pushed at it, obstacles at an angle, a point in the middle of an edge of the ground, two polygons that touch at a corner, and random grids of blocks laid corner to corner, where no move ends further off by route than it is long; and a wall on a slant that rounds off the ground, followed on from the corner where it bends, between two polygons and inside one, and from the bottom of a notch, by a lone `Mover`, a `Crowd` and `cast`, all eight ways round |
+| `motion` | Angles, limits, `cast`, `move_along`, `walls_near` and `Mover`, with known answers and on random maps; and two obstacles that meet at a point, which no move passes: a move through the point, a move to it and a slide along a wall into it, a `Mover` driven at it and one pushed at it, obstacles at an angle, walls at any angle and nearly in one line, a thin tip, and the line of a third obstacle close by, a point in the middle of an edge of the ground, two polygons that touch at a corner, and random grids of blocks laid corner to corner, where no move ends further off by route than it is long; and a wall on a slant that rounds off the ground, followed on from the corner where it bends, between two polygons and inside one, and from the bottom of a notch, by a lone `Mover`, a `Crowd` and `cast`, all eight ways round |
 | `turning` | Units whose kind drives through its turns (`Turning::Driving`), on open ground, for three kinds of unit and pivots of 15°, a quarter turn and a half turn: the pivot is exact (in 64 directions, a unit at rest does not move while the turn left after the tick's turn is more than the pivot, and moves on the first tick that it is not; a unit moves with a pivot that is exactly the turn left, and stands with a pivot `Angle(1)` smaller); with a pivot of a half turn a unit moves on the first tick in all 64 directions; asked for top speed a quarter turn to its left, a unit drives a circle whose radius is its top speed over its turn rate, within 2 per cent; through 4,000 ticks of scripted wishes the speed changes by no more than `accel` and `brake`, and a unit at speed that has to stand brakes to do it; the same run twice, and on ground moved by an offset; and `Turning::Slowing` is the default, which `driving` changes, with no other field |
 | `turning_routes` | Lone units that drive through their turns (`Turning::Driving`) following routes, beside units that slow for their turns on the same ground and from the same start, for the kinds and pivots of `turning`, with the follow distances of `CrowdSettings::for_radius` for each radius. From 96 starts round a goal (six distances by 16 headings), with and without the time of a half turn added to `stall_ticks`, every unit arrives, and the worst of them takes no more ticks over the time at top speed than 1.35 times the worst slowing one, and 2 ticks. A U-turn from rest and one at speed, with a half-turn pivot: no tick standing, no later, no further to the side than 1 and 2.1 turning radii, and at speed no more than a quarter as far again past the place where the unit is turned round. L corridors 2 to 16 m wide and hairpins round walls 1 and 4 m thick, with quarter and half-turn pivots: no later, at least half as fast again at the slowest near an L corner (and, with a half-turn pivot, three times as fast in a hairpin), and held by a wall for no more than 8 ticks in the 2 m L, none in a wider one and 1 in a hairpin. 360 routes on random maps: every unit stops within 120 mm of its goal, ticks held by a wall are no more than 1.15 times a slowing unit's, and with a half-turn pivot no tick is spent standing. 300 routes a kind across the town of seed 1: every unit arrives and none needs a new route, the ticks of all units together are no more than 1.002 times a slowing unit's (1.04 for a 15° pivot), the ticks held by a wall no more than 1.15 times (2.1 for the large kind) with no run over 30, and with a half-turn pivot no tick is spent standing. With a 15° pivot, no more than 15 per cent later than a slowing unit on the U-turns, the corridors and the random maps, and from the 96 starts the last unit to arrive is no more than 15 per cent later than the last slowing one. A slowing unit of the large kind is reported `Stalled` in a U-turn at speed without the time of a half turn and arrives with it; the ticks that `with_turn_time` adds; and a driving unit passes a point where its route goes straight on at top speed, and a right-angled corner at the speed that the pace worked out for the corner allows, which is more than a slowing unit's |
 | `turning_corner` | One large unit that drives through its turns, at rest 5 or 11.5 cm from the corner of a building that its route turns round, with pivots of 2 to 30 degrees, with a second building beside the corner and without, with the settings of `for_radius` and of `for_groups`: it arrives, is not reported `Stalled`, and stands for no longer than two half turns take; with a unit of another side standing firm within reach, for no longer than that and `avoid.patience` |

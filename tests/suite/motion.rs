@@ -1995,6 +1995,395 @@ fn two_polygons_that_touch_at_a_corner_are_still_not_passed() {
     }
 }
 
+// ------------------------------- the same at any angle, where corners round
+//
+// Where the walls run at any angle, the corners of the pieces of ground are
+// rounded to the millimetre, and a corner a millimetre out from a meeting
+// point is a way through it. These maps are drawn at random round one point:
+// convex obstacles with a corner there, or a side through it.
+
+/// A direction from a meeting point, or a way along the ground.
+type Ray = (i64, i64);
+
+fn turn(a: Ray, b: Ray) -> i64 {
+    a.0 * b.1 - a.1 * b.0
+}
+
+/// Which of two directions comes first counter-clockwise from the x axis.
+fn by_angle(a: &Ray, b: &Ray) -> std::cmp::Ordering {
+    let half = |d: Ray| u8::from(d.1 < 0 || (d.1 == 0 && d.0 < 0));
+    half(*a).cmp(&half(*b)).then(0.cmp(&turn(*a, *b)))
+}
+
+/// Obstacles that meet at `at`, and for each the directions from `at` of the
+/// two walls its blocked ground lies between, counter-clockwise.
+struct Meeting {
+    at: Point,
+    shapes: Vec<Vec<Point>>,
+    cones: Vec<(Ray, Ray)>,
+}
+
+impl Meeting {
+    fn from(&self, q: Point) -> Ray {
+        (i64::from(q.x - self.at.x), i64::from(q.y - self.at.y))
+    }
+
+    /// Which of the open sectors round the point lies in the direction of
+    /// `q`, named by the cone it follows. A direction inside a cone, as a
+    /// rounded corner of a route can be, counts as its nearer wall.
+    fn side(&self, q: Point) -> Option<usize> {
+        let d = self.from(q);
+        let length = |r: Ray| (r.0 * r.0 + r.1 * r.1).isqrt();
+        let inside = |&&(a, b): &&(Ray, Ray)| turn(a, d) > 0 && turn(d, b) > 0;
+        let d = match self.cones.iter().find(inside) {
+            Some(&(a, b)) if turn(a, d) * length(b) < turn(d, b) * length(a) => a,
+            Some(&(_, b)) => b,
+            None => d,
+        };
+        // The wall last passed, going round counter-clockwise to `d`.
+        let ends = || self.cones.iter().map(|&(_, b)| b).enumerate();
+        let before = ends().filter(|(_, b)| by_angle(b, &d).is_le());
+        let last = |(_, a): &(usize, Ray), (_, b): &(usize, Ray)| by_angle(a, b);
+        before
+            .max_by(last)
+            .or_else(|| ends().max_by(last))
+            .map(|(i, _)| i)
+    }
+
+    /// Which of the open sectors round the point `q` is in: `None` within
+    /// 4 mm of the point, within 3 mm of a wall, inside an obstacle, or
+    /// further than 1.4 m out.
+    fn sector(&self, q: Point) -> Option<usize> {
+        let d = self.from(q);
+        if !(17..1_960_000).contains(&(d.0 * d.0 + d.1 * d.1)) {
+            return None;
+        }
+        let near =
+            |w: Ray| w.0 * d.0 + w.1 * d.1 > 0 && turn(w, d).pow(2) <= 9 * (w.0 * w.0 + w.1 * w.1);
+        let inside = |&(a, b): &(Ray, Ray)| {
+            turn(a, d) >= 0 && (turn(a, b) == 0 || turn(d, b) >= 0) || near(a) || near(b)
+        };
+        if self.cones.iter().any(inside) {
+            return None;
+        }
+        self.side(q)
+    }
+
+    /// The place `along` millimetres out on one of the walls.
+    fn on_a_wall(&self, rng: &mut Rng, along: i64) -> Point {
+        let (a, b) = self.cones[rng.below(self.cones.len())];
+        let wall = if rng.below(2) == 0 { a } else { b };
+        let length = (wall.0 * wall.0 + wall.1 * wall.1).isqrt();
+        p(
+            self.at.x + (wall.0 * along / length) as i32,
+            self.at.y + (wall.1 * along / length) as i32,
+        )
+    }
+}
+
+/// A random whole number from `-reach` to `reach`.
+fn within(rng: &mut Rng, reach: i32) -> i32 {
+    rng.below(2 * reach as usize + 1) as i32 - reach
+}
+
+fn out(at: Point, ray: Ray) -> Point {
+    p(at.x + ray.0 as i32, at.y + ray.1 as i32)
+}
+
+/// `count` obstacles, triangles or four-sided, with a corner each at a point
+/// on a field, or `None` if the draw is no good. With `in_line`, the second
+/// wall of the first is all but in line with the first wall of the second.
+fn corners_at_a_point(rng: &mut Rng, count: usize, in_line: bool) -> Option<Meeting> {
+    let at = p(10_000 + within(rng, 2000), 10_000 + within(rng, 2000));
+    let mut rays: Vec<Ray> = (0..2 * count)
+        .map(|_| (i64::from(within(rng, 6000)), i64::from(within(rng, 6000))))
+        .collect();
+    if in_line {
+        let w = rays[1];
+        rays[2] = (
+            -w.0 + i64::from(within(rng, 60)),
+            -w.1 + i64::from(within(rng, 60)),
+        );
+    }
+    rays.sort_by(by_angle);
+    let length = |r: Ray| (r.0 * r.0 + r.1 * r.1).isqrt();
+    let (mut shapes, mut cones) = (Vec::new(), Vec::new());
+    for i in 0..count {
+        let (a, b) = (rays[2 * i], rays[2 * i + 1]);
+        let next = rays[(2 * i + 2) % rays.len()];
+        // Each ray long, each cone less than half a turn, a gap before the
+        // next one, and the far side well away from the point.
+        let far = (b.0 - a.0, b.1 - a.1);
+        let close =
+            b.0 * next.0 + b.1 * next.1 > 0 && turn(b, next).abs() * 12 < length(b) * length(next);
+        if length(a) < 3000 || length(b) < 3000 || turn(a, b) <= 0 || close {
+            return None;
+        }
+        if turn(a, b) < 1500 * length(far) {
+            return None;
+        }
+        let mut shape = vec![at, out(at, a)];
+        if rng.below(2) == 0 {
+            shape.push(out(at, (3 * (a.0 + b.0) / 4, 3 * (a.1 + b.1) / 4)));
+        }
+        shape.push(out(at, b));
+        shapes.push(shape);
+        cones.push((a, b));
+    }
+    Some(Meeting { at, shapes, cones })
+}
+
+/// A triangle with a side through a point, at any slope, and another with a
+/// corner there.
+fn corner_on_a_side(rng: &mut Rng) -> Option<Meeting> {
+    let at = p(10_000 + within(rng, 2000), 10_000 + within(rng, 2000));
+    let d = (i64::from(within(rng, 50)), i64::from(within(rng, 50)));
+    let (back, on) = (60 + rng.below(60) as i64, 60 + rng.below(60) as i64);
+    if d.0 * d.0 + d.1 * d.1 < 45 * 45 {
+        return None;
+    }
+    let left = (-d.1 * 90, d.0 * 90);
+    let side = vec![
+        out(at, (-back * d.0, -back * d.1)),
+        out(at, (on * d.0, on * d.1)),
+        out(at, left),
+    ];
+    let mut draw = || (i64::from(within(rng, 6000)), i64::from(within(rng, 6000)));
+    let (a, b) = (draw(), draw());
+    // Both right of the side's line, and counter-clockwise.
+    let length = |r: Ray| (r.0 * r.0 + r.1 * r.1).isqrt();
+    if turn(d, a) >= -600 * length(d) || turn(d, b) >= -600 * length(d) || turn(a, b) <= 0 {
+        return None;
+    }
+    if length(a) < 3000 || length(b) < 3000 || turn(a, b) < 1500 * length((b.0 - a.0, b.1 - a.1)) {
+        return None;
+    }
+    Some(Meeting {
+        at,
+        shapes: vec![side, vec![at, out(at, a), out(at, b)]],
+        cones: vec![(d, (-d.0, -d.1)), (a, b)],
+    })
+}
+
+/// Unit moves from one sector at another: to it, along a wall of it, through
+/// the point, and to the point and on. Panics with `name` if one gets there,
+/// if a straight walk does, or if a route goes through the point. Returns how
+/// many of the units came to the point.
+fn pass_at_the_point(mesh: &NavMesh, meeting: &Meeting, rng: &mut Rng, name: &str) -> usize {
+    let mut came = 0;
+    for _ in 0..40 {
+        let reach = [60, 800, 800][rng.below(3)];
+        let start = near(rng, meeting.at, reach);
+        let (Some(own), Some(from)) = (meeting.sector(start), mesh.nearest(start, 0)) else {
+            continue;
+        };
+        let aimed = rng.below(4);
+        let to = match aimed {
+            // Anywhere near.
+            0 => near(rng, meeting.at, reach),
+            // Through the point, to as far the other side of it.
+            1 => {
+                let across = p(2 * meeting.at.x - start.x, 2 * meeting.at.y - start.y);
+                near(rng, across, 1)
+            }
+            // Along a wall, to within 2 mm of it, and to it by the point.
+            _ => {
+                let along = 5 + rng.below(500) as i64;
+                let on = meeting.on_a_wall(rng, along);
+                if aimed == 2 { near(rng, on, 2) } else { on }
+            }
+        };
+        let there = meeting.sector(to);
+        if there.is_some_and(|there| there != own) {
+            let what = format!("{name}: {start:?} to {to:?}");
+            assert_eq!(mesh.line_of_sight(from, to), None, "{what}: seen");
+            assert!(mesh.cast(from, to).is_err(), "{what}: cast");
+            let goal = mesh.nearest(to, 0);
+            if let Some(route) = goal.and_then(|goal| mesh.find_path_between(from, goal)) {
+                // A route may bend at the point, to go round an obstacle,
+                // but it comes away on the side it came in on.
+                let at_it = |q: Point| dist_sq(q, meeting.at) <= 16;
+                let mut came_in = None;
+                for leg in route.points.windows(2) {
+                    if !at_it(leg[0]) && at_it(leg[1]) {
+                        came_in = meeting.side(leg[0]);
+                    } else if at_it(leg[0]) && !at_it(leg[1]) {
+                        assert!(
+                            came_in.is_none() || came_in == meeting.side(leg[1]),
+                            "{what}: the route is {:?}",
+                            route.points
+                        );
+                    }
+                }
+            }
+        }
+        // Then step by step, unless it is a move within the sector.
+        if there == Some(own) && aimed != 3 {
+            continue;
+        }
+        let step = [3, 10, 50, 250, 2000][rng.below(5)];
+        let (mut unit, mut by_the_point) = (from, aimed == 3);
+        for _ in 0..400 {
+            let goal = if by_the_point { meeting.at } else { to };
+            let (dx, dy) = (goal.x - unit.point.x, goal.y - unit.point.y);
+            let far = (i64::from(dx).pow(2) + i64::from(dy).pow(2)).isqrt().max(1);
+            let next = if far <= i64::from(step) {
+                goal
+            } else {
+                p(
+                    unit.point.x + (i64::from(dx) * i64::from(step) / far) as i32,
+                    unit.point.y + (i64::from(dy) * i64::from(step) / far) as i32,
+                )
+            };
+            let end = mesh.move_along(unit, next);
+            came += usize::from(dist_sq(end.point, meeting.at) <= 4);
+            let stuck = end.point == unit.point;
+            unit = end;
+            assert!(
+                meeting.sector(unit.point).is_none_or(|now| now == own),
+                "{name}: from {start:?} toward {to:?} in steps of {step} mm, passed to {:?}",
+                unit.point
+            );
+            if by_the_point && (stuck || unit.point == meeting.at) {
+                by_the_point = false;
+            } else if stuck || unit.point == to {
+                break;
+            }
+        }
+    }
+    came
+}
+
+/// Lays the obstacles of a meeting on a field, in both orders, and tries to
+/// pass it. Draws `maps` meetings from `draw`.
+fn sweep_meetings(seed: u64, maps: usize, draw: impl Fn(&mut Rng) -> Option<Meeting>) {
+    let mut rng = Rng(seed);
+    let (mut laid, mut came) = (0, 0);
+    while laid < maps {
+        let Some(meeting) = draw(&mut rng) else {
+            continue;
+        };
+        for reversed in [false, true] {
+            let mut mesh = field();
+            let mut shapes: Vec<&Vec<Point>> = meeting.shapes.iter().collect();
+            if reversed {
+                shapes.reverse();
+            }
+            let all = shapes
+                .into_iter()
+                .all(|shape| mesh.add_obstacle(shape, ObstacleKind::Blocked).is_ok());
+            if !all {
+                continue;
+            }
+            let name = format!("map {laid}, reversed {reversed}, {:?}", meeting.shapes);
+            came += pass_at_the_point(&mesh, &meeting, &mut rng, &name);
+        }
+        laid += 1;
+    }
+    // The sweep does come to the point, so that it can show a pass.
+    assert!(came > 5 * maps, "{came} moves ended at the point");
+}
+
+#[test]
+fn walls_at_any_angle_that_meet_at_a_point_are_not_passed() {
+    // The fault: on about one map in seven a unit pushed step by step passed
+    // between the two, a straight walk saw through, or a route went through.
+    sweep_meetings(0x6d_6565_7401, 60, |rng| corners_at_a_point(rng, 2, false));
+    sweep_meetings(0x6d_6565_7402, 40, |rng| corners_at_a_point(rng, 3, false));
+}
+
+#[test]
+fn walls_nearly_in_line_that_meet_at_a_point_are_not_passed() {
+    // Where the lines of two walls are nearly one, a rounded corner can be
+    // many millimetres along from where they cross.
+    sweep_meetings(0x6d_6565_7403, 60, |rng| corners_at_a_point(rng, 2, true));
+}
+
+#[test]
+fn a_corner_that_meets_the_middle_of_a_slanted_wall_is_not_passed() {
+    sweep_meetings(0x6d_6565_7404, 400, corner_on_a_side);
+}
+
+/// Lays `shapes` in order, and in reverse, on a square of 40 m, and tries to
+/// pass the point `at`, where those of them that have a corner there meet.
+fn sweep_shapes(at: Point, shapes: &[Vec<Point>]) {
+    let cones = shapes.iter().filter_map(|shape| {
+        let i = shape.iter().position(|&corner| corner == at)?;
+        let ray = |q: Point| (i64::from(q.x - at.x), i64::from(q.y - at.y));
+        let n = shape.len();
+        Some((ray(shape[(i + 1) % n]), ray(shape[(i + n - 1) % n])))
+    });
+    let meeting = Meeting {
+        at,
+        shapes: shapes.to_vec(),
+        cones: cones.collect(),
+    };
+    let corners = [p(0, 0), p(40 * M, 0), p(40 * M, 40 * M), p(0, 40 * M)];
+    for reversed in [false, true] {
+        let mut mesh = NavMesh::from_polygons(&corners, &[[0, 1, 2, 3]]).unwrap();
+        let mut order: Vec<&Vec<Point>> = meeting.shapes.iter().collect();
+        if reversed {
+            order.reverse();
+        }
+        for shape in order {
+            mesh.add_obstacle(shape, ObstacleKind::Blocked).unwrap();
+        }
+        let mut rng = Rng(0x6d_6565_7405 + u64::from(reversed));
+        for _ in 0..10 {
+            let name = format!("reversed {reversed}, {:?}", meeting.shapes);
+            pass_at_the_point(&mesh, &meeting, &mut rng, &name);
+        }
+    }
+}
+
+#[test]
+fn a_thin_tip_at_a_meeting_point_still_blocks() {
+    // A tip so sharp that nothing of it is left, in whole millimetres, inside
+    // a piece of ground it reaches into. Such a piece was left whole, with
+    // ground through the tip.
+    let at = p(22_125, 23_765);
+    sweep_shapes(
+        at,
+        &[
+            vec![at, p(29_818, 30_792), p(23_828, 25_322)],
+            vec![at, p(18_432, 32_742), p(15_747, 27_770)],
+        ],
+    );
+    let at = p(18_228, 20_181);
+    sweep_shapes(
+        at,
+        &[
+            vec![at, p(26_802, 28_937), p(25_531, 27_641)],
+            vec![at, p(11_035, 26_300), p(14_217, 23_369)],
+        ],
+    );
+}
+
+#[test]
+fn a_third_wall_close_by_a_meeting_point_does_not_open_it() {
+    // A side of a third obstacle, carried on, cuts the ground a millimetre
+    // or two from where the other two meet, so that corners are made beside
+    // the point.
+    let at = p(18_702, 23_175);
+    sweep_shapes(
+        at,
+        &[
+            vec![p(23_818, 22_520), p(25_802, 22_266), p(24_535, 23_838)],
+            vec![p(15_702, 20_668), p(20_986, 17_147), at],
+            vec![at, p(22_704, 20_449), p(21_674, 21_776)],
+        ],
+    );
+    let at = p(19_398, 16_470);
+    sweep_shapes(
+        at,
+        &[
+            vec![p(25_720, 18_051), p(27_660, 18_536), p(25_908, 19_539)],
+            vec![p(17_777, 11_103), p(26_059, 13_286), at],
+            vec![at, p(23_255, 15_905), p(24_242, 17_310)],
+        ],
+    );
+}
+
 // ------------------------------------------------- the remainder of a slide
 
 #[test]
