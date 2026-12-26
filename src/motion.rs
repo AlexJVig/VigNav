@@ -23,7 +23,7 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 
 use crate::angle::Angle;
-use crate::geom::{Coord, Point, closest_on_segment, cross, dist, dot, near_segment};
+use crate::geom::{Coord, Point, closest_on_segment, cross, dist, dist_sq, dot, near_segment};
 use crate::live::{Node, Piece};
 use crate::mesh::{CONVEX_SLACK, Location, NavMesh, PolyId};
 use crate::path::same_level;
@@ -669,7 +669,15 @@ impl NavMesh {
                 (along, whole)
             };
             if best.is_none_or(|(_, further, of, _)| along * of > further * whole) {
-                best = Some((node, along, whole, edge));
+                // Taken only where the piece is: a line that misses a piece
+                // still passes out through the lines of its edges, and past
+                // the tip of a thin one that can be far off the ground.
+                let at = point_along((from.point, to), along, whole);
+                let piece = self.live.piece(node);
+                if along == 0 || dist_sq(at, piece.closest_point(at)) <= CONVEX_SLACK * CONVEX_SLACK
+                {
+                    best = Some((node, along, whole, edge));
+                }
             }
         }
         let Some((node, along, whole, edge)) = best else {

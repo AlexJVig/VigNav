@@ -205,6 +205,33 @@ fn velocities_are_exact_along_the_axes() {
 // ------------------------------------------------------------------ cast
 
 #[test]
+fn a_move_past_the_tip_of_a_wedge_of_ground_does_not_leave_the_ground() {
+    // Two blocks whose facing sides close on each other, with between them a
+    // wedge of ground 2 mm wide at the west that ends in a point at about
+    // x = 6.7 m. East of that there is no ground for 1.4 m either way.
+    let low = [p(2 * M, M), p(16 * M, M), p(16 * M, 4300), p(2 * M, 5 * M)];
+    let high = [
+        p(2 * M, 5002),
+        p(16 * M, 4296),
+        p(16 * M, 9 * M),
+        p(2 * M, 9 * M),
+    ];
+    let mut mesh = field();
+    for shape in [&low, &high] {
+        mesh.add_obstacle(shape, ObstacleKind::Blocked).unwrap();
+    }
+    // A unit a hair off the wedge, near its point, moved on along it.
+    let from = mesh.nearest(p(6 * M, 4800), 0).unwrap();
+    for to in [p(11 * M, 4552), p(11 * M, 4549)] {
+        let end = mesh.move_along(from, to).point;
+        assert!(mesh.nearest(end, 2).is_some(), "{end:?}");
+        assert!(end.x < 6_700, "{end:?}");
+        let hit = mesh.cast(from, to).unwrap_err().at.point;
+        assert!(mesh.nearest(hit, 2).is_some(), "{hit:?}");
+    }
+}
+
+#[test]
 fn a_clear_line_reaches_its_end() {
     let mesh = l_shape();
     let from = on(A, p(100, 500));
