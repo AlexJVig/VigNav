@@ -1360,11 +1360,10 @@ fn runs_together(one: &Span, other: &Span, low: Point, high: Point) -> bool {
     })
 }
 
-/// The length of a stretch along x and along y together: in proportion to
-/// its length, among stretches of one line.
-/// Whether two edges are within 4 degrees of one line, as the cuts along the
-/// two sides of a sharp point are. Walls that meet at a corner mostly are
-/// not, and are not worth a closer look.
+/// Whether two edges are at a slope of no more than 1 in 16 to one another,
+/// about 3.6 degrees, as the cuts along the two sides of a sharp point are.
+/// Walls that meet at a corner mostly are not, and are not worth a closer
+/// look.
 fn all_but_in_line(one: &Span, other: &Span) -> bool {
     let way = |span: &Span| {
         let x = i128::from(span.until.x) - i128::from(span.from.x);
@@ -1374,6 +1373,8 @@ fn all_but_in_line(one: &Span, other: &Span) -> bool {
     16 * (ax * by - ay * bx).abs() <= (ax * bx + ay * by).abs()
 }
 
+/// The length of a stretch along x and along y together: in proportion to
+/// its length, among stretches of one line.
 fn run_length(a: Point, b: Point) -> i64 {
     (i64::from(a.x) - i64::from(b.x)).abs() + (i64::from(a.y) - i64::from(b.y)).abs()
 }

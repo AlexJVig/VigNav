@@ -1675,11 +1675,12 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   it was before that obstacle.
 - **Walls with no obstacle.** A few are left. Where two cuts share a stretch
   and come out more than 2 mm apart along it (at both ends of its open ground,
-  for cuts within 4 degrees of one line), or share 4 mm of it or less, the
-  ground on the two sides is not joined. Measured once, with a harness that is
-  not in the repository, on 10,000 random meshes built to make such cuts,
-  drawn three times over: a cast could not cross 1 to 10 stretches of open
-  ground, and on four maps of a game there was none.
+  for cuts at a slope of no more than 1 in 16 to each other, about 3.6
+  degrees), or share 4 mm of it or less, the ground on the two sides is not
+  joined. Measured once, with a harness that is not in the repository, on
+  10,000 random meshes built to make such cuts, drawn three times over: a cast
+  could not cross 1 to 10 stretches of open ground, and on four maps of a game
+  there was none.
 - **Shortest paths.** A route is straight whenever a straight walk over
   ordinary ground is clear. Otherwise it is the cheapest one through the
   ground A* picked, with any corner dropped that the corner before it can see
