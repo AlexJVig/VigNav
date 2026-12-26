@@ -2055,3 +2055,197 @@ fn a_slide_along_a_wall_changes_a_movers_remainder_by_under_three_millimetres() 
     assert!(slides > 10_000, "{slides} slide ticks");
     assert!(wide > 0, "no remainder of half a millimetre or more");
 }
+
+// ------------------------------------------------------ a wall that bends
+
+/// The point where the wall of [`bent`] and of [`notch`] bends.
+const BEND: Point = Point::new(10_000, 20_000);
+
+/// The point `(x, y)` from the bend, turned and mirrored in the `way`th of the
+/// eight ways.
+fn turned(way: u8, x: i32, y: i32) -> Point {
+    let (x, y) = if way & 4 != 0 { (y, x) } else { (x, y) };
+    let x = if way & 1 != 0 { -x } else { x };
+    let y = if way & 2 != 0 { -y } else { y };
+    p(BEND.x + x, BEND.y + y)
+}
+
+/// A mesh whose corners are given from the bend, turned the `way`th way.
+fn turned_mesh(way: u8, corners: &[(i32, i32)], polygons: &[&[u32]]) -> NavMesh {
+    let vertices: Vec<Point> = corners.iter().map(|&(x, y)| turned(way, x, y)).collect();
+    let mut polygons: Vec<Vec<u32>> = polygons.iter().map(|polygon| polygon.to_vec()).collect();
+    // A mirrored polygon winds the other way.
+    if way.count_ones() % 2 == 1 {
+        polygons.iter_mut().for_each(|polygon| polygon.reverse());
+    }
+    NavMesh::from_polygons(&vertices, &polygons).unwrap()
+}
+
+/// Ground with a wall along its north side that bends a little at the
+/// [`BEND`], turned the `way`th way. East of the bend the wall falls 2 mm in
+/// 9 m, so for more than 2 m of it the nearest millimetre to a point of the
+/// wall is north of it, off the ground. With `split`, two polygons meet at the
+/// bend, where the ground is a little more than a half turn round; without it
+/// the ground is one convex polygon, a little less than a half turn round
+/// there.
+fn bent(way: u8, split: bool) -> NavMesh {
+    if split {
+        let corners = [
+            (-9000, 19),
+            (-9000, -5000),
+            (0, -6000),
+            (0, 0),
+            (9000, -5000),
+            (9000, -2),
+        ];
+        turned_mesh(way, &corners, &[&[0, 1, 2, 3], &[3, 2, 4, 5]])
+    } else {
+        let corners = [
+            (0, 0),
+            (-9000, 1),
+            (-9000, -5000),
+            (9000, -5000),
+            (9000, -2),
+        ];
+        turned_mesh(way, &corners, &[&[0, 1, 2, 3, 4]])
+    }
+}
+
+/// Ground with a notch in its north side, its bottom at the [`BEND`]: the
+/// walls go up from there, to the west steeply and to the east at just under
+/// half a right angle, and the notch between them is less than a right angle
+/// wide.
+fn notch(way: u8) -> NavMesh {
+    let corners = [
+        (-9000, 10_000),
+        (-9000, -5000),
+        (0, -6000),
+        (0, 0),
+        (9000, -5000),
+        (9000, 8997),
+    ];
+    turned_mesh(way, &corners, &[&[0, 1, 2, 3], &[3, 2, 4, 5]])
+}
+
+/// Runs one unit, with no crowd, along `points`, facing along the first leg,
+/// until it arrives. It must arrive not much later than a unit that goes
+/// straight along the route at top speed, and stay on the ground.
+fn walk_along(mesh: &NavMesh, points: &[Point], top: u32, turning: Turning) {
+    let limits = Kinematics {
+        turning,
+        ..Kinematics::per_second(500, top, top, 2 * top, 6_000, 20)
+    };
+    let settings = FollowSettings {
+        stall_ticks: 100,
+        ..FollowSettings::default()
+    };
+    let length: i64 = points.windows(2).map(|leg| dist(leg[0], leg[1])).sum();
+    let at_top_speed = (length * 20 / i64::from(top)) as u64;
+    let (first, next) = (points[0], points[1]);
+    let facing = Angle::of(i64::from(next.x - first.x), i64::from(next.y - first.y)).unwrap();
+    let mut mover = Mover::new(mesh.nearest(first, 0).unwrap(), facing);
+    let mut follow = Follow::through(points.to_vec());
+    for tick in 0..at_top_speed * 5 / 4 + 60 {
+        mover.step(mesh, &limits, follow.want(&mover, &limits));
+        let here = mover.at.point;
+        assert!(mesh.locate(here).is_some(), "off the ground at {here:?}");
+        match follow.update(mesh, &mover, &settings, tick) {
+            Some(Status::Arrived) => return,
+            Some(status) => panic!("{status:?} at {here:?} on {points:?}"),
+            None => {}
+        }
+    }
+    panic!("too slow: at {:?} on {points:?}", mover.at.point);
+}
+
+#[test]
+fn a_unit_follows_a_wall_on_from_the_point_where_it_bends() {
+    let drive = Turning::Driving {
+        pivot: Angle::QUARTER,
+    };
+    for way in 0..8 {
+        for split in [false, true] {
+            let mesh = bent(way, split);
+            let end = turned(way, 9000, -2);
+            // A point just under the wall west of the bend.
+            let start = turned(way, -6000, if split { 12 } else { 0 });
+            let found = mesh.find_path(start, end, 0).unwrap().points;
+            for points in [vec![BEND, end], vec![start, BEND, end], found] {
+                for top in [200, 2_000, 11_000] {
+                    for turning in [Turning::Slowing, drive] {
+                        walk_along(&mesh, &points, top, turning);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_crowd_takes_a_unit_on_from_the_point_where_a_wall_bends() {
+    for way in 0..8 {
+        for split in [false, true] {
+            let mesh = bent(way, split);
+            let end = turned(way, 9000, -2);
+            let at = mesh.nearest(BEND, 0).unwrap();
+            let mut crowd = Crowd::new(CrowdSettings::default());
+            let spec = AgentSpec {
+                layer: 0,
+                limits: Kinematics::per_second(500, 2_000, 2_000, 4_000, 6_000, 20),
+                weight: 1,
+            };
+            let unit = crowd.add(spec, at, Angle::ZERO);
+            let path = mesh.find_path_between(at, mesh.nearest(end, 0).unwrap());
+            assert!(crowd.set_route(unit, Follow::new(path.unwrap())));
+            let mut events = Vec::new();
+            // 9 m at 2 m a second is 90 ticks.
+            for _ in 0..150 {
+                crowd.tick(&[&mesh], &mut events);
+                let stalled = |event: &Event| matches!(event, Event::Stalled { .. });
+                assert!(!events.iter().any(stalled), "way {way}, split {split}");
+            }
+            let view = crowd.agent(unit).unwrap();
+            assert_eq!(
+                view.status,
+                Some(Status::Arrived),
+                "way {way}, split {split}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_line_along_a_wall_from_where_it_bends_hits_that_wall() {
+    // A line to the nearest millimetre to a point of the wall east of the bend
+    // leaves the ground at the bend. What it hits is that wall: not the opening
+    // into the other polygon, and not the wall behind the bend, which it leaves
+    // the ground by at the same point.
+    for way in 0..8 {
+        for split in [false, true] {
+            let mesh = bent(way, split);
+            let end = turned(way, 9000, -2);
+            let on_the_way = turned(way, 900, 0);
+            let at = mesh.nearest(BEND, 0).unwrap();
+            let hit = mesh.cast(at, on_the_way).unwrap_err();
+            assert_eq!(hit.at.point, BEND);
+            let ends = [hit.wall.0, hit.wall.1];
+            assert!(
+                ends.contains(&BEND) && ends.contains(&end),
+                "way {way}, split {split}: {ends:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_unit_at_the_bottom_of_a_notch_goes_up_the_side_its_route_takes() {
+    // A move along the eastern wall also leans on along the western one, which
+    // the unit must not climb.
+    for way in 0..8 {
+        let mesh = notch(way);
+        let end = turned(way, 9000, 8997);
+        for top in [200, 2_000, 11_000] {
+            walk_along(&mesh, &[BEND, end], top, Turning::Slowing);
+        }
+    }
+}

@@ -20,6 +20,7 @@
 //! caller reads as a place is whole millimetres.
 
 use std::cell::RefCell;
+use std::cmp::Ordering;
 
 use crate::angle::Angle;
 use crate::geom::{Coord, Point, closest_on_segment, cross, dist, dot};
@@ -236,14 +237,7 @@ impl Blocked {
 
     /// The stop, rounded to the nearest millimetre on each axis, halves up.
     fn nearest(&self) -> Point {
-        let (from, to) = self.line;
-        let offset = |delta: i64| {
-            (2 * i128::from(delta) * self.along + self.whole).div_euclid(2 * self.whole) as Coord
-        };
-        Point::new(
-            from.x + offset(i64::from(to.x) - i64::from(from.x)),
-            from.y + offset(i64::from(to.y) - i64::from(from.y)),
-        )
+        point_along(self.line, self.along, self.whole)
     }
 
     fn into_hit(self) -> Hit {
@@ -282,7 +276,10 @@ impl NavMesh {
     /// there. Otherwise returns a [`Hit`]: the furthest point of the line
     /// still on the ground, rounded to the nearest millimetre, so on the
     /// ground to within 2 mm, and the wall the line leaves the ground
-    /// through.
+    /// through. A line can leave the ground at a corner, where several edges
+    /// meet. If it runs along a wall on from there, to within a millimetre,
+    /// that wall is the one given: a wall on a slant that no whole millimetres
+    /// follow has the ends of lines along it rounded to just beyond it.
     ///
     /// A `from` that is not on the ground of its polygon (within 2 mm), and a
     /// `to` beyond [`COORD_LIMIT`](crate::geom::COORD_LIMIT), give a hit at `from` whose wall has both
@@ -302,8 +299,9 @@ impl NavMesh {
     /// the wall and the unit casts along the wall from where it stopped; the
     /// place that ends is the result. A unit that walks straight into a wall
     /// stops at it, and one that meets a corner stops in the corner, except at
-    /// a point where two obstacles meet (below). A unit that is not on the
-    /// ground stays where it is.
+    /// a point where two obstacles meet (below). A unit on a corner whose move
+    /// runs along a wall on from it, as `cast` tells it, goes along that wall.
+    /// A unit that is not on the ground stays where it is.
     ///
     /// The stop and the slide are each rounded to the millimetre, on the
     /// ground side of the wall, so the unit is never further from `from` than
@@ -636,7 +634,9 @@ impl NavMesh {
     /// the piece, at `c0 / (c0 - c1)` of the way along, where `c0` and `c1`
     /// are how far inside the edge the two ends are. Fractions are compared
     /// by cross-multiplying, so nothing is rounded. Ties go to the first
-    /// piece in the trail, then to the lowest edge.
+    /// piece in the trail, then to the lowest edge. But where the line runs
+    /// along a wall on from the place it leaves by, that wall is the one
+    /// reported (see [`wall_along`](NavMesh::wall_along)).
     fn furthest(
         &self,
         trail: &[(Node, u32)],
@@ -650,12 +650,9 @@ impl NavMesh {
             let mut leaves: Option<(i128, i128, usize)> = None;
             for i in 0..corners.len() {
                 let (a, b) = (corners[i], corners[(i + 1) % corners.len()]);
-                let start = i128::from(cross(a, b, from.point));
-                let end = i128::from(cross(a, b, to));
-                if end >= start {
+                let Some((along, whole)) = leaves_by(a, b, from.point, to) else {
                     continue;
-                }
-                let (along, whole) = (start, start - end);
+                };
                 if leaves.is_none_or(|(sooner, of, _)| along * of < sooner * whole) {
                     leaves = Some((along, whole, i));
                 }
@@ -678,20 +675,178 @@ impl NavMesh {
         let Some((node, along, whole, edge)) = best else {
             return Err(Blocked::stay(from));
         };
-        let poly = PolyId(node.0);
         if along == whole {
+            let poly = PolyId(node.0);
             return Ok((Location { poly, point: to }, node));
         }
-        let corners = &self.live.piece(node).corners;
+        let line = (from.point, to);
+        let (node, edge) = self
+            .wall_along(trail, line, (along, whole), (node, edge))
+            .unwrap_or((node, edge));
         Err(Blocked {
-            poly,
+            poly: PolyId(node.0),
             node: Some(node),
-            line: (from.point, to),
+            line,
             along,
             whole,
-            wall: (corners[edge], corners[(edge + 1) % corners.len()]),
+            wall: self.edge_of(node, edge),
         })
     }
+
+    /// The ends of the edge `edge` of the piece `node`.
+    fn edge_of(&self, node: Node, edge: usize) -> (Point, Point) {
+        let corners = &self.live.piece(node).corners;
+        (corners[edge], corners[(edge + 1) % corners.len()])
+    }
+
+    /// The wall that the line runs along from where it leaves the ground,
+    /// `along / whole` of the way, where [`furthest`] found the edge `first`.
+    /// `None` if there is none.
+    ///
+    /// A line that leaves the ground at a corner leaves several edges there at
+    /// once, of one piece or of several, and `first` is only the first of them.
+    /// It may be an opening into another piece, which is no wall, or the wall
+    /// on the other side of the corner. And a wall on a slant that no run of
+    /// whole millimetres follows has the ends of moves along it rounded to
+    /// just beyond it, so a unit on such a corner that was slid along another
+    /// edge could stay there for good, or go up the other wall. So the wall
+    /// here is the first edge, in the order of the trail and then of the
+    /// edges, that the line leaves by at that place and that [`runs_along`]
+    /// it.
+    ///
+    /// [`furthest`]: NavMesh::furthest
+    fn wall_along(
+        &self,
+        trail: &[(Node, u32)],
+        line: (Point, Point),
+        (along, whole): (i128, i128),
+        first: (Node, usize),
+    ) -> Option<(Node, usize)> {
+        // In the middle of a wall, which is where nearly every walk that is
+        // stopped leaves the ground, there is no other edge to take.
+        let first_piece = self.live.piece(first.0);
+        if wall_beside(first_piece, first.1, line, (along, whole)) == (true, true) {
+            return None;
+        }
+        let (from, to) = line;
+        let at = point_along(line, along, whole);
+        // The line may be outside an edge that is nowhere near: only a polygon
+        // with a dent (see `CONVEX_SLACK`) has such an edge, and nothing is
+        // chosen among its walls here.
+        let near = |(a, b): (Point, Point)| near_segment(a, b, at, i128::from(CONVEX_SLACK));
+        if !near(self.edge_of(first.0, first.1)) {
+            return None;
+        }
+        for &(node, _) in trail {
+            let edges = || {
+                (0..self.live.piece(node).corners.len()).filter_map(|i| {
+                    let (a, b) = self.edge_of(node, i);
+                    let (mine, of) = leaves_by(a, b, from, to)?;
+                    Some((i, mine.clamp(0, of), of))
+                })
+            };
+            // The piece must let the line out here, and no sooner. Each
+            // fraction is at most 2^62 over 2^62, so the products fit.
+            if edges().any(|(_, mine, of)| mine * whole < along * of) {
+                continue;
+            }
+            let found = edges().find(|&(i, mine, of)| {
+                mine * whole == along * of
+                    && near(self.edge_of(node, i))
+                    && runs_along(self.live.piece(node), i, line, (along, whole))
+            });
+            if let Some((i, ..)) = found {
+                return Some((node, i));
+            }
+        }
+        None
+    }
+}
+
+/// Where a line from `from` to `to` passes out of a convex piece by the side
+/// of its edge `a`-`b`, as the fraction `c0 / (c0 - c1)` of the way, with the
+/// second number positive: before 0 if `from` is already outside, past 1 if
+/// `to` is still inside. `None` if the line does not go outward across the
+/// edge.
+fn leaves_by(a: Point, b: Point, from: Point, to: Point) -> Option<(i128, i128)> {
+    let start = i128::from(cross(a, b, from));
+    let end = i128::from(cross(a, b, to));
+    (end < start).then(|| (start, start - end))
+}
+
+/// The point `along / whole` of the way along a line, rounded to the nearest
+/// millimetre on each axis, halves up.
+fn point_along((from, to): (Point, Point), along: i128, whole: i128) -> Point {
+    let offset =
+        |delta: i64| (2 * i128::from(delta) * along + whole).div_euclid(2 * whole) as Coord;
+    Point::new(
+        from.x + offset(i64::from(to.x) - i64::from(from.x)),
+        from.y + offset(i64::from(to.y) - i64::from(from.y)),
+    )
+}
+
+/// Whether the line `line` runs along a wall of the edge `edge` of `piece`
+/// from where it passes out of it, `along / whole` of the way: a wall that
+/// goes on from there the way the line leans, with the end of the line less
+/// than a millimetre beyond it.
+fn runs_along(
+    piece: &Piece,
+    edge: usize,
+    (from, to): (Point, Point),
+    (along, whole): (i128, i128),
+) -> bool {
+    let a = piece.corners[edge];
+    let b = piece.corners[(edge + 1) % piece.corners.len()];
+    // The end of the line is `-cross / length` beyond the edge's line.
+    let beyond = i128::from(cross(a, b, to));
+    if beyond * beyond >= i128::from(dot(a, b, b)) {
+        return false;
+    }
+    let (before, after) = wall_beside(piece, edge, (from, to), (along, whole));
+    match dot(a, b, to).cmp(&dot(a, b, from)) {
+        Ordering::Greater => after,
+        Ordering::Less => before,
+        Ordering::Equal => false,
+    }
+}
+
+/// Whether there is wall just before and just after the place where the line
+/// `line` passes out of the edge `edge` of `piece`, `along / whole` of the way
+/// along the line; before and after as the edge runs. A wall is the edge less
+/// what the piece's links cover, as [`push_walls`] lists it.
+fn wall_beside(
+    piece: &Piece,
+    edge: usize,
+    (from, to): (Point, Point),
+    (along, whole): (i128, i128),
+) -> (bool, bool) {
+    let a = piece.corners[edge];
+    let b = piece.corners[(edge + 1) % piece.corners.len()];
+    // The place along the edge, and the edge's length, both in `dot`'s units
+    // times `whole`. The dots are at most 2^61 and `whole` at most 2^62, so
+    // the products fit.
+    let length = i128::from(dot(a, b, b)) * whole;
+    let (start, end) = (i128::from(dot(a, b, from)), i128::from(dot(a, b, to)));
+    let here = (start * whole + along * (end - start)).clamp(0, length);
+    // Whether there is wall just before the place, and just after it.
+    let (mut before, mut after) = (here > 0, here < length);
+    for link in &piece.links {
+        if !(lies_on(a, b, link.from) && lies_on(a, b, link.until)) {
+            continue;
+        }
+        let one = i128::from(dot(a, b, link.from)) * whole;
+        let other = i128::from(dot(a, b, link.until)) * whole;
+        let (low, high) = (one.min(other), one.max(other));
+        before &= !(low < here && here <= high);
+        after &= !(low <= here && here < high);
+    }
+    (before, after)
+}
+
+/// Whether `p` is on the line through `a` and `b`, to within rounding.
+fn lies_on(a: Point, b: Point, p: Point) -> bool {
+    let side = i128::from(cross(a, b, p));
+    side * side <= i128::from(CONVEX_SLACK * CONVEX_SLACK) * i128::from(dot(a, b, b))
 }
 
 /// The point on the whole-millimetre lattice nearest to the exact point
@@ -801,21 +956,16 @@ fn push_walls(
     covers: &mut Vec<(i64, i64, Point, Point)>,
     walls: &mut Vec<(Point, Point)>,
 ) {
-    let slack = i128::from(CONVEX_SLACK * CONVEX_SLACK);
     for (i, &a) in piece.corners.iter().enumerate() {
         let b = piece.corners[(i + 1) % piece.corners.len()];
         let length_squared = dot(a, b, b);
         // Links are joined across edges that are collinear to within
         // rounding, so a link's ends may sit a little off this edge's line.
-        let on_line = |end: Point| {
-            let side = i128::from(cross(a, b, end));
-            side * side <= slack * i128::from(length_squared)
-        };
         covers.clear();
         for link in piece
             .links
             .iter()
-            .filter(|l| on_line(l.from) && on_line(l.until))
+            .filter(|l| lies_on(a, b, l.from) && lies_on(a, b, l.until))
         {
             let (first, second) = (dot(a, b, link.from), dot(a, b, link.until));
             let (mut low, mut high) = if first <= second {
@@ -1045,7 +1195,9 @@ impl Mover {
 pub(crate) mod tests {
     //! The walls round a unit on a mesh with heights: the platform of the
     //! suite's fixtures, a plaza with a platform over part of it, reached by a
-    //! ramp whose foot is on the plaza's west side.
+    //! ramp whose foot is on the plaza's west side. And which wall a line
+    //! leaves the ground by at a point of the boundary that several edges meet
+    //! at.
 
     use super::*;
     use crate::follow::FollowSettings;
@@ -1319,5 +1471,49 @@ pub(crate) mod tests {
         mesh.walls_on_level_into(at(3, 16_000, 10_000), 8_000, 0, &mut zero);
         mesh.walls_on_level_into(at(3, 16_000, 10_000), 8_000, -5_000, &mut walls);
         assert_eq!(walls, zero);
+    }
+
+    /// Two polygons with a wall along their north side that bends at (10, 20)
+    /// m, where they meet: 0 on the west, under a wall that rises 19 mm in 9
+    /// m, and 1 on the east, under a wall that falls 2 mm in 9 m.
+    fn bent_wall() -> NavMesh {
+        let corners = [
+            (1_000, 20_019),
+            (1_000, 15_000),
+            (10_000, 14_000),
+            (10_000, 20_000),
+            (19_000, 15_000),
+            (19_000, 19_998),
+        ];
+        let corners = corners.map(|(x, y)| Point::new(x, y));
+        NavMesh::from_polygons(&corners, &[[0, 1, 2, 3], [3, 2, 4, 5]]).unwrap()
+    }
+
+    #[test]
+    fn at_a_bend_a_line_along_the_wall_ahead_leaves_by_that_wall() {
+        let mesh = bent_wall();
+        let bend = Point::new(10_000, 20_000);
+        // East from the bend, along the wall ahead to within rounding: off the
+        // ground at once, north of both walls.
+        let line = (bend, Point::new(10_900, 20_000));
+        let runs =
+            |line, poly, edge| runs_along(mesh.live.piece((poly, 0)), edge, line, (0, 1_000));
+        // The opening into polygon 1, the wall behind, and the wall ahead.
+        assert!(!runs(line, 0, 2));
+        assert!(!runs(line, 0, 3));
+        assert!(runs(line, 1, 3));
+        // Not a move that ends a millimetre or more beyond the wall.
+        let into = (bend, Point::new(10_900, 20_001));
+        assert!(!runs(into, 1, 3));
+        // Whichever of the three was found first, it is the wall ahead.
+        let trail = [((0, 0), 0), ((1, 0), 0)];
+        for first in [((0, 0), 2), ((0, 0), 3), ((1, 0), 3)] {
+            let found = mesh.wall_along(&trail, line, (0, 1_000), first);
+            assert_eq!(found, Some(((1, 0), 3)), "from {first:?}");
+        }
+        assert_eq!(mesh.wall_along(&trail, into, (0, 1_000), ((0, 0), 2)), None);
+        // A walk that never reached polygon 1 has no such wall.
+        let found = mesh.wall_along(&trail[..1], line, (0, 1_000), ((0, 0), 2));
+        assert_eq!(found, None);
     }
 }
