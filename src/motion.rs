@@ -643,14 +643,49 @@ impl NavMesh {
         from: Location,
         to: Point,
     ) -> Result<(Location, Node), Blocked> {
-        // The best so far: the piece, the fraction and the edge.
-        let mut best: Option<(Node, i128, i128, usize)> = None;
+        let line = (from.point, to);
+        // Nearly always the furthest place of all is on its piece, so only
+        // that one is looked at; if it is not, each is, as it is found.
+        let mut best = self.furthest_exit(trail, line, |_| true);
+        if best.is_some_and(|exit| !self.on_piece(exit, line)) {
+            best = self.furthest_exit(trail, line, |exit| self.on_piece(exit, line));
+        }
+        let Some((node, along, whole, edge)) = best else {
+            return Err(Blocked::stay(from));
+        };
+        if along == whole {
+            let poly = PolyId(node.0);
+            return Ok((Location { poly, point: to }, node));
+        }
+        let (node, edge) = self
+            .wall_along(trail, line, (along, whole), (node, edge))
+            .unwrap_or((node, edge));
+        Err(Blocked {
+            poly: PolyId(node.0),
+            node: Some(node),
+            line,
+            along,
+            whole,
+            wall: self.edge_of(node, edge),
+        })
+    }
+
+    /// The largest of the places where the line passes out of a piece in
+    /// `trail`, among those `keep` takes: see
+    /// [`furthest`](NavMesh::furthest).
+    fn furthest_exit(
+        &self,
+        trail: &[(Node, u32)],
+        (from, to): (Point, Point),
+        keep: impl Fn(Exit) -> bool,
+    ) -> Option<Exit> {
+        let mut best: Option<Exit> = None;
         for &(node, _) in trail {
             let corners = &self.live.piece(node).corners;
             let mut leaves: Option<(i128, i128, usize)> = None;
             for i in 0..corners.len() {
                 let (a, b) = (corners[i], corners[(i + 1) % corners.len()]);
-                let Some((along, whole)) = leaves_by(a, b, from.point, to) else {
+                let Some((along, whole)) = leaves_by(a, b, from, to) else {
                     continue;
                 };
                 if leaves.is_none_or(|(sooner, of, _)| along * of < sooner * whole) {
@@ -668,37 +703,31 @@ impl NavMesh {
             } else {
                 (along, whole)
             };
-            if best.is_none_or(|(_, further, of, _)| along * of > further * whole) {
-                // Taken only where the piece is: a line that misses a piece
-                // still passes out through the lines of its edges, and past
-                // the tip of a thin one that can be far off the ground.
-                let at = point_along((from.point, to), along, whole);
-                let piece = self.live.piece(node);
-                if along == 0 || dist_sq(at, piece.closest_point(at)) <= CONVEX_SLACK * CONVEX_SLACK
-                {
-                    best = Some((node, along, whole, edge));
-                }
+            if best.is_none_or(|(_, further, of, _)| along * of > further * whole)
+                && keep((node, along, whole, edge))
+            {
+                best = Some((node, along, whole, edge));
             }
         }
-        let Some((node, along, whole, edge)) = best else {
-            return Err(Blocked::stay(from));
-        };
-        if along == whole {
-            let poly = PolyId(node.0);
-            return Ok((Location { poly, point: to }, node));
+        best
+    }
+
+    /// Whether the line is at its piece where it is said to pass out of it. A
+    /// line that misses a piece still passes out through the lines of its
+    /// edges, and past the tip of a thin one that can be far off the ground.
+    fn on_piece(&self, (node, along, whole, edge): Exit, line: (Point, Point)) -> bool {
+        if along == 0 {
+            return true;
         }
-        let line = (from.point, to);
-        let (node, edge) = self
-            .wall_along(trail, line, (along, whole), (node, edge))
-            .unwrap_or((node, edge));
-        Err(Blocked {
-            poly: PolyId(node.0),
-            node: Some(node),
-            line,
-            along,
-            whole,
-            wall: self.edge_of(node, edge),
-        })
+        // An end of the edge on each side of the line: the line passes through
+        // the edge itself. Only otherwise is the place measured.
+        let (a, b) = self.edge_of(node, edge);
+        if along < whole && cross(line.0, line.1, a) <= 0 && cross(line.0, line.1, b) >= 0 {
+            return true;
+        }
+        let at = point_along(line, along, whole);
+        let piece = self.live.piece(node);
+        dist_sq(at, piece.closest_point(at)) <= CONVEX_SLACK * CONVEX_SLACK
     }
 
     /// The ends of the edge `edge` of the piece `node`.
@@ -781,6 +810,10 @@ fn leaves_by(a: Point, b: Point, from: Point, to: Point) -> Option<(i128, i128)>
     let end = i128::from(cross(a, b, to));
     (end < start).then(|| (start, start - end))
 }
+
+/// Where a line passes out of a piece: the piece, how far along the line as a
+/// fraction (the part and the whole), and the edge it passes out by.
+type Exit = (Node, i128, i128, usize);
 
 /// The point `along / whole` of the way along a line, rounded to the nearest
 /// millimetre on each axis, halves up.
