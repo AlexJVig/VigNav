@@ -232,6 +232,45 @@ fn a_move_past_the_tip_of_a_wedge_of_ground_does_not_leave_the_ground() {
 }
 
 #[test]
+fn a_move_does_not_end_where_there_is_no_ground() {
+    // Two blocks with sides on one line, 1 mm past an edge of the mesh, and
+    // the one on the right open below it: a strip of ground 1 mm high whose
+    // end is a sharp point. A line that just misses the point passes out by
+    // the line of the strip's long side, 2 mm beyond it, and the slide from
+    // there went a millimetre further.
+    let v = [
+        p(0, 0),
+        p(20 * M, 0),
+        p(20 * M, 20 * M),
+        p(0, 20 * M),
+        p(20 * M, 40 * M),
+        p(0, 40 * M),
+    ];
+    let mut mesh = NavMesh::from_polygons(&v, &[[0, 1, 2, 3], [3, 2, 4, 5]]).unwrap();
+    let low = [
+        p(12_240, 16_270),
+        p(17_525, 16_270),
+        p(17_525, 20_001),
+        p(12_240, 20_001),
+    ];
+    let high = [
+        p(14_471, 20_001),
+        p(22_012, 20_001),
+        p(22_011, 25_033),
+        p(14_470, 25_032),
+    ];
+    for shape in [&low, &high] {
+        mesh.add_obstacle(shape, ObstacleKind::Blocked).unwrap();
+    }
+    let from = mesh.nearest(p(17_525, 20 * M), 0).unwrap();
+    let end = mesh.move_along(from, p(17_485, 20_016));
+    assert!(mesh.nearest(end.point, 2).is_some(), "{:?}", end.point);
+    // A unit there can go on.
+    let on = mesh.move_along(end, p(end.point.x + 1000, end.point.y));
+    assert_ne!(on.point, end.point);
+}
+
+#[test]
 fn a_clear_line_reaches_its_end() {
     let mesh = l_shape();
     let from = on(A, p(100, 500));

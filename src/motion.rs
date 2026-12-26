@@ -306,8 +306,10 @@ impl NavMesh {
     /// The stop and the slide are each rounded to the millimetre, on the
     /// ground side of the wall, so the unit is never further from `from` than
     /// `to` is, by more than 2 mm of rounding, and is always on the ground to
-    /// within 2 mm. A move that ends beside a point, as below, can be 2 mm
-    /// further again.
+    /// within 2 mm. Past the sharp end of a strip of ground a millimetre high,
+    /// rounding can put the stop or the slide further off than that; then the
+    /// unit stays where it started. A move that ends beside a point, as below,
+    /// can be 2 mm further again.
     ///
     /// A move never ends on a point that reads as another side. Two obstacles
     /// that meet at a point leave two pieces of ground that touch only there,
@@ -335,6 +337,20 @@ impl NavMesh {
             Ok((there, node)) => return self.ended(from, there, node, Ended::Free),
             Err(blocked) => blocked,
         };
+        // The stop and the slide are worked out from the line of a wall. Past
+        // the tip of a thin piece, rounding can put one where there is no
+        // ground, and no later move could start there.
+        let (end, how) = self.stop_and_slide(from, to, blocked);
+        if self.piece_in(end.poly.index(), end.point).is_some() {
+            (end, how)
+        } else {
+            (from, Ended::Held)
+        }
+    }
+
+    /// The rest of [`move_core`](NavMesh::move_core) once a wall has stopped
+    /// the walk: the stop at the wall, and the slide along it.
+    fn stop_and_slide(&self, from: Location, to: Point, blocked: Blocked) -> (Location, Ended) {
         let (a, b) = blocked.wall;
         let Some(stop_node) = blocked.node.filter(|_| a != b) else {
             return (blocked.into_hit().at, Ended::Held);
