@@ -1276,6 +1276,15 @@ impl Meetings {
 /// lies inside goes on to the next edge. What is left after the last edge
 /// is the part under the obstacle.
 ///
+/// The part inside an edge can be too thin for whole millimetres to hold,
+/// and is then lost to rounding though it has length: the point of a narrow
+/// wedge, where both crossings round to one point. Nothing is left after the
+/// last edge then, as where the obstacle misses the piece, but if the piece
+/// [`reaches_in`] to a [`Blocked`](ObstacleKind::Blocked) obstacle it is not
+/// a miss: what lies outside the edges is kept, and the thin part goes with
+/// what is under the obstacle. Left whole, the piece would be ground inside
+/// the obstacle for as far as the wedge reaches into it.
+///
 /// What lies outside keeps the piece's flag and cost. What is under the
 /// obstacle is dropped if the obstacle is [`Blocked`](ObstacleKind::Blocked);
 /// kept as ground to be avoided, with the piece's cost, if it is
@@ -1301,6 +1310,8 @@ fn cut_out(
         }
         let mut peeled = Vec::new();
         let mut inside = Some((piece.corners.clone(), piece.tags.clone()));
+        // Whether rounding lost the part inside an edge.
+        let mut lost = false;
         for side in 0..obstacle.corners.len() {
             let Some((corners, tags)) = inside.take() else {
                 break;
@@ -1310,18 +1321,21 @@ fn cut_out(
             let (left, right) = split(&corners, &tags, a, b, cut, |tag, v, w, at| {
                 meetings.corner((a, b), || line_of(tag), (v, w), at)
             });
+            lost = left.is_none() && corners.iter().any(|&v| cross(a, b, v) > 0);
             peeled.extend(right);
             inside = left;
         }
         match inside {
-            // The obstacle has ground in common with the piece, but a tip of
-            // it at a point where walls meet, with no area in whole
-            // millimetres. The tip still blocks, so the piece is left in the
-            // parts round it, which do not join across it.
+            // Nothing is left under the obstacle, but it is no miss: the piece
+            // is left in the parts round the obstacle. Either the part under
+            // it was too thin for whole millimetres and the piece reaches into
+            // it, or it is a tip at a point where walls meet, with no area,
+            // which still blocks: the parts do not join across it.
             None if obstacle.kind == ObstacleKind::Blocked
-                && !meetings.0.is_empty()
-                && overlap(&obstacle.corners, &piece.corners)
-                && meetings.tip_at(&obstacle.corners, &piece) =>
+                && ((lost && reaches_in(&piece.corners, &obstacle.corners))
+                    || (!meetings.0.is_empty()
+                        && overlap(&obstacle.corners, &piece.corners)
+                        && meetings.tip_at(&obstacle.corners, &piece))) =>
             {
                 kept.extend(
                     peeled
@@ -1351,6 +1365,37 @@ fn cut_out(
         }
     }
     kept
+}
+
+/// Whether some edge of `shape` has a stretch more than a millimetre inside
+/// the convex shape `obstacle`, wound counter-clockwise, worked out exactly.
+///
+/// Each edge is clipped to the obstacle moved in by a millimetre, or a hair
+/// more: `cross` of a side and a point is how far inside the side the point is
+/// times the length of the side, which `reach` rounds up.
+fn reaches_in(shape: &[Point], obstacle: &[Point]) -> bool {
+    (0..shape.len()).any(|i| {
+        let (p, q) = side_of(shape, i);
+        // The stretch of the edge that is inside every side so far, from one
+        // fraction of the way along it to another.
+        let (mut from, mut until) = ((0_i128, 1_i128), (1_i128, 1_i128));
+        for j in 0..obstacle.len() {
+            let (a, b) = side_of(obstacle, j);
+            let reach = dist_sq(a, b).isqrt() + 1;
+            let at = i128::from(cross(a, b, p) - reach);
+            let end = i128::from(cross(a, b, q) - reach);
+            if at <= 0 && end <= 0 {
+                return false;
+            }
+            if at < 0 && -at * from.1 > from.0 * (end - at) {
+                from = (-at, end - at);
+            }
+            if end < 0 && at * until.1 < until.0 * (at - end) {
+                until = (at, at - end);
+            }
+        }
+        from.0 * until.1 < until.0 * from.1
+    })
 }
 
 type Shape = (Vec<Point>, Vec<Tag>);

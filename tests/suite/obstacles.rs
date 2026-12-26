@@ -66,6 +66,45 @@ fn ground_under_an_obstacle_is_off_the_mesh() {
 }
 
 #[test]
+fn a_wedge_too_thin_for_whole_millimetres_does_not_run_into_an_obstacle() {
+    // Two walls with a wedge of ground between them, 2 mm wide at the west
+    // edge of the field and closing to nothing at the east one, and then a
+    // block across its thin end. Where the block's side crosses the wedge it
+    // is less than half a millimetre wide, so the two crossings round to one
+    // point, and nothing with an area is left of the part under the block.
+    let north = [p(0, 5002), p(20 * M, 5000), p(20 * M, 9 * M), p(0, 9 * M)];
+    let south = rect(0, 1, 20, 5);
+    // The wedge ends inside the block, or passes through it.
+    for east in [21, 18] {
+        let block = rect(16, 3, east, 7);
+        let mut mesh = field();
+        for shape in [&north, &south, &block] {
+            mesh.add_obstacle(shape, ObstacleKind::Blocked).unwrap();
+        }
+        // No point more than 2 mm inside an obstacle is ground.
+        for x in 0..=20 * M {
+            for y in 4999..=5003 {
+                let inside = [&north, &south, &block]
+                    .iter()
+                    .any(|shape| deep_inside(*shape, p(x, y)));
+                assert!(
+                    !inside || mesh.locate(p(x, y)).is_none(),
+                    "({x}, {y}), east {east}"
+                );
+            }
+        }
+        // The wide end is still ground, and a move along the south wall from
+        // there stops at the block.
+        assert_eq!(mesh.locate(p(M, 5001)), Some(PolyId(0)));
+        let from = mesh.nearest(p(M, 5000), 0).unwrap();
+        assert_eq!(
+            mesh.move_along(from, p(19 * M, 5000)).point,
+            p(16 * M, 5000)
+        );
+    }
+}
+
+#[test]
 fn a_bad_obstacle_is_refused_and_changes_nothing() {
     let mut mesh = field();
     let clockwise = [DIAMOND[3], DIAMOND[2], DIAMOND[1], DIAMOND[0]];
