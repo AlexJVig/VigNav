@@ -272,6 +272,27 @@ fn a_dropped_corner_leaves_no_wall_where_two_cuts_run_together() {
 }
 
 #[test]
+fn a_thin_block_puts_no_wall_past_its_point() {
+    // A block 2 mm wide. The cuts along its two long sides run all but
+    // together past its point, and part by more further back, inside it.
+    let thin = [p(44_956, 35_820), p(50_199, 31_033), p(43_254, 37_378)];
+    let v = [p(0, 0), p(60 * M, 0), p(60 * M, 60 * M), p(0, 60 * M)];
+    let mut mesh = NavMesh::from_polygons(&v, &[[0, 1, 2, 3]]).unwrap();
+    mesh.add_obstacle(&thin, ObstacleKind::Blocked).unwrap();
+    let at = mesh.nearest(p(50_990, 51_482), 0).unwrap();
+    assert!(mesh.cast(at, p(40_227, 31_947)).is_ok());
+    // Across the line of its sides, from its point outwards.
+    for out in (20..300).step_by(20) {
+        let (x, y) = (43_254 - out * 738 / 1_000, 37_378 + out * 674 / 1_000);
+        let at = mesh.nearest(p(x - 100, y - 110), 0).unwrap();
+        assert!(
+            mesh.cast(at, p(x + 100, y + 110)).is_ok(),
+            "shut {out} mm out"
+        );
+    }
+}
+
+#[test]
 fn a_bad_obstacle_is_refused_and_changes_nothing() {
     let mut mesh = field();
     let clockwise = [DIAMOND[3], DIAMOND[2], DIAMOND[1], DIAMOND[0]];

@@ -1236,7 +1236,14 @@ impl NavMesh {
                 let Some((low, high)) = x.overlap(&y) else {
                     continue;
                 };
-                if !runs_together(&x, &y, low, high) {
+                // All of the stretch runs together, or else one end of it
+                // does and the rest may be shut in an obstacle: two cuts
+                // past the point of a thin one part further back, inside it.
+                let all = runs_together(&x, &y, low, high);
+                if !all
+                    && !(all_but_in_line(&x, &y)
+                        && (runs_together(&x, &y, low, low) || runs_together(&x, &y, high, high)))
+                {
                     continue;
                 }
                 let made = made.get_or_insert_with(|| found.iter().map(Vec::len).collect());
@@ -1247,6 +1254,9 @@ impl NavMesh {
                         .map(|l| (l.1.from, l.1.until))
                 });
                 for (low, high) in self.unwalled(&[polygon], line, (low, high), open) {
+                    if !all && !runs_together(&x, &y, low, high) {
+                        continue;
+                    }
                     for (from, edge, to, ends) in [(i, e, j, (low, high)), (j, f, i, (high, low))] {
                         let there = (polygon as u32, to);
                         let link = Link::onto(there, &pieces[to as usize], ends.0, ends.1);
@@ -1352,6 +1362,18 @@ fn runs_together(one: &Span, other: &Span, low: Point, high: Point) -> bool {
 
 /// The length of a stretch along x and along y together: in proportion to
 /// its length, among stretches of one line.
+/// Whether two edges are within 4 degrees of one line, as the cuts along the
+/// two sides of a sharp point are. Walls that meet at a corner mostly are
+/// not, and are not worth a closer look.
+fn all_but_in_line(one: &Span, other: &Span) -> bool {
+    let way = |span: &Span| {
+        let x = i128::from(span.until.x) - i128::from(span.from.x);
+        (x, i128::from(span.until.y) - i128::from(span.from.y))
+    };
+    let ((ax, ay), (bx, by)) = (way(one), way(other));
+    16 * (ax * by - ay * bx).abs() <= (ax * bx + ay * by).abs()
+}
+
 fn run_length(a: Point, b: Point) -> i64 {
     (i64::from(a.x) - i64::from(b.x)).abs() + (i64::from(a.y) - i64::from(b.y)).abs()
 }
