@@ -1683,11 +1683,28 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   10,000 random meshes built to make such cuts, drawn three times over: a cast
   could not cross 1 to 10 stretches of open ground, and on four maps of a game
   there was none.
+  In the count of 0.12.4 (see the Roadmap), on 90,000 other random maps, 3
+  casts stopped in open ground, against 911 with 0.12.2: two at a stub of wall
+  about 6 mm long, past the corner of an obstacle on the line of its side, and
+  one 2 mm short of a target that lay 1 mm off the ground.
+- **Ground shut in behind a wall.** A sliver of ground under a millimetre
+  wide can lie shut in behind the line of a wall. No unit walks into it: a
+  move from open ground 3 mm away slides along the wall and goes on. But
+  `nearest` can give a place on it, from a point inside an obstacle, and a
+  unit put there does not get out. In the count of 0.12.4 (see the Roadmap)
+  that was 4 moves on 3 of 90,000 maps, the same four with 0.12.2.
 - **Shortest paths.** A route is straight whenever a straight walk over
   ordinary ground is clear. Otherwise it is the cheapest one through the
   ground A* picked, with any corner dropped that the corner before it can see
   past over ordinary ground. With no cost area on the mesh that is the
   shortest one. That is good, but not provably the cheapest.
+- **A route through the corner of an obstacle.** Where a corner of the ground
+  lies a fraction of a millimetre past the next opening on a route, which
+  whole millimetres do not show, the route can be pulled tight on the wrong
+  side of it, and a leg then passes through an obstacle. In the count of
+  0.12.4 (see the Roadmap) that was 1 route of 1.18 million: a leg ran 3.3 m
+  inside an obstacle, up to 28 mm deep. It is older than 0.12.3, and 0.12.4
+  leaves it.
 - **Kinds of ground.** Ground is ordinary, avoided or blocked, and may carry
   a cost from a cost area (see Obstacles). Routes pay the cost and followers
   keep to what their routes chose; nothing else reads it: straight walks,
@@ -3245,6 +3262,24 @@ Rust 1.98 or newer, edition 2024; the toolchain is pinned in
     move ended 3 mm off the ground, and a unit there never moved again. A
     stop or slide that is on no ground is now not taken: the unit stays where
     it started. It is looked for only when a wall stops a move.
+    0.12.4 is all of these changes together. They are not meant to be taken
+    one at a time: the change at meeting points, alone, put walls in open
+    ground that the later changes take away (16 in the count that follows).
+    That count was made once, with a harness that is not in the repository, on
+    90,000 random maps: obstacles scattered, laid on a grid and laid in rows,
+    10,000 maps of each, drawn three times over, with about 38 million places
+    looked up, casts, moves and routes on them. From 0.12.2 to 0.12.4, places
+    in the open that were on no ground went from 43 to 0; places inside a
+    `Blocked` obstacle that were ground from 1,474 to 0; casts that went
+    through an obstacle from 8 to 0; casts that stopped in open ground from
+    911 to 3; moves that ended inside an obstacle from 467 to 0; moves that
+    ended more than 2 mm off the ground from 75 to 0; routes with a leg
+    through an obstacle from 78 to 1; and moves that ended where no move led
+    away from 88 to 4. What is left is under Limits: Walls with no obstacle,
+    Ground shut in behind a wall, and A route through the corner of an
+    obstacle. The price is in laying obstacles, 12 to 19 per cent longer in
+    the timing example, in a cast, about 8 per cent longer, and in a move,
+    about 3 per cent: see the timing example under Tests.
 13. **Later.** Heights for generated meshes; slopes that slow a unit or lengthen
     a route; a fixed least turning radius and a reverse gear; an approach to a
     spot that brakes for the turn ahead, so that a driving unit does not pass
@@ -3591,6 +3626,37 @@ first four rounds, at a load of 4.8 to 6.8, seven of the lines that move units
 were 5.4 to 13.7 per cent longer with 0.11.0 than with 0.10.1 on the least of
 the four, which the seven rounds above do not show. Four runs at such a load
 are too few.
+
+0.12.4 was timed against 0.12.2 in ten rounds, each build run once a round in
+turn, at a load of 4.5 to 12: other work was on the machine all the while. Each
+figure is the least of a build's ten runs, and every count that the example
+prints is the same in the two builds. Laying is what 0.12.4 made slower. The
+600 obstacles go down in 2.56 ms against 2.15 ms, 19 per cent longer; one
+obstacle goes on or off in 11.0 us against 9.6 us, 15 per cent; the 300 cost
+areas go down in 2.32 ms against 2.05 ms, 13 per cent; and one cost area goes
+on or off in 10.6 us against 9.5 us, 12 per cent. Two lines are too short for
+the clock of the machine, which steps by 0.042 us: casts read 0.12 us against
+0.08 us, three steps against two, and near routes on generated ground 0.42 us
+against 0.38 us, ten steps against nine, with 0.42 us in both on the middle of
+the ten runs. So casts and moves were timed in bulk, by a harness that is not
+in the repository: 1.17 million casts and as many moves between random points
+of 300 random maps, in 31 rounds with the builds in turn, the least of each. A
+cast takes 128.1 ns against 119.0 ns, 7.6 per cent longer, and a move 192.1 ns
+against 186.7 ns, 2.9 per cent; the middle ratios within a round are 1.072 and
+1.026. On those maps, a few triangles that often overlap, laying one obstacle
+takes 13.5 us against 10.7 us, 26 per cent longer. The first figure of every
+other line of the example is no more than 2.5 per cent longer, but for two
+that are printed to 0.001 ms (the new routes of the 2000 units, 0.020 ms a
+tick against 0.019 ms, and those of the ten groups, 0.011 ms against 0.010
+ms). Routes on plain ground take 9.04 us against 9.00 us between far points
+and 1.21 us in both between near ones; routes among the 600 obstacles 14.58
+us against 14.33 us, and 1.88 us in both; the two armies 0.99 ms against 0.98
+ms, the 2000 units 4.96 ms against 4.93 ms, and the ten groups of 50 1.21 ms
+against 1.19 ms. The 95th percentiles of the route lines are within 2 per
+cent, but for far routes among the obstacles and the cost areas: 92.96 us
+against 85.71 us, 8 per cent longer. The 95th percentiles and the worst ticks
+of the crowd lines moved both ways, 0.70 to 1.43 times, which at such a load
+says nothing of the code.
 
 ## License
 
