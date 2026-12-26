@@ -105,6 +105,69 @@ fn a_wedge_too_thin_for_whole_millimetres_does_not_run_into_an_obstacle() {
 }
 
 #[test]
+fn a_side_in_line_with_an_edge_of_the_mesh_puts_no_wall_along_it() {
+    // Two squares side by side, and a block over the top of the eastern one.
+    // Its west side leans 1 mm in 18 m, so its line runs along the edge the
+    // squares share, a quarter of a millimetre off, and the eastern square is
+    // cut along it all the way down.
+    let corners = [
+        p(0, 0),
+        p(10 * M, 0),
+        p(20 * M, 0),
+        p(20 * M, 10 * M),
+        p(10 * M, 10 * M),
+        p(0, 10 * M),
+    ];
+    let mut mesh = NavMesh::from_polygons(&corners, &[[0, 1, 4, 5], [1, 2, 3, 4]]).unwrap();
+    let block = [
+        p(9999, 24 * M),
+        p(10 * M, 6 * M),
+        p(12 * M, 6 * M),
+        p(12 * M, 24 * M),
+    ];
+    mesh.add_obstacle(&block, ObstacleKind::Blocked).unwrap();
+    // South of the block the two squares are still one stretch of ground.
+    for y in (M..=5 * M).step_by(500) {
+        for (from, to) in [(9500, 10_500), (10_500, 9500)] {
+            let from = mesh.nearest(p(from, y), 0).unwrap();
+            assert_eq!(mesh.move_along(from, p(to, y)).point, p(to, y));
+        }
+    }
+}
+
+#[test]
+fn two_obstacles_with_sides_all_but_in_line_put_no_wall_between_them() {
+    // The west sides of two blocks stand in one line to within a millimetre,
+    // one in the north of the field and one in the south. The ground is cut
+    // along the first side's line from end to end, and the second's runs
+    // along it.
+    // Each begins with its west side, which is the side it is cut along first.
+    let north = [
+        p(10 * M, 9 * M),
+        p(10 * M, 8 * M),
+        p(12 * M, 8 * M),
+        p(12 * M, 9 * M),
+    ];
+    let south = [
+        p(10 * M, M),
+        p(9999, -20 * M),
+        p(12 * M, -20 * M),
+        p(12 * M, M),
+    ];
+    let corners = [p(0, 0), p(20 * M, 0), p(20 * M, 10 * M), p(0, 10 * M)];
+    let mut mesh = NavMesh::from_polygons(&corners, &[[0, 1, 2, 3]]).unwrap();
+    mesh.add_obstacle(&north, ObstacleKind::Blocked).unwrap();
+    mesh.add_obstacle(&south, ObstacleKind::Blocked).unwrap();
+    // Between the two blocks, nothing stands across that line.
+    for y in (2 * M..=7 * M).step_by(500) {
+        for (from, to) in [(9500, 10_500), (10_500, 9500)] {
+            let from = mesh.nearest(p(from, y), 0).unwrap();
+            assert_eq!(mesh.move_along(from, p(to, y)).point, p(to, y));
+        }
+    }
+}
+
+#[test]
 fn a_bad_obstacle_is_refused_and_changes_nothing() {
     let mut mesh = field();
     let clockwise = [DIAMOND[3], DIAMOND[2], DIAMOND[1], DIAMOND[0]];

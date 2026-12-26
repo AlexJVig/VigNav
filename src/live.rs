@@ -92,6 +92,14 @@ struct Obstacle {
     polygons: Vec<u32>,
 }
 
+/// How near two edges must be, in millimetres, to be taken for one line cut
+/// twice.
+const RUN: i128 = 1;
+
+/// The shortest stretch of such a pair that is opened, in millimetres. Edges
+/// that only cross or touch at a corner share less.
+const SHORTEST_JOIN: i64 = 4;
+
 /// Where an edge of a piece came from. Edges with the same tag lie on the
 /// same straight line, which is how pieces are matched up again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -114,6 +122,19 @@ pub(crate) struct Link {
     pub(crate) avoid: bool,
     /// The cost of the piece it opens onto, kept here as `avoid` is.
     pub(crate) cost: u16,
+}
+
+impl Link {
+    /// An opening onto `piece`, which is at `to`.
+    fn onto(to: Node, piece: &Piece, from: Point, until: Point) -> Self {
+        Self {
+            to,
+            from,
+            until,
+            avoid: piece.avoid,
+            cost: piece.cost,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1065,6 +1086,8 @@ impl NavMesh {
             }
         }
 
+        self.join_cuts(polygon, &mut found);
+
         // Across each edge of the polygon, they meet the neighbour's pieces.
         for edge in self.edges_of(polygon) {
             let Some(twin) = self.twin_of(edge) else {
@@ -1072,32 +1095,75 @@ impl NavMesh {
             };
             let other = self.owner_of(twin);
             let line = self.edge_points(edge);
-            let along = |pieces: &[Piece], tag: Tag| -> Vec<Span> {
+            let theirs_pieces = &self.live.pieces[other];
+            // Where an obstacle is down on either side, a cut may run along
+            // the edge, and an edge of a piece there can bear its tag.
+            let is_cut = !self.live.on_polygon[polygon].is_empty()
+                || !self.live.on_polygon[other].is_empty();
+            let spans = |pieces: &[Piece], lies_along: &dyn Fn(Tag, (Point, Point)) -> bool| {
                 let mut spans = Vec::new();
                 for (i, piece) in pieces.iter().enumerate() {
-                    for (at, _) in piece.tags.iter().enumerate().filter(|&(_, &t)| t == tag) {
-                        spans.push(Span::of(line, piece, i as u32, at as u32));
+                    for (at, &tag) in piece.tags.iter().enumerate() {
+                        if lies_along(tag, piece.edge(at)) {
+                            spans.push(Span::of(line, piece, i as u32, at as u32));
+                        }
                     }
                 }
                 spans
             };
-            let mine = along(pieces, Tag::Base(edge as u32));
-            let theirs = along(&self.live.pieces[other], Tag::Base(twin as u32));
+            let (base, twin_base) = (Tag::Base(edge as u32), Tag::Base(twin as u32));
+            let mine = spans(pieces, &|tag, _| tag == base);
+            let theirs = spans(theirs_pieces, &|tag, _| tag == twin_base);
+            // How much of the edge is open between two parts of it.
+            let mut open = 0;
             for x in mine.iter().filter(|x| x.forward) {
                 for y in theirs.iter().filter(|y| !y.forward) {
                     if let Some((low, high)) = x.overlap(y) {
                         let there = (other as u32, y.piece);
-                        found[x.piece as usize].push((
-                            x.edge,
-                            Link {
-                                to: there,
-                                from: low,
-                                until: high,
-                                avoid: self.live.pieces[other][y.piece as usize].avoid,
-                                cost: self.live.pieces[other][y.piece as usize].cost,
-                            },
-                        ));
+                        let link = Link::onto(there, &theirs_pieces[y.piece as usize], low, high);
+                        found[x.piece as usize].push((x.edge, link));
+                        open += run_length(low, high);
                     }
+                }
+            }
+            // Where those leave some of the edge shut, a cut that runs along
+            // it may stand for it on either side.
+            if !is_cut || run_length(line.0, line.1) <= open + SHORTEST_JOIN {
+                continue;
+            }
+            let by = |p: Point| near_box(line, p) && near_segment(line.0, line.1, p, RUN);
+            let cut = |tag, (a, b)| matches!(tag, Tag::Cut(..)) && by(a) && by(b);
+            let my_cuts = spans(pieces, &cut);
+            let their_cuts = spans(theirs_pieces, &cut);
+            if my_cuts.is_empty() && their_cuts.is_empty() {
+                continue;
+            }
+            let pairs = my_cuts
+                .iter()
+                .flat_map(|x| theirs.iter().chain(&their_cuts).map(move |y| (x, y)))
+                .chain(
+                    mine.iter()
+                        .flat_map(|x| their_cuts.iter().map(move |y| (x, y))),
+                );
+            for (x, y) in pairs.filter(|(x, y)| x.forward && !y.forward) {
+                let Some((low, high)) = x.overlap(y) else {
+                    continue;
+                };
+                if !runs_together(x, y, low, high) {
+                    continue;
+                }
+                // What is open from either side already, which is the same
+                // from whichever of the two polygons it is asked.
+                let open = mine
+                    .iter()
+                    .flat_map(|m| theirs.iter().map(move |t| (m, t)))
+                    .filter(|(m, t)| m.forward && !t.forward)
+                    .filter(|(m, t)| m.piece == x.piece || t.piece == y.piece)
+                    .filter_map(|(m, t)| m.overlap(t));
+                for (low, high) in self.unwalled(&[polygon, other], line, (low, high), open) {
+                    let there = (other as u32, y.piece);
+                    let link = Link::onto(there, &theirs_pieces[y.piece as usize], low, high);
+                    found[x.piece as usize].push((x.edge, link));
                 }
             }
         }
@@ -1107,6 +1173,193 @@ impl NavMesh {
             self.live.pieces[polygon][i].links = merged;
         }
     }
+
+    /// Opens pieces of a polygon onto each other where edges cut along
+    /// different sides run together: see [`runs_together`].
+    ///
+    /// Cuts are matched by the side they were made along, which is not enough
+    /// where two lines lie on each other or all but: the sides of two
+    /// obstacles that stand in one line, or a side whose line passes along an
+    /// edge already there. Rounding can then leave nothing between two pieces
+    /// and two names for where they meet, and with no opening that is a wall.
+    fn join_cuts(&self, polygon: usize, found: &mut [Vec<(u32, Link)>]) {
+        if found.len() < 2 || self.live.on_polygon[polygon].is_empty() {
+            return;
+        }
+        let pieces = &self.live.pieces[polygon];
+        // The edges cut that are shut for some of their length, each with its
+        // box.
+        let mut cuts: Vec<(Point, Point, u32, u32)> = Vec::new();
+        for (i, piece) in pieces.iter().enumerate() {
+            for (edge, &tag) in piece.tags.iter().enumerate() {
+                if !matches!(tag, Tag::Cut(..)) {
+                    continue;
+                }
+                let (a, b) = piece.edge(edge);
+                let open: i64 = found[i]
+                    .iter()
+                    .filter(|l| l.0 == edge as u32)
+                    .map(|l| run_length(l.1.from, l.1.until))
+                    .sum();
+                if run_length(a, b) <= open + SHORTEST_JOIN {
+                    continue;
+                }
+                let lo = Point::new(a.x.min(b.x), a.y.min(b.y));
+                let hi = Point::new(a.x.max(b.x), a.y.max(b.y));
+                cuts.push((lo, hi, i as u32, edge as u32));
+            }
+        }
+        cuts.sort_unstable_by_key(|&(lo, _, piece, edge)| (lo.x, piece, edge));
+        // Only what was open before any of this covers a stretch.
+        let mut made: Option<Vec<usize>> = None;
+        let reach = RUN as Coord;
+        for (at, &(lo, hi, i, e)) in cuts.iter().enumerate() {
+            let near = cuts[at + 1..].iter();
+            for &(low, high, j, f) in near.take_while(|c| c.0.x <= hi.x + reach) {
+                if low.y > hi.y + reach
+                    || lo.y > high.y + reach
+                    || i == j
+                    || pieces[i as usize].tags[e as usize] == pieces[j as usize].tags[f as usize]
+                {
+                    continue;
+                }
+                // The lower piece first, whichever edge came first along x.
+                let ((i, e), (j, f)) = if i < j {
+                    ((i, e), (j, f))
+                } else {
+                    ((j, f), (i, e))
+                };
+                let line = pieces[i as usize].edge(e as usize);
+                let x = Span::of(line, &pieces[i as usize], i, e);
+                let y = Span::of(line, &pieces[j as usize], j, f);
+                let Some((low, high)) = x.overlap(&y) else {
+                    continue;
+                };
+                if !runs_together(&x, &y, low, high) {
+                    continue;
+                }
+                let made = made.get_or_insert_with(|| found.iter().map(Vec::len).collect());
+                let open = [(i, e), (j, f)].into_iter().flat_map(|(piece, edge)| {
+                    found[piece as usize][..made[piece as usize]]
+                        .iter()
+                        .filter(move |l| l.0 == edge)
+                        .map(|l| (l.1.from, l.1.until))
+                });
+                for (low, high) in self.unwalled(&[polygon], line, (low, high), open) {
+                    for (from, edge, to, ends) in [(i, e, j, (low, high)), (j, f, i, (high, low))] {
+                        let there = (polygon as u32, to);
+                        let link = Link::onto(there, &pieces[to as usize], ends.0, ends.1);
+                        found[from as usize].push((edge, link));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The parts of a stretch of `line` that are not yet `open` and are no
+    /// nearer than 1 mm to a blocked obstacle on one of the polygons.
+    fn unwalled(
+        &self,
+        polygons: &[usize],
+        line: (Point, Point),
+        (low, high): (Point, Point),
+        open: impl Iterator<Item = (Point, Point)>,
+    ) -> Vec<(Point, Point)> {
+        let free = uncovered(line, low, high, open);
+        if free.is_empty() {
+            return free;
+        }
+        // The stretch from its lesser end, so that both sides of an edge
+        // round the same way.
+        let (start, end) = (low.min(high), low.max(high));
+        let at = |(part, whole): (i128, i128)| {
+            let along = |from: Coord, to: Coord| {
+                let delta = i128::from(to) - i128::from(from);
+                let offset = (2 * delta * part + whole).div_euclid(2 * whole);
+                (i128::from(from) + offset) as Coord
+            };
+            Point::new(along(start.x, end.x), along(start.y, end.y))
+        };
+        let mut walls = Vec::new();
+        let (lo, hi) = (
+            Point::new(low.x.min(high.x) - 2, low.y.min(high.y) - 2),
+            Point::new(low.x.max(high.x) + 2, low.y.max(high.y) + 2),
+        );
+        for &polygon in polygons {
+            for id in &self.live.on_polygon[polygon] {
+                let obstacle = &self.live.obstacles[id];
+                if obstacle.kind == ObstacleKind::Blocked
+                    && obstacle.lo.x <= hi.x
+                    && lo.x <= obstacle.hi.x
+                    && obstacle.lo.y <= hi.y
+                    && lo.y <= obstacle.hi.y
+                    && let Some((from, until)) = stretch_in(start, end, &obstacle.corners, 1)
+                {
+                    walls.push((at(from), at(until)));
+                }
+            }
+        }
+        free.into_iter()
+            .flat_map(|(p, q)| uncovered(line, p, q, walls.iter().copied()))
+            .collect()
+    }
+}
+
+/// The parts of the stretch from `low` to `high` of `line` that none of the
+/// `covered` stretches covers, longer than [`SHORTEST_JOIN`].
+fn uncovered(
+    line: (Point, Point),
+    low: Point,
+    high: Point,
+    covered: impl Iterator<Item = (Point, Point)>,
+) -> Vec<(Point, Point)> {
+    let along = |p: Point| dot(line.0, line.1, p);
+    let mut covered: Vec<(i64, i64, Point, Point)> = covered
+        .map(|(p, q)| {
+            if along(p) <= along(q) {
+                (along(p), along(q), p, q)
+            } else {
+                (along(q), along(p), q, p)
+            }
+        })
+        .collect();
+    covered.sort_unstable();
+    let mut free = Vec::new();
+    let (mut at, end) = ((along(low), low), along(high));
+    for (from, until, first, last) in covered {
+        if from > at.0 && at.0 < end {
+            free.push((at.1, if from < end { first } else { high }));
+        }
+        if until > at.0 {
+            at = (until, last);
+        }
+    }
+    if at.0 < end {
+        free.push((at.1, high));
+    }
+    free.retain(|&(p, q)| dist_sq(p, q) > SHORTEST_JOIN * SHORTEST_JOIN);
+    free
+}
+
+/// Whether two edges that face each other stay within [`RUN`] of each other
+/// along the stretch they share.
+fn runs_together(one: &Span, other: &Span, low: Point, high: Point) -> bool {
+    [low, high].into_iter().all(|p| {
+        near_segment(one.from, one.until, p, RUN) && near_segment(other.from, other.until, p, RUN)
+    })
+}
+
+/// The length of a stretch along x and along y together: in proportion to
+/// its length, among stretches of one line.
+fn run_length(a: Point, b: Point) -> i64 {
+    (i64::from(a.x) - i64::from(b.x)).abs() + (i64::from(a.y) - i64::from(b.y)).abs()
+}
+
+/// Whether `p` is within [`RUN`] of the box of a segment.
+fn near_box((a, b): (Point, Point), p: Point) -> bool {
+    let reach = RUN as Coord;
+    (a.x.min(b.x) - reach..=a.x.max(b.x) + reach).contains(&p.x)
+        && (a.y.min(b.y) - reach..=a.y.max(b.y) + reach).contains(&p.y)
 }
 
 /// One edge of a piece, measured along the line it lies on.
@@ -1376,26 +1629,60 @@ fn cut_out(
 fn reaches_in(shape: &[Point], obstacle: &[Point]) -> bool {
     (0..shape.len()).any(|i| {
         let (p, q) = side_of(shape, i);
-        // The stretch of the edge that is inside every side so far, from one
-        // fraction of the way along it to another.
-        let (mut from, mut until) = ((0_i128, 1_i128), (1_i128, 1_i128));
-        for j in 0..obstacle.len() {
-            let (a, b) = side_of(obstacle, j);
-            let reach = dist_sq(a, b).isqrt() + 1;
-            let at = i128::from(cross(a, b, p) - reach);
-            let end = i128::from(cross(a, b, q) - reach);
-            if at <= 0 && end <= 0 {
-                return false;
-            }
-            if at < 0 && -at * from.1 > from.0 * (end - at) {
-                from = (-at, end - at);
-            }
-            if end < 0 && at * until.1 < until.0 * (at - end) {
-                until = (at, at - end);
+        stretch_in(p, q, obstacle, -1).is_some()
+    })
+}
+
+/// The stretch of the segment inside the obstacle with each side moved `grow`
+/// mm outwards, or a hair more, from one fraction of the way along it to
+/// another: `None` if there is none. `grow` is 1 or -1. Grown, the shape is
+/// also held within 2 mm of its box, or a needle's tip would reach on for
+/// metres.
+///
+/// `cross` of a side and a point is how far inside the side the point is times
+/// the length of the side, which `reach` rounds up.
+fn stretch_in(
+    p: Point,
+    q: Point,
+    obstacle: &[Point],
+    grow: i64,
+) -> Option<((i128, i128), (i128, i128))> {
+    // The stretch that is inside every side so far.
+    let (mut from, mut until) = ((0_i128, 1_i128), (1_i128, 1_i128));
+    // Keeps the part where a value that runs evenly from `at` to `end` along
+    // the segment is above zero.
+    let mut keep = |at: i64, end: i64| {
+        let (at, end) = (i128::from(at), i128::from(end));
+        if at <= 0 && end <= 0 {
+            return false;
+        }
+        if at < 0 && -at * from.1 > from.0 * (end - at) {
+            from = (-at, end - at);
+        }
+        if end < 0 && at * until.1 < until.0 * (at - end) {
+            until = (at, at - end);
+        }
+        true
+    };
+    for j in 0..obstacle.len() {
+        let (a, b) = side_of(obstacle, j);
+        let reach = grow * (dist_sq(a, b).isqrt() + 1);
+        if !keep(cross(a, b, p) + reach, cross(a, b, q) + reach) {
+            return None;
+        }
+    }
+    if grow > 0 {
+        for coordinate in [|p: Point| i64::from(p.x), |p: Point| i64::from(p.y)] {
+            let low = obstacle.iter().map(|&c| coordinate(c)).min()? - 2;
+            let high = obstacle.iter().map(|&c| coordinate(c)).max()? + 2;
+            if !keep(coordinate(p) - low, coordinate(q) - low)
+                || !keep(high - coordinate(p), high - coordinate(q))
+            {
+                return None;
             }
         }
-        from.0 * until.1 < until.0 * from.1
-    })
+    }
+    (from.0 * until.1 < until.0 * from.1).then_some((from, until))
 }
 
 type Shape = (Vec<Point>, Vec<Tag>);
