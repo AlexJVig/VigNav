@@ -201,6 +201,77 @@ fn two_blocks_with_sides_within_millimetres_take_no_ground_from_open_places() {
 }
 
 #[test]
+fn blocks_in_a_row_put_no_wall_along_the_line_of_their_sides() {
+    // The lower sides of two blocks are all but in one line. Cut on past the
+    // second block, the two lines come within a millimetre of each other, and
+    // the corners rounded along them end up to two apart.
+    let west = [
+        p(4437, 16_356),
+        p(9851, 16_357),
+        p(9851, 20_439),
+        p(4437, 20_439),
+    ];
+    let east = [
+        p(11_604, 16_356),
+        p(20_246, 16_358),
+        p(20_246, 23_584),
+        p(11_604, 23_585),
+    ];
+    let v = [p(0, 0), p(60 * M, 0), p(60 * M, 60 * M), p(0, 60 * M)];
+    let mut mesh = NavMesh::from_polygons(&v, &[[0, 1, 2, 3]]).unwrap();
+    for shape in [&west, &east] {
+        mesh.add_obstacle(shape, ObstacleKind::Blocked).unwrap();
+    }
+    // Across that line in open ground, east of both blocks.
+    for x in (21 * M..35 * M).step_by(500) {
+        for (from, to) in [(16_100, 16_600), (16_600, 16_100)] {
+            let at = mesh.nearest(p(x, from), 0).unwrap();
+            assert!(mesh.cast(at, p(x, to)).is_ok(), "shut at x = {x}");
+        }
+    }
+    let at = mesh.nearest(p(31_528, 19_337), 0).unwrap();
+    assert!(mesh.cast(at, p(34_717, 14_401)).is_ok());
+}
+
+#[test]
+fn a_dropped_corner_leaves_no_wall_where_two_cuts_run_together() {
+    // Three blocks in a row. Cutting the third drops a folded corner from a
+    // long thin piece, and with it the name of a short edge: the pieces on
+    // its two sides are then joined only for running together.
+    let row = [
+        [
+            p(3338, 20_176),
+            p(9020, 20_173),
+            p(9020, 26_683),
+            p(3336, 26_684),
+        ],
+        [
+            p(17_604, 20_173),
+            p(21_488, 20_176),
+            p(21_489, 26_470),
+            p(17_602, 26_470),
+        ],
+        [
+            p(26_722, 20_174),
+            p(29_950, 20_175),
+            p(29_950, 25_294),
+            p(26_720, 25_294),
+        ],
+    ];
+    let v = [p(0, 0), p(60 * M, 0), p(60 * M, 60 * M), p(0, 60 * M)];
+    let mut mesh = NavMesh::from_polygons(&v, &[[0, 1, 2, 3]]).unwrap();
+    for shape in &row {
+        mesh.add_obstacle(shape, ObstacleKind::Blocked).unwrap();
+    }
+    let at = mesh.nearest(p(16_958, 16_564), 0).unwrap();
+    assert!(mesh.cast(at, p(191, 38_847)).is_ok());
+    for x in (14_120..14_310).step_by(10) {
+        let at = mesh.nearest(p(x, 20_140), 0).unwrap();
+        assert!(mesh.cast(at, p(x, 20_200)).is_ok(), "shut at x = {x}");
+    }
+}
+
+#[test]
 fn a_bad_obstacle_is_refused_and_changes_nothing() {
     let mut mesh = field();
     let clockwise = [DIAMOND[3], DIAMOND[2], DIAMOND[1], DIAMOND[0]];

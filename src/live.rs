@@ -93,8 +93,9 @@ struct Obstacle {
 }
 
 /// How near two edges must be, in millimetres, to be taken for one line cut
-/// twice.
-const RUN: i128 = 1;
+/// twice. Two sides within a millimetre of each other can be cut to corners
+/// that are [`CONVEX_SLACK`] apart, since each corner is rounded.
+const RUN: i128 = CONVEX_SLACK as i128;
 
 /// The shortest stretch of such a pair that is opened, in millimetres. Edges
 /// that only cross or touch at a corner share less.

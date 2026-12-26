@@ -340,8 +340,9 @@ obstacles leave.
   within a millimetre of each other: two buildings with their sides all but in
   line, or a side whose line passes along the edge between two polygons.
   Rounding can then leave nothing between the ground on its two sides, under
-  two names. It is one ground all the same: a unit, a sight and a route pass
-  there, except within about 1 mm of a `Blocked` obstacle.
+  two names. It is one ground all the same where the two, as cut, are no more
+  than 2 mm apart: a unit, a sight and a route pass there, except within about
+  1 mm of a `Blocked` obstacle.
 - **The same everywhere.** Obstacle ids are handed out in order and never
   reused, and the ground depends only on which obstacles are down, not on the
   order they came and went in.
@@ -1673,12 +1674,11 @@ let group = crowd.move_group_by_layer(&meshes, &units, &routes, &mine).unwrap();
   obstacle). Under `Avoid` ground and a cost area such a wedge stays whole, as
   it was before that obstacle.
 - **Walls with no obstacle.** A few are left. Where two cuts share a stretch
-  and part by more than a millimetre along it, or share 4 mm of it or less,
-  the ground on the two sides is not joined. Measured once, with a harness
-  that is not in the repository, on 10,000 random meshes built to make such
-  cuts, drawn three times over: a cast could not cross 165 to 172 stretches of
-  open ground, of which the thin wedges above account for 8 or fewer, and on
-  four maps of a game there was none.
+  and come out more than 2 mm apart along it, or share 4 mm of it or less, the
+  ground on the two sides is not joined. Measured once, with a harness that is
+  not in the repository, on 10,000 random meshes built to make such cuts, drawn
+  three times over: a cast could not cross 32 to 71 stretches of open ground,
+  and on four maps of a game there was none.
 - **Shortest paths.** A route is straight whenever a straight walk over
   ordinary ground is clear. Otherwise it is the cheapest one through the
   ground A* picked, with any corner dropped that the corner before it can see
@@ -3228,6 +3228,12 @@ Rust 1.98 or newer, edition 2024; the toolchain is pinned in
     piece, each too small to matter. The four maps of the game had none. No
     recorded fingerprint changed, and every test that was there before passes
     as it was.
+    Then the opening of such stretches was widened from 1 mm to 2: two sides
+    within a millimetre of each other can be cut to corners 2 mm apart, so
+    blocks standing in a row still left walls up to 15 m long on the line of
+    their sides, and a corner dropped from a fold could leave a short one. No
+    recorded fingerprint changed, and every test that was there before passes
+    as it was.
 13. **Later.** Heights for generated meshes; slopes that slow a unit or lengthen
     a route; a fixed least turning radius and a reverse gear; an approach to a
     spot that brakes for the turn ahead, so that a driving unit does not pass
@@ -3265,7 +3271,7 @@ The suite lives in `tests/suite/`, one module per flow:
 | `lookup` | `locate`, `nearest` and `contains` |
 | `heights` | Heights on a mesh: `height_at` at corners, along shared edges and inside flat polygons, checked against a plane; no change when obstacles are laid or lifted; linking by height; and block maps of two storeys that join only at ramps, with nothing in the two cells at the sides of a ramp and no two surfaces within 2 m of one height that lie on two sides of an edge of a cell and do not join. Lookups by height (`locate_at`, `nearest_at`, `nearest_reachable_at`, `spots_round_at`): each height of a flyover and a platform gets its own surface, with the polygons numbered either way round, ties to the lowest id, a deck beside the point taken only within reach on the plan; on block maps, `locate_at` against `locate_all` and `height_at`, and `nearest_at` and `nearest_reachable_at` against a search of every polygon (no obstacles) and against sampled places (obstacles of three kinds laid); a height beyond the limit and the largest distances, with no overflow; on meshes with no heights, the same answers as the plain lookups, for random points, heights, reaches, counts and spacings; and groups stood on a platform or a deck by the height of their centre. Obstacles with a range of heights (`add_obstacle_between`): a crate on the road of the flyover with a range that takes the road leaves the deck over it whole (its route is still 2 points and 40,000 mm, where `add_obstacle` makes it 4 points and 40,053 mm), and a crate with a range that takes the deck leaves the road; both ends of a range included, and a bottom a millimetre over the ground missing it; the same on the flyover with its polygons numbered the other way round; a range that takes both surfaces giving the ground `add_obstacle` gives; a ramp judged by the ground under the shape (8333 mm to 11,667 mm) and not by the whole ramp (0 to 20 m); a polygon judged as built, whatever is laid before or after the obstacle; on block maps of seeds 1 to 20, 30 obstacles of all three kinds, axis-aligned and slanted, with and without ranges, that leave the same ground laid in one order or the reverse, in one edit or one at a time, and with ten more laid and lifted; a ranged wall laid on each polygon exactly where an independent working out of the part under it says (with the pairs on ramps and on decks counted); on meshes with no heights, a range that is not read; a range the wrong way round refused after the errors of `add`, with nothing laid and the next id unchanged; and lifting, with the second lift returning `false` |
 | `paths` | Routes with known answers, on hand-made meshes and maps drawn as text |
-| `obstacles` | Laying, lifting and routing round obstacles of both kinds; a wedge of ground too thin for whole millimetres that runs into a block, or through it, and is not ground inside it; no wall where a side of a block runs all but along an edge of the mesh, or along the side of another; and no open ground lost where the sides of two blocks pass within millimetres of each other's corners |
+| `obstacles` | Laying, lifting and routing round obstacles of both kinds; a wedge of ground too thin for whole millimetres that runs into a block, or through it, and is not ground inside it; no wall where a side of a block runs all but along an edge of the mesh, or along the side of another; no open ground lost where the sides of two blocks pass within millimetres of each other's corners; and no wall on the line of the sides of blocks that stand in a row |
 | `costs` | Cost areas: read back with `cost_at`; the largest cost where they overlap, in either order; `Avoid` and `Blocked` laid over them; lifting and changing them; an area that sticks out past the walls; costs below 1000 refused; a corridor they do not cut; random maps and which places connect. Routes that pay the cost: round a dear area and straight over a cheap one, and where the two cost the same; a goal or a start inside an area, and a start that leaves it by a corner; a strip with no way round; the largest cost where areas overlap; `Avoid` laid over an area; the same routes from a mesh built twice and from one moved; random maps with all three kinds of obstacle; and the price of routes on random cell maps against the cheapest route over the cells of a grid |
 | `cost_following` | Followers on cost areas: one that goes round a dear area and keeps out of it (and fails if either of the places that read sight in `Follow` reads the cost-blind one); skip-ahead and passing a corner checked directly, from ordinary ground and from dear ground; a follower that sees over ground no dearer than where it stands, with a 4000 area round an 8000 one and with two areas side by side; a strip with no way round; corners that lie on dear ground; a start and a goal inside an area; random maps with a fifth and with two fifths of the cells dear, where every unit arrives; a member of a group that sees its route across an area, a group standing in one, a group in a line sent to a goal inside one, and groups of eight on random maps; parties crossing a map with an area, run twice; the walls beside a cost area; and an area laid during a run, with and without telling the crowd |
 | `sight` | Straight-line tests, and ground that overlaps |
