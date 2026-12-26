@@ -264,6 +264,17 @@ enum Ended {
     Held,
 }
 
+/// How a place reads to a unit on a piece of ground: see
+/// [`NavMesh::reads_as`].
+enum Side {
+    /// As the side of that piece.
+    Own,
+    /// As another side.
+    Another,
+    /// On no ground: no piece of the polygon is within [`CONVEX_SLACK`] of it.
+    Nowhere,
+}
+
 impl NavMesh {
     /// Walks the straight line from `from` to `to` and says where it ends.
     ///
@@ -337,23 +348,16 @@ impl NavMesh {
             Ok((there, node)) => return self.ended(from, there, node, Ended::Free),
             Err(blocked) => blocked,
         };
-        // The stop and the slide are worked out from the line of a wall. Past
-        // the tip of a thin piece, rounding can put one where there is no
-        // ground, and no later move could start there.
-        let (end, how) = self.stop_and_slide(from, to, blocked);
-        if self.piece_in(end.poly.index(), end.point).is_some() {
-            (end, how)
-        } else {
-            (from, Ended::Held)
-        }
-    }
-
-    /// The rest of [`move_core`](NavMesh::move_core) once a wall has stopped
-    /// the walk: the stop at the wall, and the slide along it.
-    fn stop_and_slide(&self, from: Location, to: Point, blocked: Blocked) -> (Location, Ended) {
+        // A stop and a slide are worked out from the line of a wall. Past the
+        // tip of a thin piece, rounding can put one where there is no ground,
+        // and no later move could start there: such a move is not taken. Each
+        // way out below looks for that.
         let (a, b) = blocked.wall;
         let Some(stop_node) = blocked.node.filter(|_| a != b) else {
-            return (blocked.into_hit().at, Ended::Held);
+            // The walk could not start, or the wall has no length.
+            let at = blocked.into_hit().at;
+            let ground = self.piece_in(at.poly.index(), at.point).is_some();
+            return (if ground { at } else { from }, Ended::Held);
         };
 
         // Stop at the wall, on the ground side of it: the pieces on its far
@@ -399,18 +403,18 @@ impl NavMesh {
             length_squared,
             on_ground,
         ) else {
-            if own {
-                return (here, Ended::Held);
+            if !own {
+                return self.held_beside(from, here, stop_node);
             }
-            return self.held_beside(from, here, stop_node);
+            return (if read.is_some() { here } else { from }, Ended::Held);
+        };
+        // With no ground at the stop there is nothing to slide from.
+        let Some(read) = read else {
+            return (from, Ended::Held);
         };
         // From the piece the stop reads as, unless that is another side: then
         // from the piece the first walk stopped on.
-        let walked = match read {
-            None => Err(Blocked::stay(here)),
-            Some(read) => self.walk_from(if own { read } else { stop_node }, here, slide),
-        };
-        match walked {
+        match self.walk_from(if own { read } else { stop_node }, here, slide) {
             Ok((there, node)) => self.ended(from, there, node, Ended::Slid { wall: (a, b) }),
             Err(second) => {
                 let node = second.node.unwrap_or(stop_node);
@@ -420,13 +424,17 @@ impl NavMesh {
     }
 
     /// `end`, a place on the piece `node`, if it reads as `node`'s own side
-    /// (see [`own_side`](NavMesh::own_side)); if not, the place beside it
-    /// that [`held_beside`](NavMesh::held_beside) gives.
+    /// (see [`reads_as`](NavMesh::reads_as)). If it reads as another side, the
+    /// place beside it that [`held_beside`](NavMesh::held_beside) gives. If a
+    /// wall stopped the move and `end` is on no ground, `from`.
     fn ended(&self, from: Location, end: Location, node: Node, how: Ended) -> (Location, Ended) {
-        if self.own_side(node, end.point) {
-            (end, how)
-        } else {
-            self.held_beside(from, end, node)
+        let stopped = !matches!(how, Ended::Free);
+        match self.reads_as(node, end.point, stopped) {
+            Side::Own => (end, how),
+            Side::Another => self.held_beside(from, end, node),
+            Side::Nowhere if stopped => (from, Ended::Held),
+            // A walk that arrived is taken as it is.
+            Side::Nowhere => (end, how),
         }
     }
 
@@ -438,7 +446,9 @@ impl NavMesh {
         let piece = self.live.piece(node);
         let beside = BESIDE.iter().find_map(|&(dx, dy)| {
             let point = Point::new(end.point.x + dx, end.point.y + dy);
-            (piece.contains(point) && self.own_side(node, point)).then_some(point)
+            let own =
+                piece.contains(point) && matches!(self.reads_as(node, point, false), Side::Own);
+            own.then_some(point)
         });
         match beside {
             Some(point) => (
@@ -452,21 +462,21 @@ impl NavMesh {
         }
     }
 
-    /// Whether a unit on the piece `node` that is at `p` is read as on `node`'s
-    /// own side. A [`Location`] is a polygon and a point, so `p` is read as
-    /// the first piece of the polygon that holds it. That is `node`'s own
-    /// side if it is `node`, or a piece joined to `node` by openings that
-    /// each pass within [`CONVEX_SLACK`] of `p`; and if no piece holds `p`
-    /// the move is taken as it is. A polygon in one piece has no other side,
-    /// so it is answered without a lookup.
-    fn own_side(&self, node: Node, p: Point) -> bool {
-        // A polygon in one piece has no other side to read.
-        if self.live.pieces[node.0 as usize].len() == 1 {
-            return true;
+    /// How a unit on the piece `node` that is at `p` is read. A [`Location`]
+    /// is a polygon and a point, so `p` is read as the first piece of the
+    /// polygon that holds it. That is `node`'s own side if it is `node`, or a
+    /// piece joined to `node` by openings that each pass within
+    /// [`CONVEX_SLACK`] of `p`. A polygon in one piece has no other side, and
+    /// unless `stopped`, a wall having stopped the move, it is not looked at:
+    /// it is answered [`Side::Own`] wherever `p` is.
+    fn reads_as(&self, node: Node, p: Point, stopped: bool) -> Side {
+        if !stopped && self.live.pieces[node.0 as usize].len() == 1 {
+            return Side::Own;
         }
         match self.piece_in(node.0 as usize, p) {
-            None => true,
-            Some(read) => read == node || self.joined_near(read, node, p),
+            None => Side::Nowhere,
+            Some(read) if read == node || self.joined_near(read, node, p) => Side::Own,
+            Some(_) => Side::Another,
         }
     }
 
